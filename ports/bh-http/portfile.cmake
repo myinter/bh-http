@@ -1,4 +1,11 @@
-get_filename_component(SOURCE_PATH "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+vcpkg_from_github(
+    OUT_SOURCE_PATH SOURCE_PATH
+    REPO myinter/bh-http
+    REF "v${VERSION}"
+    SHA512 0c372171f635c6f79f69e7ec3d2044fa6965533163ad85ec857f9d748e4562fe9fcd635758f23c724338230401b6fb741f23f56c0e3ea098a0172fab15da0ab7
+    HEAD_REF main
+)
+
 set(VCPKG_LIBRARY_LINKAGE static)
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
     FEATURES
@@ -12,7 +19,6 @@ vcpkg_cmake_configure(
     OPTIONS
         ${FEATURE_OPTIONS}
 )
-
 
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(PACKAGE_NAME bh-http CONFIG_PATH share/bh-http)

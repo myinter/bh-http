@@ -13,14 +13,14 @@
 
 The static archive contains bh-net and the patched trantor. Link only `bh::http`. Socket APIs keep the `bh_net` namespace. Avoid linking a second trantor because the two implementations share symbol names.
 
-需要 CMake 3.20+、C/C++20 编译器、Git 和已引导的 vcpkg。以下命令使用 POSIX shell，`VCPKG_ROOT` 指向 vcpkg 根目录。下载完整仓库，保留 `ports/` 的相对位置。
+需要 CMake 3.20+、C/C++20 编译器、Git 和已引导的 vcpkg。以下命令使用 POSIX shell，`VCPKG_ROOT` 指向 vcpkg 根目录。主分支的 `ports/` 可以单独复制到项目中，保留两个子目录。
 
-Use CMake 3.20+, C and C++20 compilers, Git and a bootstrapped vcpkg. These POSIX commands assume `VCPKG_ROOT` points to its root. Keep the whole checkout together.
+Use CMake 3.20+, C and C++20 compilers, Git and a bootstrapped vcpkg. These POSIX commands assume `VCPKG_ROOT` points to its root. You can copy just the main branch’s `ports/` directory into your project. Keep both subdirectories.
 
 ### 清单模式 · Manifest mode
 
 ```sh
-git clone --branch v0.1.0 https://github.com/myinter/bh-http.git
+git clone --depth 1 https://github.com/myinter/bh-http.git
 cd bh-http
 cmake -S examples/hello -B out/hello -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
@@ -37,15 +37,15 @@ Multi-config generators put the executable under `out/hello/Release/`. Copy the 
 { "dependencies": ["bh-http"] }
 ```
 
-[bh-http 端口](ports/bh-http/)从本地源码构建，自动解析同目录的 [BHCppHPToolKit 端口](ports/bhcpphptoolkit/)，下载并校验 [0.2.0](https://github.com/myinter/BHCppHPToolKit/tree/v0.2.0)。OpenSSL 和默认 JSON 依赖走 vcpkg 内置注册表。应用直接调用工具库时，可把 `"bhcpphptoolkit"` 也列为直接依赖，并链接 `BHCppHPToolKit::BHCppHPToolKit`。
+[bh-http 端口](ports/bh-http/)下载并校验 v0.1.0 源码，自动解析同目录的 [BHCppHPToolKit 端口](ports/bhcpphptoolkit/)，下载并校验 [0.2.0](https://github.com/myinter/BHCppHPToolKit/tree/v0.2.0)。OpenSSL 和默认 JSON 依赖走 vcpkg 内置注册表。应用直接调用工具库时，可把 `"bhcpphptoolkit"` 也列为直接依赖，并链接 `BHCppHPToolKit::BHCppHPToolKit`。
 
-The overlay builds bh-http from this checkout and automatically fetches and verifies BHCppHPToolKit 0.2.0 through its sibling port. OpenSSL and the default JSON dependencies come from the built-in registry. Apps using toolkit APIs directly can also list `"bhcpphptoolkit"` and link its CMake target.
+The overlay fetches and verifies bh-http v0.1.0 and automatically fetches and verifies BHCppHPToolKit 0.2.0 through its sibling port. OpenSSL and the default JSON dependencies come from the built-in registry. Apps using toolkit APIs directly can also list `"bhcpphptoolkit"` and link its CMake target.
 
 ### 经典模式 · Classic mode
 
-在 bh-http 根目录运行。切换模式时使用新构建目录。更新本地源码后，若 vcpkg 沿用旧包，请更新端口版本或在隔离安装目录重装并禁用二进制缓存。
+在 bh-http 根目录运行。切换模式时使用新构建目录。标签 v0.1.0 中的端口从相邻源码构建，使用该标签时保留完整仓库。
 
-Run at the bh-http root. Use a separate build directory for classic mode. After editing local sources, bump the port version or reinstall in a fresh install tree with binary caching disabled.
+Run at the bh-http root. Use a separate build directory for classic mode. The port in tag v0.1.0 builds from its adjacent sources. Keep that checkout intact when using the tag.
 
 ```sh
 "$VCPKG_ROOT/vcpkg" install bh-http --classic --overlay-ports="$PWD/ports"
