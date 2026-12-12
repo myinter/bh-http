@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(hello LANGUAGES C CXX)
+find_package(bh-http CONFIG REQUIRED)
+add_executable(hello main.cpp)
+target_link_libraries(hello PRIVATE bh::http)

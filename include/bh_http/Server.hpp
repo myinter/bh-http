@@ -1,0 +1,115 @@
+#pragma once
+
+#include "HttpTypes.hpp"
+#include "Router.hpp"
+#include "WebSocket.hpp"
+#include "bh_net/ConnectionHub.hpp"
+#include "bh_net/Runtime.hpp"
+#include "bh_net/TcpEndpoint.hpp"
+#include "bh_net/UdpEndpoint.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace bh_http {
+
+struct ServerConfig {
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 8080;
+    unsigned ioThreads = 0;       // 0 -> matches available CPU count
+    unsigned workers = 0;         // 0 -> matches available CPU count
+    std::size_t coroutinesPerWorker = 32;
+    std::size_t maxBodyBytes = 2 * 1024 * 1024;
+    std::size_t maxWsMessageBytes = 4 * 1024 * 1024;
+    unsigned idleTimeoutSeconds = 30;
+    std::string hugePages = "off";
+    bool pinThreadsToCpu = true;
+    std::string allowedOrigin;
+    std::string tlsCertPath;
+    std::string tlsKeyPath;
+    std::size_t maxPipelineDepth = 32;
+    std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;
+    bool enableHttp2 = false;
+    bool enableHttp3 = false;
+    bool allowQuicMigration = true;
+    // Empty by default. Only credential-free, bodyless GETs to exact paths.
+    std::vector<std::string> earlyDataGetPaths;
+    std::size_t maxQuicConnections = 512;
+    unsigned drainTimeoutMs = 2000;
+};
+
+// All-in-one high-performance server integrating HTTP/1.1, WebSocket, Raw TCP, Raw UDP,
+// CPU-pinned CoroutinePool, and IM ConnectionHub.
+class Server {
+public:
+    explicit Server(ServerConfig config = {});
+    ~Server();
+
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+
+    // HTTP routing & middleware
+    void use(Middleware middleware) { router_.use(std::move(middleware)); }
+    void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.get(pattern, std::move(handler), dispatch);
+    }
+    void post(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.post(pattern, std::move(handler), dispatch);
+    }
+    void put(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.put(pattern, std::move(handler), dispatch);
+    }
+    void delete_(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.delete_(pattern, std::move(handler), dispatch);
+    }
+    void options(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Inline) {
+        router_.options(pattern, std::move(handler), dispatch);
+    }
+    RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {}) {
+        return router_.group(std::move(prefix), std::move(middlewares));
+    }
+
+    // WebSocket route registration (RFC 6455, shares IMessageChannel with TCP).
+    void ws(std::string path, WebSocketHandlers handlers);
+
+    // Additional Raw TCP & Raw UDP listeners sharing the same Runtime / EventLoop / ConnectionHub.
+    std::uint16_t listenTcp(std::string host,
+                            std::uint16_t port,
+                            std::shared_ptr<bh_net::ICodec> codec,
+                            bh_net::TcpHandlers handlers,
+                            std::size_t ioThreads = 1);
+
+    std::uint16_t listenUdp(std::string host,
+                            std::uint16_t port,
+                            bh_net::UdpHandlers handlers,
+                            std::size_t maxDatagramBytes = 65507);
+
+    // Timers hosted on the main EventLoop.
+    void scheduleAfter(double delaySeconds, std::function<void()> task);
+    void scheduleEvery(double intervalSeconds, std::function<void()> task);
+
+    // Lifecycle
+    void onShutdown(std::function<void()> callback);
+    void start();  // Non-blocking start (launches EventLoop thread + listeners).
+    int run();     // Blocking start until SIGINT/SIGTERM or stop().
+    void stop();
+
+    std::uint16_t boundPort() const noexcept;
+    bh_net::ConnectionHub& hub() noexcept { return hub_; }
+    const Router& router() const noexcept { return router_; }
+    Response dispatchLocal(Request& req) const { return router_.dispatchLocal(req); }
+
+private:
+    void drain();
+    struct Impl;
+    ServerConfig config_;
+    Router router_;
+    bh_net::ConnectionHub hub_;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace bh_http

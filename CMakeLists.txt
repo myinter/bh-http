@@ -1,0 +1,135 @@
+cmake_minimum_required(VERSION 3.20)
+project(bh-http VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+option(BH_HTTP_ENABLE_JSON "Enable JSON support (yyjson + jsoncpp)" ON)
+option(BH_HTTP_ENABLE_H2 "Enable HTTP/2 over TLS using nghttp2" OFF)
+option(BH_HTTP_ENABLE_H3 "Enable HTTP/3 over QUIC using ngtcp2 + nghttp3 + OpenSSL 3.5+" OFF)
+
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+if(NOT TARGET BHCppHPToolKit::BHCppHPToolKit)
+  find_package(BHCppHPToolKit 0.2 CONFIG REQUIRED)
+endif()
+function(bh_add_transport)
+  set(BH_HTTP_EMBEDDED_TRANTOR ON)
+  set(BUILD_SHARED_LIBS OFF)
+  set(BUILD_TESTING OFF)
+  set(BUILD_C-ARES OFF)
+  set(USE_SPDLOG OFF)
+  add_subdirectory(third_party/trantor)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(bh_http_transport PRIVATE -Wno-error=unused-result)
+  endif()
+endfunction()
+bh_add_transport()
+
+if(BH_HTTP_ENABLE_JSON AND NOT BH_HTTP_IN_TREE)
+  find_package(yyjson CONFIG REQUIRED)
+  find_package(jsoncpp CONFIG REQUIRED)
+endif()
+
+if(BH_HTTP_ENABLE_H2)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.61)
+endif()
+
+if(BH_HTTP_ENABLE_H3)
+  find_package(OpenSSL 3.5 REQUIRED)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl>=1.26.0 libngtcp2>=1.26.0 libnghttp3>=1.19.0)
+endif()
+
+add_library(bh-http STATIC
+  bh_net/src/Runtime.cpp
+  bh_net/src/TcpEndpoint.cpp
+  bh_net/src/UdpEndpoint.cpp
+  src/HttpParser.cpp
+  src/Router.cpp
+  src/WebSocket.cpp
+  src/Server.cpp
+)
+add_library(bh::http ALIAS bh-http)
+target_compile_features(bh-http PUBLIC cxx_std_20)
+target_include_directories(bh-http PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bh_net/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bh-http/vendor>
+)
+# Object library members are archived directly in bh-http.
+target_link_libraries(bh-http PUBLIC
+  $<BUILD_INTERFACE:bh_http_transport>
+  BHCppHPToolKit::BHCppHPToolKit Threads::Threads OpenSSL::SSL OpenSSL::Crypto
+)
+if(WIN32)
+  target_link_libraries(bh-http PUBLIC ws2_32 rpcrt4 crypt32 secur32 iphlpapi)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+  target_link_libraries(bh-http PUBLIC socket)
+endif()
+get_target_property(transport_libs bh_http_transport LINK_LIBRARIES)
+if("atomic" IN_LIST transport_libs)
+  target_link_libraries(bh-http PUBLIC atomic)
+endif()
+if(MSVC)
+  target_compile_options(bh-http PRIVATE /utf-8 /permissive-)
+  target_compile_definitions(bh-http PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+if(BH_HTTP_ENABLE_JSON)
+  target_compile_definitions(bh-http PUBLIC BH_HTTP_ENABLE_JSON=1)
+  target_link_libraries(bh-http PUBLIC yyjson::yyjson JsonCpp::JsonCpp)
+endif()
+
+if(BH_HTTP_ENABLE_H2)
+  target_sources(bh-http PRIVATE src/Http2Session.cpp)
+  target_link_libraries(bh-http PRIVATE PkgConfig::NGHTTP2)
+  target_compile_definitions(bh-http PRIVATE BH_HTTP_ENABLE_H2=1)
+endif()
+
+if(BH_HTTP_ENABLE_H3)
+  target_sources(bh-http PRIVATE src/Http3Server.cpp)
+  target_link_libraries(bh-http PRIVATE PkgConfig::QUIC)
+  target_compile_definitions(bh-http PRIVATE BH_HTTP_ENABLE_H3=1)
+endif()
+
+if(BH_HTTP_IN_TREE)
+  return()
+endif()
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http)
+set_target_properties(bh-http PROPERTIES EXPORT_NAME http)
+install(TARGETS bh-http
+  EXPORT bh-http-targets
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY bh_net/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+install(EXPORT bh-http-targets
+  FILE bh-http-targets.cmake
+  NAMESPACE bh::
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http
+)
+
+configure_package_config_file(
+  cmake/bh-httpConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/bh-httpConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http
+)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/bh-httpConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/bh-httpConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/bh-httpConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http
+)

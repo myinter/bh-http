@@ -1,0 +1,107 @@
+#pragma once
+
+#include "HttpTypes.hpp"
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace bh_http {
+
+using Handler = std::function<Response(const Request&)>;
+using Next = std::function<Response(Request&)>;
+using Middleware = std::function<Response(Request&, Next)>;
+
+struct RouteMatch {
+    bool found = false;
+    bool methodNotAllowed = false;
+    Dispatch dispatch = Dispatch::Worker;
+    Handler handler;
+    std::vector<Middleware> middlewares;
+};
+
+class RouteGroup;
+
+// Zero-regex segment-based router supporting:
+//   - Static segments: /api/posts
+//   - Named params:    /api/posts/:slug, /api/admin/posts/:id/comments/:commentId
+//   - Dot params:      /media/:hash.:ext
+//   - Wildcard tail:   /posts/*, /admin/*
+class Router {
+public:
+    Router();
+    ~Router();
+
+    void use(Middleware middleware);
+
+    void addRoute(Method method, std::string_view pattern, Handler handler,
+                  Dispatch dispatch = Dispatch::Worker,
+                  std::vector<Middleware> groupMiddlewares = {});
+
+    void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        addRoute(Method::Get, pattern, std::move(handler), dispatch);
+    }
+    void post(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        addRoute(Method::Post, pattern, std::move(handler), dispatch);
+    }
+    void put(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        addRoute(Method::Put, pattern, std::move(handler), dispatch);
+    }
+    void delete_(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        addRoute(Method::Delete, pattern, std::move(handler), dispatch);
+    }
+    void options(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Inline) {
+        addRoute(Method::Options, pattern, std::move(handler), dispatch);
+    }
+
+    RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {});
+
+    RouteMatch match(Method method, std::string_view path, PathParams& params) const;
+
+    // Local in-process dispatch (runs full routing + middleware chain without sockets; ideal for tests).
+    Response dispatchLocal(Request& request) const;
+
+private:
+    struct Node;
+    std::unique_ptr<Node> root_;
+    std::vector<Middleware> globalMiddlewares_;
+};
+
+class RouteGroup {
+public:
+    RouteGroup(Router& router, std::string prefix, std::vector<Middleware> middlewares)
+        : router_(router), prefix_(std::move(prefix)), middlewares_(std::move(middlewares)) {}
+
+    void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.addRoute(Method::Get, join(pattern), std::move(handler), dispatch, middlewares_);
+    }
+    void post(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.addRoute(Method::Post, join(pattern), std::move(handler), dispatch, middlewares_);
+    }
+    void put(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.addRoute(Method::Put, join(pattern), std::move(handler), dispatch, middlewares_);
+    }
+    void delete_(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
+        router_.addRoute(Method::Delete, join(pattern), std::move(handler), dispatch, middlewares_);
+    }
+
+private:
+    std::string join(std::string_view suffix) const {
+        if (suffix.empty() || suffix == "/") return prefix_;
+        if (prefix_.ends_with('/') && suffix.starts_with('/')) {
+            return prefix_ + std::string(suffix.substr(1));
+        }
+        if (!prefix_.ends_with('/') && !suffix.starts_with('/')) {
+            return prefix_ + "/" + std::string(suffix);
+        }
+        return prefix_ + std::string(suffix);
+    }
+
+    Router& router_;
+    std::string prefix_;
+    std::vector<Middleware> middlewares_;
+};
+
+}  // namespace bh_http

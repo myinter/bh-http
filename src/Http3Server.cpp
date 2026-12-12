@@ -1,0 +1,602 @@
+#include "Http3Server.hpp"
+#include "Exchange.hpp"
+#include <nghttp3/nghttp3.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <unordered_set>
+#include <unordered_map>
+#include <atomic>
+
+namespace bh_http {
+namespace {
+constexpr size_t cidSize = 16;
+constexpr size_t maxStreams = 128;
+constexpr size_t maxHeaders = 64 * 1024;
+constexpr int failure = NGTCP2_ERR_CALLBACK_FAILURE;
+constexpr int h3Failure = NGHTTP3_ERR_CALLBACK_FAILURE;
+
+ngtcp2_tstamp now() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string keyOf(const ngtcp2_cid& id) {
+    return {reinterpret_cast<const char*>(id.data), id.datalen};
+}
+
+void randomBytes(uint8_t* p, size_t n) {
+    if (RAND_bytes(p, static_cast<int>(n)) != 1) std::terminate();
+}
+
+struct Session;
+struct Listener final : Http3Server {
+    trantor::EventLoop* loop;
+    const ServerConfig& cfg;
+    Dispatch dispatch;
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> tls{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
+    bh_net::UdpPeer local;
+    std::unordered_map<std::string, std::weak_ptr<Session>> routes;
+    std::unordered_set<std::shared_ptr<Session>> connections;
+    bool draining = false;
+    bh_net::UdpEndpoint socket;
+
+    Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn);
+    ~Listener() override;
+    void receive(const bh_net::UdpPeer& peer, std::string_view packet);
+    void drain() override;
+    bool busy() const override;
+};
+
+struct Budget {
+    std::atomic<size_t> input, output;
+    explicit Budget(const ServerConfig& cfg)
+        : input(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)), output(cfg.maxQueuedResponseBytes) {}
+};
+
+struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+    const int64_t id;
+    trantor::EventLoop* const loop;
+    const std::weak_ptr<Session> owner;
+    const std::shared_ptr<Budget> budget;
+    std::atomic<bool> aborted{false}, submitted{false};
+    std::function<void()> notify;
+
+    Stream(int64_t number, trantor::EventLoop* io, std::weak_ptr<Session> session,
+           std::shared_ptr<Budget> limits) : id(number), loop(io), owner(session), budget(limits) {}
+    ~Stream() override {
+        budget->input.fetch_add(received);
+        budget->output.fetch_add(reserved);
+    }
+    HttpProtocol protocol() const noexcept override { return HttpProtocol::Http3; }
+    uint64_t streamId() const noexcept override { return id; }
+    bool cancelled() const noexcept override { return aborted.load(); }
+    size_t writableBytes() const noexcept override { return 0; }
+    void onCancel(std::function<void()> fn) override {
+        if (!cancelled()) notify = std::move(fn);
+        else if (fn) fn();
+    }
+    void cancel() {
+        if (!aborted.exchange(true) && notify) {
+            auto fn = std::move(notify);
+            fn();
+        }
+    }
+    StreamResult sendResponse(Response&&) override;
+    void reset() override;
+};
+
+struct Session : std::enable_shared_from_this<Session> {
+    Listener& server;
+    std::shared_ptr<Budget> budget;
+    std::unordered_set<std::string> ids;
+    // Remember partial early HEADERS even if QPACK completes after the handshake.
+    std::unordered_set<int64_t> earlyStreams;
+    std::unordered_map<int64_t, std::shared_ptr<Stream>> streams;
+    std::string ip;
+    ngtcp2_crypto_conn_ref ref{};
+    ngtcp2_crypto_ossl_ctx* crypto = nullptr;
+    SSL* ssl = nullptr;
+    ngtcp2_conn* quic = nullptr;
+    nghttp3_conn* http = nullptr;
+    trantor::TimerId timer = 0;
+    ngtcp2_tstamp scheduled = UINT64_MAX;
+    bool dead = false;
+
+    explicit Session(Listener& listener) : server(listener), budget(std::make_shared<Budget>(server.cfg)) {}
+    ~Session() {
+        if (http) nghttp3_conn_del(http);
+        if (quic) ngtcp2_conn_del(quic);
+        if (ssl) {
+            SSL_set_app_data(ssl, nullptr);
+            SSL_free(ssl);
+        }
+        if (crypto) ngtcp2_crypto_ossl_ctx_del(crypto);
+    }
+
+    static Session& get(void* p) { return *static_cast<Session*>(p); }
+    Stream* find(int64_t id) {
+        auto it = streams.find(id);
+        return it == streams.end() ? nullptr : it->second.get();
+    }
+
+    bool remember(const ngtcp2_cid& cid) {
+        auto key = keyOf(cid);
+        if (!server.routes.emplace(key, weak_from_this()).second) return false;
+        ids.insert(key);
+        return true;
+    }
+
+    void retire() {
+        if (dead) return;
+        dead = true;
+        if (timer) server.loop->invalidateTimer(timer);
+        for (auto& [id, stream] : streams) stream->cancel();
+        for (const auto& key : ids) server.routes.erase(key);
+        server.connections.erase(shared_from_this());
+    }
+
+    void consume(int64_t id, size_t bytes) {
+        ngtcp2_conn_extend_max_stream_offset(quic, id, bytes);
+        ngtcp2_conn_extend_max_offset(quic, bytes);
+    }
+
+    int setupHttp() {
+        if (http) return 0;
+        nghttp3_callbacks cb{};
+        cb.rand = randomBytes;
+        cb.begin_headers = [](nghttp3_conn*, int64_t id, void* p, void*) {
+            auto& s = get(p);
+            if (s.server.draining || s.streams.size() >= maxStreams) {
+                ngtcp2_conn_shutdown_stream(s.quic, 0, id, NGHTTP3_H3_REQUEST_REJECTED);
+                return 0;
+            }
+            s.streams.emplace(id, std::make_shared<Stream>(id, s.server.loop, s.weak_from_this(), s.budget));
+            return 0;
+        };
+        cb.recv_header = [](nghttp3_conn*, int64_t id, int32_t, nghttp3_rcbuf* name,
+                            nghttp3_rcbuf* value, uint8_t, void* p, void*) {
+            auto* stream = get(p).find(id);
+            if (!stream || stream->dispatched) return 0;
+            auto n = nghttp3_rcbuf_get_buf(name);
+            auto v = nghttp3_rcbuf_get_buf(value);
+            if ((stream->headerBytes += n.len + v.len + 32) > maxHeaders) return h3Failure;
+            stream->addHeader({reinterpret_cast<char*>(n.base), n.len},
+                              {reinterpret_cast<char*>(v.base), v.len});
+            return 0;
+        };
+        cb.end_headers = [](nghttp3_conn*, int64_t id, int, void* p, void*) {
+            auto& s = get(p);
+            auto* stream = s.find(id);
+            if (!stream) return 0;
+            if (!stream->normalize(s.server.cfg.maxBodyBytes, s.ip))
+                s.reject(*stream, Status::BadRequest, "Bad Request");
+            else if (stream->oversized)
+                s.reject(*stream, Status::PayloadTooLarge, "Payload Too Large");
+            return 0;
+        };
+        cb.recv_data = [](nghttp3_conn*, int64_t id, const uint8_t* data, size_t len, void* p, void*) {
+            auto& s = get(p);
+            s.consume(id, len);
+            auto* stream = s.find(id);
+            if (!stream || stream->dispatched) return 0;
+            if (len > s.server.cfg.maxBodyBytes - stream->received)
+                s.reject(*stream, Status::PayloadTooLarge, "Payload Too Large");
+            else if (len > s.budget->input.load())
+                s.reject(*stream, Status::ServiceUnavailable, "Server busy");
+            else {
+                s.budget->input.fetch_sub(len);
+                stream->received += len;
+                stream->request.mutableBody().append({reinterpret_cast<const char*>(data), len});
+            }
+            return 0;
+        };
+        cb.deferred_consume = [](nghttp3_conn*, int64_t id, size_t len, void* p, void*) {
+            get(p).consume(id, len);
+            return 0;
+        };
+        cb.end_stream = [](nghttp3_conn*, int64_t id, void* p, void*) {
+            auto& s = get(p);
+            auto* stream = s.find(id);
+            if (!stream || stream->dispatched || stream->cancelled()) return 0;
+            if (s.earlyStreams.contains(id)) {
+                const auto& req = stream->request;
+                const auto& paths = s.server.cfg.earlyDataGetPaths;
+                if (req.method() != Method::Get || !req.body().empty() ||
+                    !req.header("cookie").empty() || !req.header("authorization").empty() ||
+                    std::find(paths.begin(), paths.end(), req.path()) == paths.end()) {
+                    s.reject(*stream, Status::TooEarly, "Too Early");
+                    return 0;
+                }
+            }
+            stream->dispatched = true;
+            s.server.dispatch(std::move(stream->request), stream->shared_from_this());
+            return 0;
+        };
+        cb.stop_sending = [](nghttp3_conn*, int64_t id, uint64_t err, void* p, void*) {
+            return ngtcp2_conn_shutdown_stream_read(get(p).quic, 0, id, err) ? h3Failure : 0;
+        };
+        cb.reset_stream = [](nghttp3_conn*, int64_t id, uint64_t err, void* p, void*) {
+            return ngtcp2_conn_shutdown_stream_write(get(p).quic, 0, id, err) ? h3Failure : 0;
+        };
+
+        nghttp3_settings opts;
+        nghttp3_settings_default(&opts);
+        opts.max_field_section_size = maxHeaders;
+        if (nghttp3_conn_server_new(&http, &cb, &opts, nullptr, this)) return failure;
+        nghttp3_conn_set_max_client_streams_bidi(http, maxStreams);
+        int64_t control, encoder, decoder;
+        if (ngtcp2_conn_open_uni_stream(quic, &control, nullptr) ||
+            ngtcp2_conn_open_uni_stream(quic, &encoder, nullptr) ||
+            ngtcp2_conn_open_uni_stream(quic, &decoder, nullptr) ||
+            nghttp3_conn_bind_control_stream(http, control) ||
+            nghttp3_conn_bind_qpack_streams(http, encoder, decoder)) return failure;
+        return 0;
+    }
+
+    void reject(Stream& stream, Status status, std::string_view text) {
+        stream.dispatched = true;
+        stream.sendResponse(Response::text(status, text));
+    }
+
+    bool init(const ngtcp2_pkt_hd& hd, const ngtcp2_path& path) {
+        ngtcp2_callbacks cb{};
+        cb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+        cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+        cb.encrypt = ngtcp2_crypto_encrypt_cb;
+        cb.decrypt = ngtcp2_crypto_decrypt_cb;
+        cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+        cb.update_key = ngtcp2_crypto_update_key_cb;
+        cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+        cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+        cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+        cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+        cb.rand = [](uint8_t* dest, size_t len, const ngtcp2_rand_ctx*) { randomBytes(dest, len); };
+        cb.get_new_connection_id2 = [](ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
+                                        size_t length, void* p) {
+            cid->datalen = length;
+            randomBytes(cid->data, length);
+            randomBytes(token->data, sizeof(token->data));
+            return get(p).remember(*cid) ? 0 : failure;
+        };
+        cb.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* p) {
+            auto& s = get(p);
+            auto key = keyOf(*cid);
+            if (s.ids.erase(key)) s.server.routes.erase(key);
+            return 0;
+        };
+        cb.path_validation = [](ngtcp2_conn*, uint32_t, const ngtcp2_path* path,
+                                const ngtcp2_path*, ngtcp2_path_validation_result result, void* p) {
+            if (result == NGTCP2_PATH_VALIDATION_RESULT_SUCCESS) {
+                bh_net::UdpPeer peer{};
+                peer.length = path->remote.addrlen;
+                std::memcpy(&peer.storage, path->remote.addr, peer.length);
+                get(p).ip = peer.ip();
+            }
+            return 0;
+        };
+        cb.recv_tx_key = [](ngtcp2_conn*, ngtcp2_encryption_level level, void* p) {
+            return level == NGTCP2_ENCRYPTION_LEVEL_1RTT ? get(p).setupHttp() : 0;
+        };
+        cb.recv_stream_data = [](ngtcp2_conn* c, uint32_t flags, int64_t id, uint64_t,
+                                 const uint8_t* data, size_t len, void* p, void*) {
+            auto& s = get(p);
+            if (!s.http) return failure;
+            if ((id & 3) == 0 && (flags & NGTCP2_STREAM_DATA_FLAG_0RTT))
+                s.earlyStreams.insert(id);
+            auto n = nghttp3_conn_read_stream2(s.http, id, data, len, flags & NGTCP2_STREAM_DATA_FLAG_FIN,
+                                                ngtcp2_conn_get_timestamp(c));
+            if (n < 0) return failure;
+            s.consume(id, n);
+            return 0;
+        };
+        cb.acked_stream_data_offset = [](ngtcp2_conn*, int64_t id, uint64_t, uint64_t n, void* p, void*) {
+            auto* h = get(p).http;
+            return h && nghttp3_conn_add_ack_offset(h, id, n) ? failure : 0;
+        };
+        cb.extend_max_stream_data = [](ngtcp2_conn*, int64_t id, uint64_t, void* p, void*) {
+            auto* h = get(p).http;
+            return h && nghttp3_conn_unblock_stream(h, id) ? failure : 0;
+        };
+        cb.extend_max_remote_streams_bidi = [](ngtcp2_conn*, uint64_t limit, void* p) {
+            if (get(p).http) nghttp3_conn_set_max_client_streams_bidi(get(p).http, limit);
+            return 0;
+        };
+        cb.stream_reset = [](ngtcp2_conn*, int64_t id, uint64_t, uint64_t, void* p, void*) {
+            auto& s = get(p);
+            if (auto* stream = s.find(id)) stream->cancel();
+            if (s.http) nghttp3_conn_shutdown_stream_read(s.http, id);
+            // A reset before END_STREAM cannot produce an application reply.
+            // Close the send half too so the stream slot can be reclaimed.
+            if (auto* stream = s.find(id); stream && !stream->dispatched)
+                ngtcp2_conn_shutdown_stream_write(s.quic, 0, id, NGHTTP3_H3_REQUEST_CANCELLED);
+            return 0;
+        };
+        cb.recv_stop_sending = [](ngtcp2_conn*, int64_t id, uint64_t, void* p, void*) {
+            auto& s = get(p);
+            if (auto* stream = s.find(id)) stream->cancel();
+            if (s.http) nghttp3_conn_shutdown_stream_write(s.http, id);
+            return 0;
+        };
+        cb.stream_close2 = [](ngtcp2_conn* c, uint32_t flags, int64_t id, uint64_t rx,
+                              uint64_t tx, void* p, void*) {
+            auto& s = get(p);
+            if (s.http) {
+                int rc = nghttp3_conn_close_stream2(s.http, flags, id, rx, tx);
+                if (rc && rc != NGHTTP3_ERR_STREAM_NOT_FOUND) return failure;
+            }
+            if (auto* stream = s.find(id); stream && (flags || !stream->submitted)) stream->cancel();
+            s.earlyStreams.erase(id);
+            s.streams.erase(id);
+            if ((id & 3) == 0) ngtcp2_conn_extend_max_streams_bidi(c, 1);
+            return 0;
+        };
+
+        ngtcp2_settings settings;
+        ngtcp2_settings_default(&settings);
+        settings.initial_ts = now();
+        settings.max_tx_udp_payload_size = 1200;
+        settings.no_pmtud = 1;
+        ngtcp2_transport_params params;
+        ngtcp2_transport_params_default(&params);
+        params.original_dcid = hd.dcid;
+        params.original_dcid_present = 1;
+        params.initial_max_streams_bidi = maxStreams;
+        params.initial_max_streams_uni = 3;
+        params.initial_max_stream_data_bidi_remote = 256 * 1024;
+        params.initial_max_stream_data_uni = 64 * 1024;
+        params.initial_max_data = 1024 * 1024;
+        params.max_idle_timeout = server.cfg.idleTimeoutSeconds * NGTCP2_SECONDS;
+        params.active_connection_id_limit = 4;
+        params.disable_active_migration = !server.cfg.allowQuicMigration;
+        ngtcp2_cid local{};
+        local.datalen = cidSize;
+        randomBytes(local.data, cidSize);
+        if (!remember(hd.dcid) || !remember(local) ||
+            ngtcp2_conn_server_new(&quic, &hd.scid, &local, &path, hd.version,
+                                   &cb, &settings, &params, nullptr, this)) return false;
+        ref.get_conn = [](ngtcp2_crypto_conn_ref* r) { return get(r->user_data).quic; };
+        ref.user_data = this;
+        ssl = SSL_new(server.tls.get());
+        if (!ssl || ngtcp2_crypto_ossl_ctx_new(&crypto, ssl) ||
+            ngtcp2_crypto_ossl_configure_server_session(ssl)) return false;
+        SSL_set_app_data(ssl, &ref);
+        SSL_set_accept_state(ssl);
+        if (!server.cfg.earlyDataGetPaths.empty() && !SSL_set_quic_tls_early_data_enabled(ssl, 1))
+            return false;
+        ngtcp2_conn_set_tls_native_handle(quic, crypto);
+        return true;
+    }
+
+    void reply(Stream& stream) {
+        if (dead || stream.cancelled() || find(stream.id) != &stream) return;
+        auto fields = stream.responseHeaders(server.cfg.allowedOrigin);
+        std::vector<nghttp3_nv> headers;
+        for (auto& [key, value] : fields) {
+            headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(value.data()),
+                               key.size(), value.size(), static_cast<uint8_t>(
+                                   key == "set-cookie" ? NGHTTP3_NV_FLAG_NEVER_INDEX : NGHTTP3_NV_FLAG_NONE)});
+        }
+        // ngtcp2 can retransmit these bytes until stream_close2. Keep the
+        // response owner in streams even after nghttp3 has emitted FIN.
+        nghttp3_data_reader reader{};
+        reader.read_data = [](nghttp3_conn*, int64_t id, nghttp3_vec* vec, size_t,
+                              uint32_t* flags, void* p, void*) -> nghttp3_ssize {
+            auto* stream = get(p).find(id);
+            if (!stream) return h3Failure;
+            auto body = stream->response.body();
+            vec[0].base = reinterpret_cast<uint8_t*>(const_cast<char*>(body.data()));
+            vec[0].len = body.size();
+            *flags |= NGHTTP3_DATA_FLAG_EOF;
+            return 1;
+        };
+        const bool noBody = stream.method == "HEAD" || stream.response.body().empty();
+        if (nghttp3_conn_submit_response(http, stream.id, headers.data(), headers.size(),
+                                         noBody ? nullptr : &reader)) return stream.reset();
+        flush();
+    }
+
+    void send(const ngtcp2_path& path, const uint8_t* buf, size_t len) {
+        bh_net::UdpPeer peer{};
+        peer.length = path.remote.addrlen;
+        std::memcpy(&peer.storage, path.remote.addr, peer.length);
+        server.socket.sendTo(peer, {reinterpret_cast<const char*>(buf), len});
+    }
+
+    void schedule(ngtcp2_tstamp deadline) {
+        if (scheduled <= deadline) return;
+        if (timer) server.loop->invalidateTimer(timer);
+        scheduled = deadline;
+        auto ts = now();
+        double delay = deadline > ts ? double(deadline - ts) / NGTCP2_SECONDS : 0;
+        timer = server.loop->runAfter(std::max(0.001, delay), [weak = weak_from_this()] {
+            auto s = weak.lock();
+            if (!s || s->dead) return;
+            s->timer = 0;
+            s->scheduled = UINT64_MAX;
+            auto ts = now();
+            if (ts >= ngtcp2_conn_get_expiry2(s->quic) && ngtcp2_conn_handle_expiry(s->quic, ts))
+                return s->retire();
+            s->flush();
+        });
+    }
+
+    void flush() {
+        if (dead) return;
+        const auto ts = now();
+        auto quantum = ngtcp2_conn_get_send_quantum2(quic);
+        size_t sent = 0;
+        uint8_t packet[1200];
+        for (unsigned i = 0; i < 128; ++i) {
+            ngtcp2_path_storage path;
+            ngtcp2_path_storage_zero(&path);
+            ngtcp2_pkt_info pi{};
+            int64_t id = -1;
+            int fin = 0;
+            nghttp3_vec src[16];
+            ngtcp2_vec data[16];
+            nghttp3_ssize count = 0;
+            if (http && ngtcp2_conn_get_max_data_left2(quic)) {
+                count = nghttp3_conn_writev_stream(http, &id, &fin, src, 16);
+                if (count < 0) return retire();
+                for (int j = 0; j < count; ++j) data[j] = {src[j].base, src[j].len};
+            }
+            ngtcp2_ssize used = -1;
+            auto len = ngtcp2_conn_writev_stream(quic, &path.path, &pi, packet, sizeof(packet),
+                &used, fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0, id, data, count, ts);
+            if (len == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                nghttp3_conn_block_stream(http, id);
+                continue;
+            }
+            if (len == NGTCP2_ERR_STREAM_SHUT_WR || len == NGTCP2_ERR_STREAM_NOT_FOUND) {
+                nghttp3_conn_shutdown_stream_write(http, id);
+                continue;
+            }
+            if (len < 0) return retire();
+            if (used >= 0 && id >= 0 && nghttp3_conn_add_write_offset(http, id, used)) return retire();
+            if (!len) break;
+            send(path.path, packet, len);
+            sent += len;
+            if (sent >= quantum) break;
+        }
+        ngtcp2_conn_update_pkt_tx_time(quic, ts);
+        schedule(ngtcp2_conn_get_expiry2(quic));
+    }
+
+    void close() {
+        ngtcp2_ccerr error;
+        ngtcp2_ccerr_default(&error);
+        ngtcp2_ccerr_set_application_error(&error, NGHTTP3_H3_NO_ERROR, nullptr, 0);
+        uint8_t packet[1200];
+        ngtcp2_path_storage path;
+        ngtcp2_path_storage_zero(&path);
+        auto n = ngtcp2_conn_write_connection_close(quic, &path.path, nullptr, packet,
+                                                    sizeof(packet), &error, now());
+        if (n > 0) send(path.path, packet, n);
+        retire();
+    }
+};
+
+StreamResult Stream::sendResponse(Response&& value) {
+    if (cancelled() || submitted.exchange(true)) return StreamResult::Closed;
+    const size_t bytes = value.fileSize() ? value.fileSize() : value.body().size();
+    auto left = budget->output.load();
+    do {
+        if (bytes > left) {
+            loop->queueInLoop([self = shared_from_this()] { self->reset(); });
+            return StreamResult::Closed;
+        }
+    } while (!budget->output.compare_exchange_weak(left, left - bytes));
+    reserved = bytes;
+    prepareResponse(std::move(value));
+    loop->queueInLoop([self = shared_from_this()] {
+        if (auto session = self->owner.lock()) session->reply(*self);
+    });
+    return StreamResult::Accepted;
+}
+
+void Stream::reset() {
+    if (auto s = owner.lock(); s && !s->dead && s->find(id) == this) {
+        cancel();
+        nghttp3_conn_shutdown_stream_write(s->http, id);
+        ngtcp2_conn_shutdown_stream(s->quic, 0, id, NGHTTP3_H3_REQUEST_CANCELLED);
+        s->flush();
+    }
+}
+
+Listener::Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn)
+    : loop(eventLoop), cfg(config), dispatch(std::move(fn)),
+      socket(loop, cfg.host, cfg.port, {.onDatagram = [this](auto&, const auto& peer, auto data) {
+          receive(peer, data);
+      }}) {
+    static const int init = ngtcp2_crypto_ossl_init();
+    if (init || !tls || !SSL_CTX_set_min_proto_version(tls.get(), TLS1_3_VERSION) ||
+        !SSL_CTX_use_certificate_chain_file(tls.get(), cfg.tlsCertPath.c_str()) ||
+        !SSL_CTX_use_PrivateKey_file(tls.get(), cfg.tlsKeyPath.c_str(), SSL_FILETYPE_PEM) ||
+        !SSL_CTX_check_private_key(tls.get())) throw std::runtime_error("HTTP/3 TLS initialization failed");
+    if (!cfg.earlyDataGetPaths.empty()) {
+        static constexpr unsigned char context[] = "bh_http/h3";
+        // Keep OpenSSL's single-use anti-replay cache. Tickets are local to
+        // this listener and expire on restart or configuration changes.
+        if (!SSL_CTX_set_session_id_context(tls.get(), context, sizeof(context) - 1) ||
+            !SSL_CTX_set_max_early_data(tls.get(), UINT32_MAX))
+            throw std::runtime_error("Unable to enable QUIC early data");
+        SSL_CTX_set_timeout(tls.get(), 600);
+        SSL_CTX_sess_set_cache_size(tls.get(), 4096);
+    }
+    SSL_CTX_set_alpn_select_cb(tls.get(), [](SSL*, const unsigned char** out, unsigned char* len,
+                                             const unsigned char* in, unsigned int size, void*) -> int {
+        for (unsigned int i = 0; i < size;) {
+            auto n = in[i++];
+            if (n > size - i) break;
+            if (n == 2 && std::memcmp(in + i, "h3", 2) == 0) {
+                *out = in + i;
+                *len = 2;
+                return SSL_TLSEXT_ERR_OK;
+            }
+            i += n;
+        }
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }, nullptr);
+    local = bh_net::UdpPeer::fromIpPort(cfg.host, cfg.port);
+    socket.start();
+}
+
+void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
+    auto* bytes = reinterpret_cast<const uint8_t*>(packet.data());
+    ngtcp2_version_cid header{};
+    if (ngtcp2_pkt_decode_version_cid(&header, bytes, packet.size(), cidSize)) return;
+    auto addr = peer.storage;
+    ngtcp2_path path{{reinterpret_cast<sockaddr*>(&local.storage), local.length},
+                     {reinterpret_cast<sockaddr*>(&addr), peer.length}, nullptr};
+    std::shared_ptr<Session> session;
+    auto it = routes.find({reinterpret_cast<const char*>(header.dcid), header.dcidlen});
+    if (it != routes.end()) session = it->second.lock();
+    if (!session) {
+        if (draining || connections.size() >= cfg.maxQuicConnections) return;
+        ngtcp2_pkt_hd hd{};
+        if (ngtcp2_accept(&hd, bytes, packet.size())) return;
+        session = std::make_shared<Session>(*this);
+        session->ip = peer.ip();
+        if (!session->init(hd, path)) return session->retire();
+        connections.insert(session);
+    }
+    ngtcp2_pkt_info pi{};
+    int rc = ngtcp2_conn_read_pkt(session->quic, &path, &pi, bytes, packet.size(), now());
+    if (rc) return session->retire();
+    session->flush();
+}
+
+void Listener::drain() {
+    draining = true;
+    auto active = connections;
+    for (auto& s : active) {
+        if (!s->http) continue;
+        nghttp3_conn_shutdown(s->http);
+        s->flush();
+    }
+}
+
+bool Listener::busy() const {
+    for (const auto& s : connections) if (!s->streams.empty()) return true;
+    return false;
+}
+
+Listener::~Listener() {
+    while (!connections.empty()) {
+        auto session = *connections.begin();
+        session->close();
+    }
+    socket.stop();
+}
+} // namespace
+
+std::unique_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn) {
+    return std::make_unique<Listener>(loop, cfg, std::move(fn));
+}
+} // namespace bh_http

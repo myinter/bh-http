@@ -1,0 +1,17 @@
+{
+  "name": "bhcpphptoolkit",
+  "version-semver": "0.2.0",
+  "description": "A header-only high-performance C++ toolkit with pooled containers, segmented memory utilities, and lightweight synchronization primitives.",
+  "homepage": "https://github.com/myinter/BHCppHPToolKit",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

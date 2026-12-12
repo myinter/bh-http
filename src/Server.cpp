@@ -1,0 +1,669 @@
+#include "Exchange.hpp"
+#ifdef BH_HTTP_ENABLE_H3
+#include "Http3Server.hpp"
+#endif
+#ifdef BH_HTTP_ENABLE_H2
+#include "Http2Session.hpp"
+#endif
+#include "bh_http/HttpStream.hpp"
+#include <chrono>
+#include <thread>
+#include "bh_http/Server.hpp"
+#include "bh_http/HttpParser.hpp"
+
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
+
+#include <trantor/net/EventLoopThread.h>
+#include <trantor/net/EventLoopThreadPool.h>
+#include <trantor/net/InetAddress.h>
+#include <trantor/net/TcpConnection.h>
+#include <trantor/net/TcpServer.h>
+#include <trantor/utils/MsgBuffer.h>
+
+#include <atomic>
+#include <csignal>
+#include <deque>
+#include <future>
+#include <iostream>
+#include <unordered_map>
+#include <vector>
+
+namespace bh_http {
+
+namespace {
+
+std::atomic<std::uint64_t> nextWsChannelId{1'000'000};
+std::atomic<bool> signalReceived{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+void handleSignal(int) {
+    signalReceived.store(true, std::memory_order_relaxed);
+}
+
+const char* reasonPhrase(Status status) noexcept {
+    switch (status) {
+        case Status::Ok: return "OK";
+        case Status::Created: return "Created";
+        case Status::NoContent: return "No Content";
+        case Status::PartialContent: return "Partial Content";
+        case Status::NotModified: return "Not Modified";
+        case Status::BadRequest: return "Bad Request";
+        case Status::Unauthorized: return "Unauthorized";
+        case Status::Forbidden: return "Forbidden";
+        case Status::NotFound: return "Not Found";
+        case Status::MethodNotAllowed: return "Method Not Allowed";
+        case Status::Conflict: return "Conflict";
+        case Status::PayloadTooLarge: return "Payload Too Large";
+        case Status::TooEarly: return "Too Early";
+        case Status::TooManyRequests: return "Too Many Requests";
+        case Status::InternalServerError: return "Internal Server Error";
+        case Status::ServiceUnavailable: return "Service Unavailable";
+    }
+    return "OK";
+}
+
+void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
+                       Response&& res,
+                       bool keepAlive,
+                       std::string_view allowedOrigin,
+                       std::string_view requestOrigin) {
+    if (!conn || !conn->connected()) return;
+
+    const bool hasFile = !res.filePath().empty() && res.fileSize() > 0;
+    const std::size_t contentLength = hasFile ? res.fileSize() : res.body().size();
+
+    auto headerBuf = make_segmented_shared<trantor::MsgBuffer>(256);
+    std::string head;
+    head.reserve(256);
+    head += "HTTP/1.1 ";
+    head += std::to_string(static_cast<std::uint16_t>(res.status()));
+    head.push_back(' ');
+    head += reasonPhrase(res.status());
+    head += "\r\nContent-Type: ";
+    head.append(res.contentType());
+    head += "\r\nContent-Length: ";
+    head += std::to_string(contentLength);
+    if (!res.cacheControl().empty()) {
+        head += "\r\nCache-Control: ";
+        head.append(res.cacheControl());
+    }
+    if (!res.setCookieHeader().empty()) {
+        head += "\r\nSet-Cookie: ";
+        head.append(res.setCookieHeader());
+    }
+    if (!allowedOrigin.empty() && requestOrigin == allowedOrigin) {
+        head += "\r\nAccess-Control-Allow-Origin: ";
+        head.append(allowedOrigin);
+        head += "\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin";
+    }
+    for (const auto& [name, value] : res.extraHeaders()) {
+        head += "\r\n";
+        head.append(name.view());
+        head += ": ";
+        head.append(value.view());
+    }
+    head += keepAlive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n";
+    headerBuf->append(head);
+
+    if (hasFile) {
+        conn->send(headerBuf);
+        std::string filePathStr(res.filePath());
+        conn->sendFile(filePathStr.c_str(),
+                       static_cast<long long>(res.fileOffset()),
+                       static_cast<long long>(res.fileSize()));
+    } else if (res.sharedBody()) {
+        auto owner = res.sharedBody();
+        const auto view = owner->view();
+        conn->sendBuffers(std::move(headerBuf), std::move(owner), view);
+    } else if (!res.body().empty()) {
+        auto bodyOwner = make_segmented_shared<PooledString>(std::move(res.mutableBody()));
+        const auto view = bodyOwner->view();
+        conn->sendBuffers(std::move(headerBuf), std::move(bodyOwner), view);
+    } else {
+        conn->send(headerBuf);
+    }
+
+    if (!keepAlive) {
+        conn->shutdown();
+    }
+}
+
+struct ConnectionContext;
+
+struct Http1Stream final : IHttpStream, std::enable_shared_from_this<Http1Stream> {
+    std::weak_ptr<trantor::TcpConnection> connection;
+    std::weak_ptr<ConnectionContext> context;
+    std::uint64_t id = 0;
+    std::atomic<bool> submitted{false};
+    std::atomic<bool> aborted{false};
+    std::function<void()> cancelHandler;
+    bool ready = false;
+    bool keepAlive = true;
+    std::string origin;
+    Response response;
+    std::size_t reserved = 0;
+
+    HttpProtocol protocol() const noexcept override { return HttpProtocol::Http1; }
+    std::uint64_t streamId() const noexcept override { return id; }
+    bool cancelled() const noexcept override { return aborted.load(); }
+    std::size_t writableBytes() const noexcept override { return 0; } // no chunk producer yet
+    StreamResult sendResponse(Response&& value) override;
+    void onCancel(std::function<void()> callback) override {
+        if (cancelled()) {
+            if (callback) callback();
+        } else {
+            cancelHandler = std::move(callback);
+        }
+    }
+    void cancel() {
+        if (!aborted.exchange(true) && cancelHandler) {
+            auto callback = std::move(cancelHandler);
+            callback();
+        }
+    }
+    void reset() override {
+        cancel();
+        if (auto conn = connection.lock()) conn->forceClose();
+    }
+};
+
+struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
+    HttpParser parser;
+#ifdef BH_HTTP_ENABLE_H2
+    std::shared_ptr<Http2Session> h2;
+#endif
+    std::shared_ptr<WebSocketConnection> ws;
+    std::deque<std::shared_ptr<Http1Stream>> pending;
+    std::string allowedOrigin, altSvc;
+    std::atomic<std::size_t> remaining;
+    std::uint64_t sequence = 0;
+    bool closing = false;
+
+    explicit ConnectionContext(const ServerConfig& cfg)
+        : parser(cfg.maxBodyBytes), allowedOrigin(cfg.allowedOrigin), altSvc(detail::altSvc(cfg)),
+          remaining(cfg.maxQueuedResponseBytes) {}
+
+    HttpStreamPtr open(const trantor::TcpConnectionPtr& conn, bool keepAlive,
+                       std::string_view origin = {}) {
+        auto stream = std::make_shared<Http1Stream>();
+        stream->context = weak_from_this();
+        stream->connection = conn;
+        stream->id = ++sequence;
+        stream->keepAlive = keepAlive;
+        stream->origin = origin;
+        pending.push_back(stream);
+        closing = !keepAlive;
+        return stream;
+    }
+
+    void flushReady(const trantor::TcpConnectionPtr& conn) {
+        // Only one response at a time may occupy the transport write queue.
+        while (!pending.empty() && pending.front()->ready && conn->connected() &&
+               !conn->outputPending()) {
+            auto slot = std::move(pending.front());
+            pending.pop_front();
+            remaining.fetch_add(slot->reserved);
+            if (!altSvc.empty()) slot->response.addHeader("Alt-Svc", altSvc);
+            writeHttpResponse(conn, std::move(slot->response), slot->keepAlive,
+                              allowedOrigin, slot->origin);
+            if (!slot->keepAlive) break;
+        }
+    }
+};
+
+StreamResult Http1Stream::sendResponse(Response&& value) {
+    auto ctx = context.lock();
+    auto conn = connection.lock();
+    if (!ctx || !conn || cancelled() || submitted.exchange(true)) return StreamResult::Closed;
+
+    // Reserve before posting so worker completions waiting on the loop count too.
+    // Files remain on disk until their turn. Never drop a completed write's reply
+    // in favour of a retryable error: close on an exhausted response budget.
+    const auto bytes = value.body().size();
+    auto available = ctx->remaining.load();
+    do {
+        if (bytes > available) {
+            conn->getLoop()->runInLoop([self = shared_from_this()] { self->reset(); });
+            return StreamResult::Closed;
+        }
+    } while (!ctx->remaining.compare_exchange_weak(available, available - bytes));
+    reserved = bytes;
+    response = std::move(value);
+    conn->getLoop()->runInLoop([self = shared_from_this(), conn, ctx] {
+        if (self->cancelled()) return;
+        self->ready = true;
+        ctx->flushReady(conn);
+    });
+    return StreamResult::Accepted;
+}
+
+Response executeRoute(const RouteMatch& matched, Request& req) {
+    try {
+        std::function<Response(std::size_t, Request&)> invoke =
+            [&](std::size_t idx, Request& r) -> Response {
+            if (idx >= matched.middlewares.size()) {
+                return matched.handler(r);
+            }
+            return matched.middlewares[idx](r, [&](Request& nextReq) {
+                return invoke(idx + 1, nextReq);
+            });
+        };
+        return invoke(0, req);
+    } catch (const std::exception& e) {
+        std::cerr << "bh_http handler: " << e.what() << '\n';
+        return Response::text(Status::InternalServerError, "Internal server error");
+    } catch (...) {
+        std::cerr << "bh_http handler: unknown exception\n";
+        return Response::text(Status::InternalServerError, "Internal server error");
+    }
+}
+
+// All parameters are taken by value so C++20 stores them inside the coroutine frame
+// rather than dangling on a temporary lambda closure.
+bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteMatch matched) {
+    stream->sendResponse(executeRoute(matched, request));
+    co_return;
+}
+
+// Protocol adapters deliver a normalized Request and their own stream.
+// Scheduling and application routing never depend on TCP or H1 ordering.
+void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
+                     std::string_view allowedOrigin, Request&& request, HttpStreamPtr stream) {
+    // CORS preflight fast path
+    if (request.method() == Method::Options && !allowedOrigin.empty()) {
+        Response preflight(Status::NoContent);
+        preflight.addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+        preflight.addHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+        preflight.addHeader("Access-Control-Max-Age", "7200");
+        stream->sendResponse(std::move(preflight));
+        return;
+    }
+
+    PathParams params;
+    const auto matched = router.match(request.method(), request.path(), params);
+    if (!matched.found) {
+        const auto code = matched.methodNotAllowed ? Status::MethodNotAllowed : Status::NotFound;
+        stream->sendResponse(Response::text(code, reasonPhrase(code)));
+        return;
+    }
+    request.params() = params;
+    if (matched.dispatch == Dispatch::Inline) {
+        stream->sendResponse(executeRoute(matched, request));
+    } else if (!pool.dispatchLazy([&] {
+        return runWorkerRequest(stream, std::move(request), matched);
+    })) {
+        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+    }
+}
+
+template<class F>
+auto onLoop(trantor::EventLoop* loop, F fn) {
+    auto task = std::make_shared<std::packaged_task<decltype(fn())()>>(std::move(fn));
+    auto result = task->get_future();
+    loop->queueInLoop([task] { (*task)(); });
+    return result.get();
+}
+
+}  // namespace
+
+struct Server::Impl {
+    trantor::EventLoopThread mainLoopThread;
+    trantor::EventLoop* mainLoop = nullptr;
+    std::shared_ptr<trantor::EventLoopThreadPool> ioLoopPool;
+    std::unique_ptr<bh_net::CoroutinePool> pool;
+    std::unique_ptr<trantor::TcpServer> httpServer;
+#ifdef BH_HTTP_ENABLE_H3
+    std::unique_ptr<Http3Server> h3;
+#endif
+    std::unordered_map<std::string, WebSocketHandlers> wsRoutes;
+    std::vector<std::unique_ptr<bh_net::TcpEndpoint>> tcpEndpoints;
+    std::vector<std::unique_ptr<bh_net::UdpEndpoint>> udpEndpoints;
+    std::vector<std::function<void()>> shutdownCallbacks;
+    std::atomic<bool> started{false};
+    std::atomic<bool> stopped{false};
+    std::promise<void> stopSignal;
+    std::shared_future<void> stopFuture;
+    std::thread controller;
+    std::atomic<std::uint16_t> port{0};
+
+    Impl() : stopFuture(stopSignal.get_future().share()) {
+        mainLoopThread.run();
+        mainLoop = mainLoopThread.getLoop();
+    }
+};
+
+Server::Server(ServerConfig config)
+    : config_(std::move(config)), impl_(std::make_unique<Impl>()) {}
+
+Server::~Server() {
+    stop();
+    if (impl_->controller.joinable()) impl_->controller.join();
+}
+
+void Server::ws(std::string path, WebSocketHandlers handlers) {
+    impl_->wsRoutes[std::move(path)] = std::move(handlers);
+}
+
+std::uint16_t Server::listenTcp(std::string host,
+                                std::uint16_t port,
+                                std::shared_ptr<bh_net::ICodec> codec,
+                                bh_net::TcpHandlers handlers,
+                                std::size_t ioThreads) {
+    trantor::InetAddress addr(host, port, host.find(':') != std::string::npos);
+    if (addr.isUnspecified()) throw std::invalid_argument("Invalid TCP bind address");
+    auto endpoint = std::make_unique<bh_net::TcpEndpoint>(
+        impl_->mainLoop, addr, "bh-tcp", std::move(codec), std::move(handlers), ioThreads);
+    endpoint->start();
+    {
+        std::promise<void> listening;
+        impl_->mainLoop->queueInLoop([&listening] { listening.set_value(); });
+        listening.get_future().wait();
+    }
+    const auto bound = endpoint->boundPort();
+    impl_->tcpEndpoints.push_back(std::move(endpoint));
+    return bound;
+}
+
+std::uint16_t Server::listenUdp(std::string host,
+                                std::uint16_t port,
+                                bh_net::UdpHandlers handlers,
+                                std::size_t maxDatagramBytes) {
+    auto endpoint = std::make_unique<bh_net::UdpEndpoint>(
+        impl_->mainLoop, std::move(host), port, std::move(handlers), maxDatagramBytes);
+    endpoint->start();
+    {
+        std::promise<void> listening;
+        impl_->mainLoop->queueInLoop([&listening] { listening.set_value(); });
+        listening.get_future().wait();
+    }
+    const auto bound = endpoint->boundPort();
+    impl_->udpEndpoints.push_back(std::move(endpoint));
+    return bound;
+}
+
+void Server::scheduleAfter(double delaySeconds, std::function<void()> task) {
+    impl_->mainLoop->runAfter(delaySeconds, std::move(task));
+}
+
+void Server::scheduleEvery(double intervalSeconds, std::function<void()> task) {
+    impl_->mainLoop->runEvery(intervalSeconds, std::move(task));
+}
+
+void Server::onShutdown(std::function<void()> callback) {
+    impl_->shutdownCallbacks.push_back(std::move(callback));
+}
+
+void Server::start() {
+    if (config_.tlsCertPath.empty() != config_.tlsKeyPath.empty())
+        throw std::invalid_argument("TLS requires both certificate and key");
+    if (config_.enableHttp2 && config_.tlsCertPath.empty())
+        throw std::invalid_argument("HTTP/2 requires TLS");
+#ifndef BH_HTTP_ENABLE_H2
+    if (config_.enableHttp2) throw std::invalid_argument("Rebuild with BH_HTTP_ENABLE_H2=ON");
+#endif
+#ifndef BH_HTTP_ENABLE_H3
+    if (config_.enableHttp3) throw std::invalid_argument("Rebuild with BH_HTTP_ENABLE_H3=ON");
+#endif
+    if (config_.enableHttp3 && (config_.tlsCertPath.empty() || !config_.port || !config_.maxQuicConnections))
+        throw std::invalid_argument("HTTP/3 requires TLS, a fixed port and a positive connection limit");
+    if (!config_.maxPipelineDepth || !config_.maxQueuedResponseBytes)
+        throw std::invalid_argument("HTTP queue limits must be positive");
+    if (impl_->stopped || impl_->started.exchange(true)) return;
+
+    bh_net::CoroutinePool::configureHugePages(config_.hugePages);
+    const unsigned cpus = bh_net::CoroutinePool::availableCpuCount();
+    const unsigned workers = config_.workers == 0 ? cpus : config_.workers;
+    const unsigned ioThreads = config_.ioThreads == 0 ? cpus : config_.ioThreads;
+
+    impl_->pool = std::make_unique<bh_net::CoroutinePool>(
+        workers, config_.coroutinesPerWorker, config_.pinThreadsToCpu);
+
+    impl_->ioLoopPool = std::make_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
+    impl_->ioLoopPool->start();
+    auto ioLoops = impl_->ioLoopPool->getLoops();
+    if (config_.pinThreadsToCpu) {
+        for (std::size_t i = 0; i < ioLoops.size(); ++i) {
+            const unsigned cpu = static_cast<unsigned>(i % cpus);
+            ioLoops[i]->runInLoop([cpu] { multi_platforms::bindCurrentThreadToCPU(cpu); });
+        }
+    }
+
+    trantor::InetAddress addr(config_.host, config_.port, config_.host.find(':') != std::string::npos);
+    if (addr.isUnspecified()) throw std::invalid_argument("Invalid TCP bind address");
+    impl_->httpServer = std::make_unique<trantor::TcpServer>(
+        impl_->mainLoop, addr, "bh-http", /*reUseAddr=*/true, /*reUsePort=*/true);
+    impl_->httpServer->setIoLoops(ioLoops);
+    if (config_.idleTimeoutSeconds > 0) {
+        impl_->httpServer->kickoffIdleConnections(config_.idleTimeoutSeconds);
+    }
+    if (!config_.tlsCertPath.empty() && !config_.tlsKeyPath.empty()) {
+        auto policy = trantor::TLSPolicy::defaultServerPolicy(
+            config_.tlsCertPath, config_.tlsKeyPath);
+        policy->setAlpnProtocols(config_.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
+                                                     : std::vector<std::string>{"http/1.1"});
+        impl_->httpServer->enableSSL(std::move(policy));
+    }
+
+    auto dispatch = [this](Request&& req, HttpStreamPtr stream) {
+        if (impl_->stopped) {
+            stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
+            return;
+        }
+        dispatchRequest(router_, *impl_->pool, config_.allowedOrigin,
+                        std::move(req), std::move(stream));
+    };
+#ifdef BH_HTTP_ENABLE_H3
+    if (config_.enableHttp3) {
+        onLoop(impl_->mainLoop, [&] {
+            impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch);
+        });
+    }
+#endif
+    impl_->httpServer->setConnectionCallback([this, dispatch](const trantor::TcpConnectionPtr& conn) {
+        if (conn->connected()) {
+            auto ctx = std::make_shared<ConnectionContext>(config_);
+            conn->setContext(ctx);
+#ifdef BH_HTTP_ENABLE_H2
+            if (config_.enableHttp2 && conn->applicationProtocol() == "h2") {
+                ctx->h2 = Http2Session::create(conn, config_, dispatch);
+                if (!ctx->h2) return conn->forceClose();
+                ctx->h2->flush();
+            }
+#endif
+        } else {
+            if (auto ctx = conn->getContext<ConnectionContext>()) {
+#ifdef BH_HTTP_ENABLE_H2
+                if (ctx->h2) ctx->h2->disconnect();
+#endif
+                for (auto& stream : ctx->pending) stream->cancel();
+                if (ctx->ws) ctx->ws->onDisconnected();
+            }
+            conn->clearContext();
+        }
+    });
+
+    impl_->httpServer->setWriteCompleteCallback([](const trantor::TcpConnectionPtr& conn) {
+        if (auto ctx = conn->getContext<ConnectionContext>()) {
+#ifdef BH_HTTP_ENABLE_H2
+            if (ctx->h2) return ctx->h2->flush();
+#endif
+            ctx->flushReady(conn);
+        }
+    });
+
+    impl_->httpServer->setRecvMessageCallback([this, dispatch](const trantor::TcpConnectionPtr& conn,
+                                                     trantor::MsgBuffer* buf) {
+        auto ctx = conn->getContext<ConnectionContext>();
+#ifdef BH_HTTP_ENABLE_H2
+        if (ctx && ctx->h2) {
+            if (impl_->stopped) ctx->h2->drain();
+            return ctx->h2->receive(*buf);
+        }
+#endif
+        if (!ctx || ctx->closing || impl_->stopped) {
+            buf->retrieveAll();
+            return;
+        }
+
+        // Already upgraded to WebSocket
+        if (ctx->ws) {
+            if (!ctx->ws->onData(*buf)) {
+                conn->forceClose();
+            }
+            return;
+        }
+
+        auto fail = [&](Status code) {
+            buf->retrieveAll();
+            ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
+        };
+        std::vector<ParsedRequest> parsed;
+        while (!ctx->closing && buf->readableBytes() && !impl_->stopped) {
+            if (ctx->pending.size() >= config_.maxPipelineDepth) {
+                fail(Status::ServiceUnavailable);
+                return;
+            }
+            parsed.clear();
+            const auto status = ctx->parser.parse(*buf, parsed, 1);
+            if (status == ParseStatus::BadRequest) return fail(Status::BadRequest);
+            if (status == ParseStatus::PayloadTooLarge) return fail(Status::PayloadTooLarge);
+            if (parsed.empty()) return;
+            auto& item = parsed.front();
+            item.request.setRemoteIp(conn->peerAddr().toIp());
+
+            // Check WebSocket upgrade
+            if (item.isWebSocketUpgrade && item.request.method() == Method::Get) {
+                const auto wsIt = impl_->wsRoutes.find(std::string(item.request.path()));
+                if (wsIt != impl_->wsRoutes.end()) {
+                    const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request);
+                    if (handshake.empty() || !ctx->pending.empty() || conn->outputPending())
+                        return fail(Status::BadRequest);
+                    conn->send(handshake);
+                    auto wsConn = std::make_shared<WebSocketConnection>(
+                        nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
+                        conn, wsIt->second, config_.maxWsMessageBytes);
+                    ctx->ws = wsConn;
+                    if (wsIt->second.onOpen) {
+                        wsIt->second.onOpen(wsConn, item.request);
+                    }
+                    if (buf->readableBytes() > 0 && !wsConn->onData(*buf)) {
+                        conn->forceClose();
+                    }
+                    return;
+                }
+            }
+
+            auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"));
+            dispatch(std::move(item.request), std::move(stream));
+        }
+    });
+
+    impl_->controller = std::thread([this] {
+        impl_->stopped.wait(false);
+        drain();
+    });
+    impl_->httpServer->start();
+    onLoop(impl_->mainLoop, [this] {
+        if (!impl_->stopped) impl_->port = impl_->httpServer->address().toPort();
+    });
+}
+
+int Server::run() {
+    start();
+    signalReceived = false;
+    const auto previousInt = std::signal(SIGINT, handleSignal);
+    const auto previousTerm = std::signal(SIGTERM, handleSignal);
+    while (impl_->stopFuture.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if (signalReceived.load()) stop();
+    }
+    std::signal(SIGINT, previousInt);
+    std::signal(SIGTERM, previousTerm);
+    return 0;
+}
+
+void Server::stop() {
+    if (!impl_->stopped.exchange(true)) {
+        if (!impl_->controller.joinable()) return drain();
+        impl_->stopped.notify_all();
+    }
+    // Callbacks must return before the controller can join their loops.
+    if (trantor::EventLoop::getEventLoopOfCurrentThread() ||
+        (impl_->pool && impl_->pool->onWorkerThread()) ||
+        std::this_thread::get_id() == impl_->controller.get_id()) return;
+    impl_->stopFuture.wait();
+}
+
+void Server::drain() {
+    auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
+                                  : std::vector<trantor::EventLoop*>{};
+    auto barrier = [&] {
+        for (auto* loop : loops) onLoop(loop, [] {});
+    };
+    if (impl_->httpServer) {
+        auto connections = onLoop(impl_->mainLoop, [this] {
+#ifdef BH_HTTP_ENABLE_H3
+            if (impl_->h3) impl_->h3->drain();
+#endif
+            impl_->port = 0;
+            return impl_->httpServer->stopAccepting();
+        });
+        barrier(); // finish dispatch before shutting the worker queues
+        impl_->pool->stop();
+        barrier(); // publish all worker replies before checking transport buffers
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(config_.drainTimeoutMs);
+        do {
+            std::atomic<bool> busy{false};
+            for (const auto& conn : connections) {
+                conn->getLoop()->queueInLoop([conn, &busy] {
+                    if (!conn->connected()) return;
+                    auto ctx = conn->getContext<ConnectionContext>();
+#ifdef BH_HTTP_ENABLE_H2
+                    if (ctx && ctx->h2) {
+                        ctx->h2->drain();
+                        if (ctx->h2->busy() || conn->outputPending()) busy = true;
+                        else conn->shutdown();
+                        return;
+                    }
+#endif
+                    if (ctx) ctx->flushReady(conn);
+                    if (conn->outputPending() || (ctx && !ctx->pending.empty())) busy = true;
+                    else conn->shutdown();
+                });
+            }
+            barrier();
+#ifdef BH_HTTP_ENABLE_H3
+            if (impl_->h3 && onLoop(impl_->mainLoop, [this] { return impl_->h3->busy(); })) busy = true;
+#endif
+            if (!busy) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (std::chrono::steady_clock::now() < deadline);
+#ifdef BH_HTTP_ENABLE_H3
+        if (impl_->h3) onLoop(impl_->mainLoop, [this] { impl_->h3.reset(); });
+#endif
+        impl_->httpServer->stop();
+        barrier();
+        onLoop(impl_->mainLoop, [] {}); // process connectionClosed
+        barrier(); // process connectDestroyed before releasing I/O loops
+    } else if (impl_->pool) {
+        impl_->pool->stop();
+    }
+    for (auto& tcp : impl_->tcpEndpoints) tcp->stop();
+    for (auto& udp : impl_->udpEndpoints) udp->stop();
+    impl_->ioLoopPool.reset();
+    for (auto& cb : impl_->shutdownCallbacks) {
+        try {
+            if (cb) cb();
+        } catch (...) {
+            std::cerr << "bh_http shutdown callback failed\n";
+        }
+    }
+    impl_->stopSignal.set_value();
+}
+
+std::uint16_t Server::boundPort() const noexcept {
+    return impl_->port.load();
+}
+
+}  // namespace bh_http

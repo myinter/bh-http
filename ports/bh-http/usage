@@ -1,0 +1,9 @@
+bh-http provides CMake targets:
+
+    find_package(bh-http CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE bh::http)
+
+Optional features:
+    bh-http[json]   (enabled by default: yyjson + jsoncpp)
+    bh-http[http2]  (HTTP/2 over TLS via nghttp2)
+    bh-http[http3]  (HTTP/3 over QUIC via ngtcp2 + nghttp3 + OpenSSL 3.5+)

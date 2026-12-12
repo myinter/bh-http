@@ -1,0 +1,76 @@
+#pragma once
+
+#include "HttpTypes.hpp"
+#include "bh_net/Channel.hpp"
+
+#include <trantor/net/TcpConnection.h>
+#include <trantor/utils/MsgBuffer.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace bh_http {
+
+struct WebSocketHandlers {
+    std::function<void(const bh_net::ChannelPtr&, const Request&)> onOpen;
+    std::function<void(const bh_net::ChannelPtr&, std::string_view, bool isBinary)> onMessage;
+    std::function<void(const bh_net::ChannelPtr&)> onClose;
+#ifdef BH_HTTP_ENABLE_JSON
+    bh_net::JsonHandler onJson;
+#endif
+};
+
+// RFC 6455 WebSocket server connection implementing bh_net::IMessageChannel.
+class WebSocketConnection final : public bh_net::IMessageChannel,
+                                  public std::enable_shared_from_this<WebSocketConnection> {
+public:
+    WebSocketConnection(std::uint64_t id,
+                        trantor::TcpConnectionPtr conn,
+                        WebSocketHandlers handlers,
+                        std::size_t maxMessageBytes = 4 * 1024 * 1024);
+
+    // Computes RFC 6455 Sec-WebSocket-Accept header value from Sec-WebSocket-Key.
+    static std::string computeAcceptKey(std::string_view clientKey);
+
+    // Builds the HTTP 101 Switching Protocols handshake response; empty if invalid.
+    static std::string buildHandshakeResponse(const Request& req);
+
+    // Feeds raw bytes from trantor::MsgBuffer after upgrade. Returns false on protocol error.
+    bool onData(trantor::MsgBuffer& buffer);
+    void onDisconnected();
+
+    std::uint64_t id() const noexcept override { return id_; }
+    bool isOpen() const noexcept override { return conn_ && conn_->connected(); }
+    std::string peerAddress() const override {
+        return conn_ ? conn_->peerAddr().toIpPort() : std::string{};
+    }
+
+    void send(std::shared_ptr<const PooledString> payload, bool binary = true) override;
+    void send(std::string_view payload, bool binary = true) override;
+    void sendPing(std::string_view payload = {});
+    void close() override;
+    void setHighWaterMark(std::size_t bytes, HighWaterCallback callback) override;
+
+#ifdef BH_HTTP_ENABLE_JSON
+    using bh_net::IMessageChannel::sendJson;
+    void sendJson(const Json::Value& value);
+#endif
+
+private:
+    void deliver(std::string_view payload, bool binary);
+    void sendFrame(std::uint8_t opcode, std::string_view payload);
+
+    std::uint64_t id_;
+    trantor::TcpConnectionPtr conn_;
+    WebSocketHandlers handlers_;
+    std::size_t maxMessageBytes_;
+    bool fragmented_ = false;
+    bool fragmentedBinary_ = false;
+    std::string fragmentBuffer_;
+};
+
+}  // namespace bh_http

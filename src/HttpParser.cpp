@@ -1,0 +1,312 @@
+#include "bh_http/HttpParser.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cctype>
+#include <string>
+
+namespace bh_http {
+
+namespace {
+
+Method parseMethod(std::string_view text) noexcept {
+    if (text == "GET") return Method::Get;
+    if (text == "POST") return Method::Post;
+    if (text == "PUT") return Method::Put;
+    if (text == "DELETE") return Method::Delete;
+    if (text == "PATCH") return Method::Patch;
+    if (text == "HEAD") return Method::Head;
+    if (text == "OPTIONS") return Method::Options;
+    return Method::Other;
+}
+
+std::string_view trimSpaces(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+std::string toLowerAscii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    }
+    return out;
+}
+
+bool containsIgnoreCase(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a += ('a' - 'A');
+            if (b >= 'A' && b <= 'Z') b += ('a' - 'A');
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+int hexVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string urlDecode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = hexVal(s[i + 1]);
+            const int lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(s[i]);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+void parseQueryString(Request& req, std::string_view query) {
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const std::size_t amp = query.find('&', pos);
+        const auto pair = (amp == std::string_view::npos)
+                              ? query.substr(pos)
+                              : query.substr(pos, amp - pos);
+        if (!pair.empty()) {
+            const std::size_t eq = pair.find('=');
+            if (eq == std::string_view::npos) {
+                req.setQueryParam(urlDecode(pair), "");
+            } else {
+                req.setQueryParam(urlDecode(pair.substr(0, eq)), urlDecode(pair.substr(eq + 1)));
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+}
+
+}  // namespace
+
+Request makeRequest(std::string_view method, std::string_view target) {
+    Request request(parseMethod(method), target);
+    if (auto q = target.find('?'); q != std::string_view::npos)
+        parseQueryString(request, target.substr(q + 1));
+    return request;
+}
+
+void HttpParser::reset() {
+    state_ = State::ExpectRequestLine;
+    headerBytes_ = 0;
+    contentLength_ = 0;
+    chunkRemaining_ = 0;
+    chunked_ = false;
+    http11_ = true;
+    connectionClose_ = false;
+    connectionKeepAlive_ = false;
+    upgradeWebSocket_ = false;
+    current_ = Request{};
+}
+
+ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests) {
+    for (;;) {
+        if (out.size() >= maxRequests) return ParseStatus::Complete;
+        if (state_ == State::ExpectRequestLine) {
+            const char* crlf = buffer.findCRLF();
+            if (!crlf) {
+                return buffer.readableBytes() > maxHeaderBytes_ ? ParseStatus::BadRequest
+                                                                : (out.empty() ? ParseStatus::NeedMore
+                                                                               : ParseStatus::Complete);
+            }
+            const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
+            headerBytes_ += lineLen + 2;
+            if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
+
+            const std::string_view line(buffer.peek(), lineLen);
+            const std::size_t sp1 = line.find(' ');
+            const std::size_t sp2 = sp1 == std::string_view::npos ? sp1 : line.find(' ', sp1 + 1);
+            if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+                return ParseStatus::BadRequest;
+            }
+            const auto methodStr = line.substr(0, sp1);
+            const auto targetStr = line.substr(sp1 + 1, sp2 - sp1 - 1);
+            const auto versionStr = line.substr(sp2 + 1);
+            if (versionStr != "HTTP/1.1" && versionStr != "HTTP/1.0") {
+                return ParseStatus::BadRequest;
+            }
+
+            http11_ = (versionStr == "HTTP/1.1");
+            current_ = makeRequest(methodStr, targetStr);
+            buffer.retrieve(lineLen + 2);
+            state_ = State::ExpectHeaders;
+            continue;
+        }
+
+        if (state_ == State::ExpectHeaders) {
+            const char* crlf = buffer.findCRLF();
+            if (!crlf) {
+                return buffer.readableBytes() + headerBytes_ > maxHeaderBytes_
+                           ? ParseStatus::BadRequest
+                           : (out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete);
+            }
+            const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
+            headerBytes_ += lineLen + 2;
+            if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
+
+            if (lineLen == 0) {
+                buffer.retrieve(2);
+                if (chunked_) {
+                    state_ = State::ExpectChunkSize;
+                    continue;
+                }
+                if (contentLength_ > 0) {
+                    if (contentLength_ > maxBodyBytes_) return ParseStatus::PayloadTooLarge;
+                    state_ = State::ExpectBody;
+                    continue;
+                }
+                const bool keepAlive =
+                    http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
+                out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+                reset();
+                continue;
+            }
+
+            const std::string_view line(buffer.peek(), lineLen);
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0) {
+                return ParseStatus::BadRequest;
+            }
+            const std::string name = toLowerAscii(trimSpaces(line.substr(0, colon)));
+            const std::string_view value = trimSpaces(line.substr(colon + 1));
+            current_.setHeader(name, value);
+
+            if (name == "content-length") {
+                std::size_t parsedLen = 0;
+                const auto res =
+                    std::from_chars(value.data(), value.data() + value.size(), parsedLen);
+                if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
+                    return ParseStatus::BadRequest;
+                }
+                contentLength_ = parsedLen;
+            } else if (name == "transfer-encoding") {
+                if (containsIgnoreCase(value, "chunked")) {
+                    chunked_ = true;
+                }
+            } else if (name == "connection") {
+                if (containsIgnoreCase(value, "close")) connectionClose_ = true;
+                if (containsIgnoreCase(value, "keep-alive")) connectionKeepAlive_ = true;
+            } else if (name == "upgrade") {
+                if (containsIgnoreCase(value, "websocket")) upgradeWebSocket_ = true;
+            }
+
+            buffer.retrieve(lineLen + 2);
+            continue;
+        }
+
+        if (state_ == State::ExpectBody) {
+            if (buffer.readableBytes() < contentLength_) {
+                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+            }
+            current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
+            buffer.retrieve(contentLength_);
+            const bool keepAlive =
+                http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
+            out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+            reset();
+            continue;
+        }
+
+        if (state_ == State::ExpectChunkSize) {
+            const char* crlf = buffer.findCRLF();
+            if (!crlf) {
+                if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
+                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+            }
+            const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
+            if (lineLen > maxHeaderBytes_) return ParseStatus::BadRequest;
+            std::string_view line(buffer.peek(), lineLen);
+            if (const auto semi = line.find(';'); semi != std::string_view::npos) {
+                line = line.substr(0, semi);
+            }
+            line = trimSpaces(line);
+            std::size_t chunkLen = 0;
+            const auto res = std::from_chars(line.data(), line.data() + line.size(), chunkLen, 16);
+            if (res.ec != std::errc{} || res.ptr != line.data() + line.size()) {
+                return ParseStatus::BadRequest;
+            }
+            buffer.retrieve(lineLen + 2);
+            if (chunkLen == 0) {
+                state_ = State::ExpectTrailer;
+            } else {
+                if (chunkLen > maxBodyBytes_ - current_.mutableBody().size()) {
+                    return ParseStatus::PayloadTooLarge;
+                }
+                chunkRemaining_ = chunkLen;
+                state_ = State::ExpectChunkData;
+            }
+            continue;
+        }
+
+        if (state_ == State::ExpectChunkData) {
+            if (buffer.readableBytes() < chunkRemaining_) {
+                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+            }
+            current_.mutableBody().append(std::string_view(buffer.peek(), chunkRemaining_));
+            buffer.retrieve(chunkRemaining_);
+            chunkRemaining_ = 0;
+            state_ = State::ExpectChunkCrlf;
+            continue;
+        }
+
+        if (state_ == State::ExpectChunkCrlf) {
+            if (buffer.readableBytes() < 2) {
+                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+            }
+            if (buffer.peek()[0] != '\r' || buffer.peek()[1] != '\n') {
+                return ParseStatus::BadRequest;
+            }
+            buffer.retrieve(2);
+            state_ = State::ExpectChunkSize;
+            continue;
+        }
+
+        if (state_ == State::ExpectTrailer) {
+            const char* crlf = buffer.findCRLF();
+            if (!crlf) {
+                if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
+                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+            }
+            const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
+            if (lineLen > maxHeaderBytes_) return ParseStatus::BadRequest;
+            headerBytes_ += lineLen + 2;
+            if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
+            buffer.retrieve(lineLen + 2);
+            if (lineLen == 0) {
+                const bool keepAlive =
+                    http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
+                out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+                reset();
+            }
+            continue;
+        }
+    }
+}
+
+}  // namespace bh_http

@@ -1,0 +1,275 @@
+#include "Http2Session.hpp"
+#include "Exchange.hpp"
+#include "bh_http/Server.hpp"
+#include <trantor/net/EventLoop.h>
+#include <nghttp2/nghttp2.h>
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cstring>
+#include <fstream>
+#include <unordered_map>
+
+namespace bh_http {
+namespace {
+constexpr uint32_t maxHeaders = 64 * 1024;
+constexpr uint32_t maxStreams = 128;
+struct Session;
+
+struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+    std::weak_ptr<Session> session;
+    int32_t id;
+    std::atomic<bool> aborted{false}, submitted{false};
+    std::function<void()> notify;
+    size_t offset = 0;
+    Stream(std::weak_ptr<Session> owner, int32_t number) : session(owner), id(number) {}
+    ~Stream() override;
+    HttpProtocol protocol() const noexcept override { return HttpProtocol::Http2; }
+    uint64_t streamId() const noexcept override { return id; }
+    bool cancelled() const noexcept override { return aborted.load(); }
+    size_t writableBytes() const noexcept override { return 0; }
+    StreamResult sendResponse(Response&&) override;
+    void reset() override;
+    void onCancel(std::function<void()> cb) override {
+        if (cancelled()) { if (cb) cb(); }
+        else notify = std::move(cb);
+    }
+    void cancel() {
+        if (!aborted.exchange(true) && notify) {
+            auto callback = std::move(notify);
+            callback();
+        }
+    }
+};
+
+struct Session final : Http2Session, std::enable_shared_from_this<Session> {
+    std::weak_ptr<trantor::TcpConnection> connection;
+    const size_t maxBody;
+    const std::string allowedOrigin, altSvc;
+    DispatchRequest dispatch;
+    std::atomic<size_t> available;
+    std::atomic<size_t> inputAvailable;
+    std::unordered_map<int32_t, std::shared_ptr<Stream>> streams;
+    std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> codec{nullptr, nghttp2_session_del};
+    bool draining = false, closed = false;
+    int32_t lastAccepted = 0;
+
+    Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn)
+        : connection(conn), maxBody(cfg.maxBodyBytes), allowedOrigin(cfg.allowedOrigin),
+          altSvc(detail::altSvc(cfg)), dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
+          inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
+
+    Stream* find(int32_t id) {
+        auto it = streams.find(id);
+        return it == streams.end() ? nullptr : it->second.get();
+    }
+
+    static int begin(nghttp2_session* h, const nghttp2_frame* f, void* ptr) {
+        auto& self = *static_cast<Session*>(ptr);
+        if (f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
+        const auto id = f->hd.stream_id;
+        if (self.draining || self.streams.size() >= maxStreams) {
+            nghttp2_submit_rst_stream(h, 0, id, NGHTTP2_REFUSED_STREAM);
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        }
+        self.streams.emplace(id, std::make_shared<Stream>(self.weak_from_this(), id));
+        return 0;
+    }
+
+    static int header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t n,
+                      const uint8_t* value, size_t len, uint8_t, void* ptr) {
+        auto* s = static_cast<Session*>(ptr)->find(f->hd.stream_id);
+        if (!s || (s->headerBytes += n + len + 32) > maxHeaders)
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        if (f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0; // never override auth with trailers
+        std::string key(reinterpret_cast<const char*>(name), n);
+        std::string val(reinterpret_cast<const char*>(value), len);
+        s->addHeader(std::move(key), std::move(val));
+        return 0;
+    }
+
+    static int data(nghttp2_session*, uint8_t, int32_t id, const uint8_t* bytes, size_t len, void* ptr) {
+        auto& self = *static_cast<Session*>(ptr);
+        auto* s = self.find(id);
+        if (!s || s->dispatched || s->oversized || s->overloaded) return 0;
+        if (len > self.maxBody - s->request.body().size()) s->oversized = true;
+        else if (len > self.inputAvailable.load()) s->overloaded = true;
+        else {
+            self.inputAvailable.fetch_sub(len);
+            s->received += len;
+            s->request.mutableBody().append(std::string_view(reinterpret_cast<const char*>(bytes), len));
+        }
+        return 0;
+    }
+
+    static int frame(nghttp2_session*, const nghttp2_frame* f, void* ptr) {
+        if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
+        auto& self = *static_cast<Session*>(ptr);
+        auto* s = self.find(f->hd.stream_id);
+        if (!s || s->dispatched || self.draining) return 0;
+        const bool initial = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
+        auto conn = self.connection.lock();
+        if (initial && (!conn || !s->normalize(self.maxBody, conn->peerAddr().toIp()))) {
+            s->dispatched = true;
+            s->sendResponse(Response::text(Status::BadRequest, "Bad Request"));
+        } else if (s->overloaded) {
+            s->dispatched = true;
+            s->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+        } else if (s->oversized) {
+            s->dispatched = true;
+            s->sendResponse(Response::text(Status::PayloadTooLarge, "Payload Too Large"));
+        } else if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) {
+            s->dispatched = true;
+            self.lastAccepted = std::max(self.lastAccepted, s->id);
+            self.dispatch(std::move(s->request), s->shared_from_this());
+        }
+        return 0;
+    }
+
+    static int closeStream(nghttp2_session*, int32_t id, uint32_t error, void* ptr) {
+        auto& self = *static_cast<Session*>(ptr);
+        auto node = self.streams.extract(id);
+        if (!node.empty()) {
+            auto& stream = node.mapped();
+            if (error != NGHTTP2_NO_ERROR || !stream->submitted) stream->cancel();
+        }
+        return 0;
+    }
+
+    static nghttp2_ssize readBody(nghttp2_session*, int32_t, uint8_t* out, size_t len,
+                                  uint32_t* flags, nghttp2_data_source* source, void*) {
+        auto& s = *static_cast<Stream*>(source->ptr);
+        auto body = s.response.body().substr(s.offset);
+        const auto count = std::min(len, body.size());
+        std::memcpy(out, body.data(), count);
+        s.offset += count;
+        if (count == body.size()) *flags |= NGHTTP2_DATA_FLAG_EOF;
+        return static_cast<nghttp2_ssize>(count);
+    }
+
+    void reply(Stream& s) {
+        if (closed || find(s.id) != &s || s.cancelled()) return;
+        const auto& r = s.response;
+        auto fields = s.responseHeaders(allowedOrigin);
+        if (!altSvc.empty()) fields.emplace_back("alt-svc", altSvc);
+        std::vector<nghttp2_nv> headers;
+        for (auto& [key, val] : fields) {
+            headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(val.data()),
+                               key.size(), val.size(), static_cast<uint8_t>(
+                                   key == "set-cookie" ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE)});
+        }
+        nghttp2_data_provider2 provider{};
+        provider.source.ptr = &s;
+        provider.read_callback = readBody;
+        if (nghttp2_submit_response2(codec.get(), s.id, headers.data(), headers.size(),
+                                    r.body().empty() || s.method == "HEAD" ? nullptr : &provider) < 0)
+            nghttp2_submit_rst_stream(codec.get(), 0, s.id, NGHTTP2_INTERNAL_ERROR);
+        flush();
+    }
+
+    bool init() {
+        nghttp2_session_callbacks* raw = nullptr;
+        if (nghttp2_session_callbacks_new(&raw)) return false;
+        std::unique_ptr<nghttp2_session_callbacks, decltype(&nghttp2_session_callbacks_del)>
+            callbacks(raw, nghttp2_session_callbacks_del);
+        nghttp2_session_callbacks_set_on_begin_headers_callback(raw, begin);
+        nghttp2_session_callbacks_set_on_header_callback(raw, header);
+        nghttp2_session_callbacks_set_on_frame_recv_callback(raw, frame);
+        nghttp2_session_callbacks_set_on_data_chunk_recv_callback(raw, data);
+        nghttp2_session_callbacks_set_on_stream_close_callback(raw, closeStream);
+        nghttp2_session* h = nullptr;
+        if (nghttp2_session_server_new(&h, raw, this)) return false;
+        codec.reset(h);
+        const nghttp2_settings_entry settings[] = {
+            {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, maxStreams},
+            {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, maxHeaders}};
+        return nghttp2_submit_settings(h, 0, settings, 2) == 0;
+    }
+
+    void receive(trantor::MsgBuffer& buf) override {
+        while (!closed && buf.readableBytes()) {
+            auto n = nghttp2_session_mem_recv2(codec.get(),
+                reinterpret_cast<const uint8_t*>(buf.peek()), buf.readableBytes());
+            if (n <= 0) {
+                if (auto conn = connection.lock()) conn->forceClose();
+                return;
+            }
+            buf.retrieve(static_cast<size_t>(n));
+        }
+        flush();
+    }
+
+    void flush() override {
+        auto conn = connection.lock();
+        if (!conn || closed) return;
+        while (conn->connected() && !conn->outputPending()) {
+            const uint8_t* bytes = nullptr;
+            auto n = nghttp2_session_mem_send2(codec.get(), &bytes);
+            if (n < 0) { conn->forceClose(); break; }
+            if (!n) {
+                if (!nghttp2_session_want_read(codec.get()) && !nghttp2_session_want_write(codec.get()))
+                    conn->shutdown();
+                break;
+            }
+            conn->send(bytes, static_cast<size_t>(n));
+        }
+    }
+
+    void drain() override {
+        if (draining || closed) return;
+        draining = true;
+        nghttp2_submit_goaway(codec.get(), 0, lastAccepted, NGHTTP2_NO_ERROR, nullptr, 0);
+        flush();
+    }
+    bool busy() const override { return !streams.empty() || nghttp2_session_want_write(codec.get()); }
+    void disconnect() override {
+        closed = true;
+        for (auto& [id, s] : streams) s->cancel();
+        streams.clear();
+    }
+};
+
+Stream::~Stream() {
+    if (auto owner = session.lock()) {
+        owner->available.fetch_add(reserved);
+        owner->inputAvailable.fetch_add(received);
+    }
+}
+
+void Stream::reset() {
+    if (auto owner = session.lock(); owner && !owner->closed && owner->find(id) == this) {
+        cancel();
+        nghttp2_submit_rst_stream(owner->codec.get(), 0, id, NGHTTP2_CANCEL);
+        owner->flush();
+    }
+}
+
+StreamResult Stream::sendResponse(Response&& value) {
+    auto owner = session.lock();
+    if (!owner || cancelled() || submitted.exchange(true)) return StreamResult::Closed;
+    auto conn = owner->connection.lock();
+    if (!conn) return StreamResult::Closed;
+    size_t bytes = value.fileSize() ? value.fileSize() : value.body().size();
+    auto free = owner->available.load();
+    do {
+        if (bytes > free) {
+            conn->getLoop()->queueInLoop([self = shared_from_this()] { self->reset(); });
+            return StreamResult::Closed;
+        }
+    } while (!owner->available.compare_exchange_weak(free, free - bytes));
+    reserved = bytes;
+
+    prepareResponse(std::move(value));
+    // Always post, even for Inline handlers: never reenter nghttp2 from a callback.
+    conn->getLoop()->queueInLoop([owner, self = shared_from_this()] { owner->reply(*self); });
+    return StreamResult::Accepted;
+}
+} // namespace
+
+std::shared_ptr<Http2Session> Http2Session::create(const trantor::TcpConnectionPtr& conn,
+                                                  const ServerConfig& cfg, DispatchRequest dispatch) {
+    auto session = std::make_shared<Session>(conn, cfg, std::move(dispatch));
+    if (!session->init()) return {};
+    return session;
+}
+} // namespace bh_http

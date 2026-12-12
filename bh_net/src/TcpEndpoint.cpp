@@ -1,0 +1,204 @@
+#include "bh_net/TcpEndpoint.hpp"
+
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <trantor/net/TcpConnection.h>
+
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
+
+namespace bh_net {
+
+namespace {
+
+std::atomic<std::uint64_t> nextTcpChannelId{1};
+
+class TcpChannel final : public IMessageChannel {
+public:
+    TcpChannel(std::uint64_t id, trantor::TcpConnectionPtr conn, std::shared_ptr<ICodec> codec)
+        : id_(id), conn_(std::move(conn)), codec_(std::move(codec)) {}
+
+    std::uint64_t id() const noexcept override { return id_; }
+    bool isOpen() const noexcept override { return conn_ && conn_->connected(); }
+    std::string peerAddress() const override {
+        return conn_ ? conn_->peerAddr().toIpPort() : std::string{};
+    }
+
+    void send(std::shared_ptr<const PooledString> payload, bool) override {
+        if (!conn_ || !conn_->connected() || !payload) return;
+        if (dynamic_cast<RawStreamCodec*>(codec_.get()) != nullptr) {
+            auto emptyHeader = make_segmented_shared<trantor::MsgBuffer>(0);
+            conn_->sendBuffers(std::move(emptyHeader), payload, payload->view());
+            return;
+        }
+        auto framed = codec_->encode(payload->view());
+        conn_->send(framed.data(), framed.size());
+    }
+
+    void send(std::string_view payload, bool) override {
+        if (!conn_ || !conn_->connected()) return;
+        auto framed = codec_->encode(payload);
+        conn_->send(framed.data(), framed.size());
+    }
+
+    void close() override {
+        if (conn_) conn_->shutdown();
+    }
+
+    void setHighWaterMark(std::size_t bytes, HighWaterCallback callback) override {
+        if (!conn_) return;
+        conn_->setHighWaterMarkCallback(
+            [cb = std::move(callback)](const trantor::TcpConnectionPtr&, std::size_t pending) {
+                if (cb) cb(pending);
+            },
+            bytes);
+    }
+
+private:
+    std::uint64_t id_;
+    trantor::TcpConnectionPtr conn_;
+    std::shared_ptr<ICodec> codec_;
+};
+
+}  // namespace
+
+bool LengthFieldCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const {
+    while (buffer.readableBytes() >= 4) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(buffer.peek());
+        const std::uint32_t length =
+            (static_cast<std::uint32_t>(bytes[0]) << 24) |
+            (static_cast<std::uint32_t>(bytes[1]) << 16) |
+            (static_cast<std::uint32_t>(bytes[2]) << 8) |
+            static_cast<std::uint32_t>(bytes[3]);
+        if (length > maxFrameBytes_) {
+            return false;
+        }
+        if (buffer.readableBytes() < 4 + length) {
+            break;
+        }
+        buffer.retrieve(4);
+        onFrame(std::string_view(buffer.peek(), length));
+        buffer.retrieve(length);
+    }
+    return true;
+}
+
+PooledString LengthFieldCodec::encode(std::string_view payload) const {
+    const auto len = static_cast<std::uint32_t>(payload.size());
+    PooledString out(BlockMemPool::threadLocal());
+    out.reserve(4 + payload.size());
+    out.push_back(static_cast<char>((len >> 24) & 0xff));
+    out.push_back(static_cast<char>((len >> 16) & 0xff));
+    out.push_back(static_cast<char>((len >> 8) & 0xff));
+    out.push_back(static_cast<char>(len & 0xff));
+    out.append(payload);
+    return out;
+}
+
+bool DelimiterCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const {
+    if (delimiter_.empty()) return false;
+    while (buffer.readableBytes() > 0) {
+        const std::string_view view(buffer.peek(), buffer.readableBytes());
+        const auto pos = view.find(delimiter_);
+        if (pos == std::string_view::npos) {
+            return view.size() <= maxFrameBytes_;
+        }
+        if (pos > maxFrameBytes_) {
+            return false;
+        }
+        onFrame(view.substr(0, pos));
+        buffer.retrieve(pos + delimiter_.size());
+    }
+    return true;
+}
+
+PooledString DelimiterCodec::encode(std::string_view payload) const {
+    PooledString out(BlockMemPool::threadLocal());
+    out.reserve(payload.size() + delimiter_.size());
+    out.append(payload);
+    out.append(delimiter_);
+    return out;
+}
+
+bool RawStreamCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const {
+    if (buffer.readableBytes() > 0) {
+        onFrame(std::string_view(buffer.peek(), buffer.readableBytes()));
+        buffer.retrieveAll();
+    }
+    return true;
+}
+
+PooledString RawStreamCodec::encode(std::string_view payload) const {
+    return PooledString(payload, BlockMemPool::threadLocal());
+}
+
+struct TcpEndpoint::Impl {
+    trantor::TcpServer server;
+    std::shared_ptr<ICodec> codec;
+    TcpHandlers handlers;
+
+    Impl(trantor::EventLoop* loop,
+         const trantor::InetAddress& addr,
+         const std::string& name,
+         std::shared_ptr<ICodec> c,
+         TcpHandlers h,
+         std::size_t ioThreads)
+        : server(loop, addr, name, /*reUseAddr=*/true, /*reUsePort=*/true),
+          codec(c ? std::move(c) : std::make_shared<RawStreamCodec>()),
+          handlers(std::move(h)) {
+#ifdef BH_HTTP_ENABLE_JSON
+        if (handlers.onJson && dynamic_cast<RawStreamCodec*>(codec.get()))
+            throw std::invalid_argument("JSON over TCP needs a message framing codec");
+#endif
+        server.setIoLoopNum(ioThreads);
+        server.setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
+            if (conn->connected()) {
+                auto ch = std::make_shared<TcpChannel>(
+                    nextTcpChannelId.fetch_add(1, std::memory_order_relaxed), conn, codec);
+                conn->setContext(ch);
+                if (handlers.onConnect) handlers.onConnect(ch);
+            } else {
+                auto ch = conn->getContext<TcpChannel>();
+                if (ch && handlers.onClose) handlers.onClose(ch);
+                conn->clearContext();
+            }
+        });
+        server.setRecvMessageCallback([this](const trantor::TcpConnectionPtr& conn,
+                                             trantor::MsgBuffer* buf) {
+            auto ch = conn->getContext<TcpChannel>();
+            if (!ch) return;
+            const bool ok = codec->decode(*buf, [&](std::string_view frame) {
+#ifdef BH_HTTP_ENABLE_JSON
+                if (handlers.onJson) return handlers.onJson(ch, json::parse(frame));
+#endif
+                if (handlers.onPacket) handlers.onPacket(ch, frame);
+            });
+            if (!ok) {
+                conn->forceClose();
+            }
+        });
+    }
+};
+
+TcpEndpoint::TcpEndpoint(trantor::EventLoop* loop,
+                         const trantor::InetAddress& listenAddr,
+                         std::string name,
+                         std::shared_ptr<ICodec> codec,
+                         TcpHandlers handlers,
+                         std::size_t ioThreads)
+    : impl_(std::make_unique<Impl>(loop, listenAddr, name, std::move(codec),
+                                   std::move(handlers), ioThreads)) {}
+
+TcpEndpoint::~TcpEndpoint() { stop(); }
+
+void TcpEndpoint::start() { impl_->server.start(); }
+
+void TcpEndpoint::stop() {
+    if (impl_) impl_->server.stop();
+}
+
+std::uint16_t TcpEndpoint::boundPort() const noexcept {
+    return impl_ ? impl_->server.address().toPort() : 0;
+}
+
+}  // namespace bh_net

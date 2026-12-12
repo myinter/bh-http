@@ -1,0 +1,49 @@
+{
+  "name": "bh-http",
+  "version-semver": "0.1.0",
+  "description": "Lightweight high-performance C++20 HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and Raw TCP/UDP server framework with built-in CPU-pinned coroutine pool.",
+  "homepage": "https://github.com/myinter/bh-http",
+  "license": "MIT",
+  "dependencies": [
+    "bhcpphptoolkit",
+    "openssl",
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ],
+  "default-features": [
+    "json"
+  ],
+  "features": {
+    "json": {
+      "description": "Enable JSON support via yyjson and jsoncpp",
+      "dependencies": [
+        "jsoncpp",
+        "yyjson"
+      ]
+    },
+    "http2": {
+      "description": "Enable HTTP/2 over TLS via nghttp2",
+      "dependencies": [
+        "nghttp2"
+      ]
+    },
+    "http3": {
+      "description": "Enable HTTP/3 over QUIC via ngtcp2, nghttp3, and OpenSSL 3.5+",
+      "dependencies": [
+        "nghttp3",
+        {
+          "name": "ngtcp2",
+          "features": [
+            "openssl"
+          ]
+        }
+      ]
+    }
+  }
+}

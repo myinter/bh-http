@@ -1,0 +1,26 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(Threads)
+find_dependency(OpenSSL)
+find_dependency(BHCppHPToolKit 0.2 CONFIG)
+if(@BH_HTTP_ENABLE_H2@ OR @BH_HTTP_ENABLE_H3@)
+  find_dependency(PkgConfig)
+endif()
+if(@BH_HTTP_ENABLE_H2@)
+  pkg_check_modules(NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.61)
+endif()
+if(@BH_HTTP_ENABLE_H3@)
+  find_dependency(OpenSSL 3.5)
+  pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl>=1.26.0 libngtcp2>=1.26.0 libnghttp3>=1.19.0)
+endif()
+
+if(@BH_HTTP_ENABLE_JSON@)
+  find_dependency(yyjson CONFIG)
+  find_dependency(jsoncpp CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/bh-http-targets.cmake")
+
+check_required_components(bh-http)
