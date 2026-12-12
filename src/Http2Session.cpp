@@ -1,5 +1,6 @@
 #include "Http2Session.hpp"
 #include "Exchange.hpp"
+#include "CancellableStream.hpp"
 #include "bh_http/Server.hpp"
 #include <trantor/net/EventLoop.h>
 #include <nghttp2/nghttp2.h>
@@ -16,30 +17,18 @@ constexpr uint32_t maxHeaders = 64 * 1024;
 constexpr uint32_t maxStreams = 128;
 struct Session;
 
-struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
     std::weak_ptr<Session> session;
     int32_t id;
-    std::atomic<bool> aborted{false}, submitted{false};
-    std::function<void()> notify;
+    std::atomic<bool> submitted{false};
     size_t offset = 0;
     Stream(std::weak_ptr<Session> owner, int32_t number) : session(owner), id(number) {}
     ~Stream() override;
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http2; }
     uint64_t streamId() const noexcept override { return id; }
-    bool cancelled() const noexcept override { return aborted.load(); }
     size_t writableBytes() const noexcept override { return 0; }
     StreamResult sendResponse(Response&&) override;
     void reset() override;
-    void onCancel(std::function<void()> cb) override {
-        if (cancelled()) { if (cb) cb(); }
-        else notify = std::move(cb);
-    }
-    void cancel() {
-        if (!aborted.exchange(true) && notify) {
-            auto callback = std::move(notify);
-            callback();
-        }
-    }
 };
 
 struct Session final : Http2Session, std::enable_shared_from_this<Session> {

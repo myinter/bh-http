@@ -20,9 +20,13 @@ public:
     virtual bool cancelled() const noexcept = 0;
     virtual StreamResult sendResponse(Response&& response) = 0;
 
-    // Connection-loop operations. Reset affects only this stream on H2/H3.
+    // Connection-loop operation. Reset affects only this stream on H2/H3.
     // H1 cannot skip a response, so reset closes its connection.
     virtual void reset() = 0;
+
+    // Thread-safe single slot. Before cancellation, replace the pending handler
+    // (empty clears it). After cancellation, invoke it on the registering thread.
+    // A pending handler runs on the cancelling thread, outside the stream lock.
     virtual void onCancel(std::function<void()> callback) = 0;
 
     // Optional incremental output. Blocked consumes nothing. The caller

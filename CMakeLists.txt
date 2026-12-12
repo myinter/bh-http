@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.1 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,6 +96,16 @@ if(BH_HTTP_ENABLE_H3)
   target_sources(bh-http PRIVATE src/Http3Server.cpp)
   target_link_libraries(bh-http PRIVATE PkgConfig::QUIC)
   target_compile_definitions(bh-http PRIVATE BH_HTTP_ENABLE_H3=1)
+endif()
+
+option(BH_HTTP_BUILD_TESTS "Build protocol-independent stream tests" OFF)
+if(BH_HTTP_BUILD_TESTS OR (BH_HTTP_IN_TREE AND BUILD_TESTING))
+  enable_testing()
+  add_executable(stream-cancel-test tests/stream_cancel.cpp)
+  target_include_directories(stream-cancel-test PRIVATE src)
+  target_link_libraries(stream-cancel-test PRIVATE bh-http)
+  add_test(NAME stream-cancel COMMAND stream-cancel-test)
+  set_tests_properties(stream-cancel PROPERTIES TIMEOUT 30)
 endif()
 
 option(BH_HTTP_BUILD_QUIC_TESTS "Build HTTP/3 resource tests" OFF)

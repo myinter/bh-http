@@ -229,9 +229,9 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 
 **CMake integration**
 
-从 0.1.0 升级到 0.1.1 时请更新两个 overlay 目录并重新编译应用。`ServerConfig` 增加了字段，旧头文件与新静态库不能混用。
+0.1.2 修复了 HTTP/1.1、HTTP/2 和 HTTP/3 中注册取消回调与断连并发发生时的数据竞争。请更新两个 overlay 目录并重新编译应用。`ServerConfig` 自 0.1.1 起增加了字段，旧头文件与新静态库不能混用。
 
-When upgrading from 0.1.0 to 0.1.1, refresh the overlay directories and rebuild your application. The new `ServerConfig` layout requires matching headers and binaries.
+Version 0.1.2 fixes a race between cancellation callback registration and disconnects in HTTP/1.1, HTTP/2 and HTTP/3. Refresh the overlay directories and rebuild your application. The `ServerConfig` layout introduced in 0.1.1 requires matching headers and binaries.
 
 将第一个示例保存为 `main.cpp`，在同一目录创建下面两个文件。需要 CMake 3.20+、C++20 编译器和已初始化的 vcpkg。将 `VCPKG_ROOT` 指向 vcpkg 根目录。
 

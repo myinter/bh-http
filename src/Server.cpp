@@ -1,4 +1,5 @@
 #include "Exchange.hpp"
+#include "CancellableStream.hpp"
 #ifdef BH_HTTP_ENABLE_H3
 #include "Http3Server.hpp"
 #include "QuicResources.hpp"
@@ -132,13 +133,11 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
 
 struct ConnectionContext;
 
-struct Http1Stream final : IHttpStream, std::enable_shared_from_this<Http1Stream> {
+struct Http1Stream final : detail::CancellableStream, std::enable_shared_from_this<Http1Stream> {
     std::weak_ptr<trantor::TcpConnection> connection;
     std::weak_ptr<ConnectionContext> context;
     std::uint64_t id = 0;
     std::atomic<bool> submitted{false};
-    std::atomic<bool> aborted{false};
-    std::function<void()> cancelHandler;
     bool ready = false;
     bool keepAlive = true;
     std::string origin;
@@ -147,22 +146,8 @@ struct Http1Stream final : IHttpStream, std::enable_shared_from_this<Http1Stream
 
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http1; }
     std::uint64_t streamId() const noexcept override { return id; }
-    bool cancelled() const noexcept override { return aborted.load(); }
     std::size_t writableBytes() const noexcept override { return 0; } // no chunk producer yet
     StreamResult sendResponse(Response&& value) override;
-    void onCancel(std::function<void()> callback) override {
-        if (cancelled()) {
-            if (callback) callback();
-        } else {
-            cancelHandler = std::move(callback);
-        }
-    }
-    void cancel() {
-        if (!aborted.exchange(true) && cancelHandler) {
-            auto callback = std::move(cancelHandler);
-            callback();
-        }
-    }
     void reset() override {
         cancel();
         if (auto conn = connection.lock()) conn->forceClose();

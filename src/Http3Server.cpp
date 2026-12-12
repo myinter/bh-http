@@ -1,5 +1,6 @@
 #include "Http3Server.hpp"
 #include "Exchange.hpp"
+#include "CancellableStream.hpp"
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -63,14 +64,13 @@ struct Budget {
           resources(std::move(limits)) {}
 };
 
-struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
     const int64_t id;
     trantor::EventLoop* const loop;
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
     size_t responseHeaderBytes = 0;
-    std::atomic<bool> aborted{false}, submitted{false};
-    std::function<void()> notify;
+    std::atomic<bool> submitted{false};
 
     Stream(int64_t number, trantor::EventLoop* io, std::weak_ptr<Session> session,
            std::shared_ptr<Budget> limits) : id(number), loop(io), owner(session), budget(limits) {}
@@ -81,18 +81,7 @@ struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_thi
     }
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http3; }
     uint64_t streamId() const noexcept override { return id; }
-    bool cancelled() const noexcept override { return aborted.load(); }
     size_t writableBytes() const noexcept override { return 0; }
-    void onCancel(std::function<void()> fn) override {
-        if (!cancelled()) notify = std::move(fn);
-        else if (fn) fn();
-    }
-    void cancel() {
-        if (!aborted.exchange(true) && notify) {
-            auto fn = std::move(notify);
-            fn();
-        }
-    }
     StreamResult sendResponse(Response&&) override;
     void reset() override;
 };
