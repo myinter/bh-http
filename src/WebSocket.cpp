@@ -1,4 +1,5 @@
 #include "bh_http/WebSocket.hpp"
+#include "SimdScan.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -102,10 +103,10 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
             data[offset], data[offset + 1], data[offset + 2], data[offset + 3]};
         offset += 4;
 
-        std::string unmasked(static_cast<std::size_t>(payloadLen), '\0');
-        for (std::size_t i = 0; i < payloadLen; ++i) {
-            unmasked[i] = static_cast<char>(data[offset + i] ^ maskKey[i & 3]);
-        }
+        PooledString unmasked(BlockMemPool::threadLocal());
+        unmasked.resize(static_cast<std::size_t>(payloadLen));
+        simd::xorMask4(unmasked.data(), data + offset,
+                       static_cast<std::size_t>(payloadLen), maskKey.data());
         buffer.retrieve(totalLen);
 
         if (opcode == 0x8) {
@@ -116,7 +117,7 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
         }
         if (opcode == 0x9) {
             // Ping -> reply Pong with same payload
-            sendFrame(0xA, unmasked);
+            sendFrame(0xA, unmasked.view());
             continue;
         }
         if (opcode == 0xA) {
@@ -125,18 +126,18 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
         }
         if (opcode == 0x1 || opcode == 0x2) {
             if (fin) {
-                deliver(unmasked, opcode == 0x2);
+                deliver(unmasked.view(), opcode == 0x2);
             } else {
                 fragmented_ = true;
                 fragmentedBinary_ = (opcode == 0x2);
-                fragmentBuffer_ = std::move(unmasked);
+                fragmentBuffer_.assign(unmasked.data(), unmasked.size());
             }
             continue;
         }
         if (opcode == 0x0) {
             if (!fragmented_) return false;
             if (fragmentBuffer_.size() + unmasked.size() > maxMessageBytes_) return false;
-            fragmentBuffer_.append(unmasked);
+            fragmentBuffer_.append(unmasked.data(), unmasked.size());
             if (fin) {
                 fragmented_ = false;
                 auto complete = std::move(fragmentBuffer_);
@@ -158,27 +159,27 @@ void WebSocketConnection::onDisconnected() {
 
 void WebSocketConnection::sendFrame(std::uint8_t opcode, std::string_view payload) {
     if (!conn_ || !conn_->connected()) return;
-    std::string header;
-    header.reserve(10);
-    header.push_back(static_cast<char>(0x80 | (opcode & 0x0f)));
+    char header[10];
+    std::size_t headerLen = 0;
+    header[headerLen++] = static_cast<char>(0x80 | (opcode & 0x0f));
     const std::size_t len = payload.size();
     if (len <= 125) {
-        header.push_back(static_cast<char>(len));
+        header[headerLen++] = static_cast<char>(len);
     } else if (len <= 65535) {
-        header.push_back(static_cast<char>(126));
-        header.push_back(static_cast<char>((len >> 8) & 0xff));
-        header.push_back(static_cast<char>(len & 0xff));
+        header[headerLen++] = static_cast<char>(126);
+        header[headerLen++] = static_cast<char>((len >> 8) & 0xff);
+        header[headerLen++] = static_cast<char>(len & 0xff);
     } else {
-        header.push_back(static_cast<char>(127));
+        header[headerLen++] = static_cast<char>(127);
         for (int shift = 56; shift >= 0; shift -= 8) {
-            header.push_back(static_cast<char>((static_cast<std::uint64_t>(len) >> shift) & 0xff));
+            header[headerLen++] = static_cast<char>((static_cast<std::uint64_t>(len) >> shift) & 0xff);
         }
     }
-    std::string frame;
-    frame.reserve(header.size() + len);
-    frame.append(header);
+    PooledString frame(BlockMemPool::threadLocal());
+    frame.reserve(headerLen + len);
+    frame.append(std::string_view(header, headerLen));
     frame.append(payload);
-    conn_->send(std::move(frame));
+    conn_->send(frame.data(), frame.size());
 }
 
 void WebSocketConnection::send(std::shared_ptr<const PooledString> payload, bool binary) {

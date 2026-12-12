@@ -1,5 +1,6 @@
 #include "Http3Server.hpp"
 #include "Exchange.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "CancellableStream.hpp"
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
@@ -156,7 +157,7 @@ struct Session : std::enable_shared_from_this<Session> {
                 ngtcp2_conn_shutdown_stream(s.quic, 0, id, NGHTTP3_H3_REQUEST_REJECTED);
                 return 0;
             }
-            s.streams.emplace(id, std::make_shared<Stream>(id, s.server.loop, s.weak_from_this(), s.budget));
+            s.streams.emplace(id, make_segmented_shared<Stream>(id, s.server.loop, s.weak_from_this(), s.budget));
             return 0;
         };
         cb.recv_header = [](nghttp3_conn*, int64_t id, int32_t, nghttp3_rcbuf* name,
@@ -177,7 +178,7 @@ struct Session : std::enable_shared_from_this<Session> {
             auto& s = get(p);
             auto* stream = s.find(id);
             if (!stream) return 0;
-            if (!stream->normalize(s.server.cfg.maxBodyBytes, s.ip))
+            if (!stream->normalize(s.server.cfg.maxBodyBytes, s.ip, s.server.cfg.forceHeaderMap))
                 s.reject(*stream, Status::BadRequest, "Bad Request");
             else if (stream->oversized)
                 s.reject(*stream, Status::PayloadTooLarge, "Payload Too Large");
@@ -593,7 +594,7 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
         if (ngtcp2_accept(&hd, bytes, packet.size())) return;
         auto ip = peer.ip();
         if (!resources->admit(cfg, ip)) return;
-        session = std::make_shared<Session>(*this);
+        session = make_segmented_shared<Session>(*this);
         session->ip = std::move(ip);
         if (!session->init(hd, path)) return session->retire();
         connections.insert(session);

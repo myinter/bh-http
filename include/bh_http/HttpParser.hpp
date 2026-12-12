@@ -35,6 +35,7 @@ public:
     ParseStatus parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests = SIZE_MAX);
 
     void reset();
+    void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
 
 private:
     enum class State {
@@ -58,6 +59,7 @@ private:
     bool connectionClose_ = false;
     bool connectionKeepAlive_ = false;
     bool upgradeWebSocket_ = false;
+    bool forceHeaderMap_ = false;
     Request current_;
 };
 

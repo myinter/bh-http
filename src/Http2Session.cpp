@@ -2,6 +2,7 @@
 #include "Exchange.hpp"
 #include "CancellableStream.hpp"
 #include "bh_http/Server.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/net/EventLoop.h>
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
@@ -34,6 +35,7 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
 struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     std::weak_ptr<trantor::TcpConnection> connection;
     const size_t maxBody;
+    const bool forceHeaderMap;
     const std::string allowedOrigin, altSvc;
     DispatchRequest dispatch;
     std::atomic<size_t> available;
@@ -44,7 +46,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     int32_t lastAccepted = 0;
 
     Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn)
-        : connection(conn), maxBody(cfg.maxBodyBytes), allowedOrigin(cfg.allowedOrigin),
+        : connection(conn), maxBody(cfg.maxBodyBytes), forceHeaderMap(cfg.forceHeaderMap),
+          allowedOrigin(cfg.allowedOrigin),
           altSvc(detail::altSvc(cfg)), dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
           inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
 
@@ -61,7 +64,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
             nghttp2_submit_rst_stream(h, 0, id, NGHTTP2_REFUSED_STREAM);
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
-        self.streams.emplace(id, std::make_shared<Stream>(self.weak_from_this(), id));
+        self.streams.emplace(id, make_segmented_shared<Stream>(self.weak_from_this(), id));
         return 0;
     }
 
@@ -98,7 +101,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         if (!s || s->dispatched || self.draining) return 0;
         const bool initial = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
         auto conn = self.connection.lock();
-        if (initial && (!conn || !s->normalize(self.maxBody, conn->peerAddr().toIp()))) {
+        if (initial && (!conn || !s->normalize(self.maxBody, conn->peerAddr().toIp(), self.forceHeaderMap))) {
             s->dispatched = true;
             s->sendResponse(Response::text(Status::BadRequest, "Bad Request"));
         } else if (s->overloaded) {
@@ -257,7 +260,7 @@ StreamResult Stream::sendResponse(Response&& value) {
 
 std::shared_ptr<Http2Session> Http2Session::create(const trantor::TcpConnectionPtr& conn,
                                                   const ServerConfig& cfg, DispatchRequest dispatch) {
-    auto session = std::make_shared<Session>(conn, cfg, std::move(dispatch));
+    auto session = make_segmented_shared<Session>(conn, cfg, std::move(dispatch));
     if (!session->init()) return {};
     return session;
 }

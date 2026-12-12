@@ -1,9 +1,9 @@
 #include "bh_http/HttpParser.hpp"
+#include "SimdScan.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cctype>
-#include <string>
 
 namespace bh_http {
 
@@ -26,12 +26,10 @@ std::string_view trimSpaces(std::string_view s) noexcept {
     return s;
 }
 
-std::string toLowerAscii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
-    }
+PooledString toLowerAscii(std::string_view s) {
+    PooledString out(BlockMemPool::threadLocal());
+    out.resize(s.size());
+    simd::toLowerAscii(out.data(), s.data(), s.size());
     return out;
 }
 
@@ -61,8 +59,8 @@ int hexVal(char c) noexcept {
     return -1;
 }
 
-std::string urlDecode(std::string_view s) {
-    std::string out;
+PooledString urlDecode(std::string_view s) {
+    PooledString out(BlockMemPool::threadLocal());
     out.reserve(s.size());
     for (std::size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '+') {
@@ -93,9 +91,12 @@ void parseQueryString(Request& req, std::string_view query) {
         if (!pair.empty()) {
             const std::size_t eq = pair.find('=');
             if (eq == std::string_view::npos) {
-                req.setQueryParam(urlDecode(pair), "");
+                const auto key = urlDecode(pair);
+                req.setQueryParam(key.view(), "");
             } else {
-                req.setQueryParam(urlDecode(pair.substr(0, eq)), urlDecode(pair.substr(eq + 1)));
+                const auto key = urlDecode(pair.substr(0, eq));
+                const auto val = urlDecode(pair.substr(eq + 1));
+                req.setQueryParam(key.view(), val.view());
             }
         }
         if (amp == std::string_view::npos) break;
@@ -129,7 +130,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
     for (;;) {
         if (out.size() >= maxRequests) return ParseStatus::Complete;
         if (state_ == State::ExpectRequestLine) {
-            const char* crlf = buffer.findCRLF();
+            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 return buffer.readableBytes() > maxHeaderBytes_ ? ParseStatus::BadRequest
                                                                 : (out.empty() ? ParseStatus::NeedMore
@@ -154,13 +155,16 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
 
             http11_ = (versionStr == "HTTP/1.1");
             current_ = makeRequest(methodStr, targetStr);
+            if (forceHeaderMap_) {
+                current_.forceHeaderMapMode();
+            }
             buffer.retrieve(lineLen + 2);
             state_ = State::ExpectHeaders;
             continue;
         }
 
         if (state_ == State::ExpectHeaders) {
-            const char* crlf = buffer.findCRLF();
+            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 return buffer.readableBytes() + headerBytes_ > maxHeaderBytes_
                            ? ParseStatus::BadRequest
@@ -189,11 +193,22 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
             }
 
             const std::string_view line(buffer.peek(), lineLen);
-            const std::size_t colon = line.find(':');
-            if (colon == std::string_view::npos || colon == 0) {
+            const char* colonPtr = simd::findByte(line.data(), line.size(), ':');
+            if (!colonPtr || colonPtr == line.data()) {
                 return ParseStatus::BadRequest;
             }
-            const std::string name = toLowerAscii(trimSpaces(line.substr(0, colon)));
+            const std::size_t colon = static_cast<std::size_t>(colonPtr - line.data());
+            const std::string_view rawName = trimSpaces(line.substr(0, colon));
+            char lowerStack[64];
+            PooledString lowerHeap(BlockMemPool::threadLocal());
+            std::string_view name;
+            if (rawName.size() <= sizeof(lowerStack)) {
+                simd::toLowerAscii(lowerStack, rawName.data(), rawName.size());
+                name = std::string_view(lowerStack, rawName.size());
+            } else {
+                lowerHeap = toLowerAscii(rawName);
+                name = lowerHeap.view();
+            }
             const std::string_view value = trimSpaces(line.substr(colon + 1));
             current_.setHeader(name, value);
 
@@ -234,7 +249,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
         }
 
         if (state_ == State::ExpectChunkSize) {
-            const char* crlf = buffer.findCRLF();
+            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
                 return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
@@ -288,7 +303,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
         }
 
         if (state_ == State::ExpectTrailer) {
-            const char* crlf = buffer.findCRLF();
+            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
                 return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;

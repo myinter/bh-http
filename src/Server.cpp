@@ -12,6 +12,7 @@
 #include <thread>
 #include "bh_http/Server.hpp"
 #include "bh_http/HttpParser.hpp"
+#include "SimdScan.hpp"
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
@@ -24,6 +25,7 @@
 #include <trantor/utils/MsgBuffer.h>
 
 #include <atomic>
+#include <charconv>
 #include <csignal>
 #include <deque>
 #include <future>
@@ -76,41 +78,47 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
     const std::size_t contentLength = hasFile ? res.fileSize() : res.body().size();
 
     auto headerBuf = make_segmented_shared<trantor::MsgBuffer>(256);
-    std::string head;
-    head.reserve(256);
-    head += "HTTP/1.1 ";
-    head += std::to_string(static_cast<std::uint16_t>(res.status()));
-    head.push_back(' ');
-    head += reasonPhrase(res.status());
-    head += "\r\nContent-Type: ";
-    head.append(res.contentType());
-    head += "\r\nContent-Length: ";
-    head += std::to_string(contentLength);
+    auto appendView = [&](std::string_view sv) {
+        if (!sv.empty()) headerBuf->append(sv.data(), sv.size());
+    };
+    auto appendUint = [&](std::uint64_t value) {
+        char num[24];
+        const auto res = std::to_chars(num, num + sizeof(num), value);
+        headerBuf->append(num, static_cast<std::size_t>(res.ptr - num));
+    };
+
+    appendView("HTTP/1.1 ");
+    appendUint(static_cast<std::uint16_t>(res.status()));
+    appendView(" ");
+    appendView(reasonPhrase(res.status()));
+    appendView("\r\nContent-Type: ");
+    appendView(res.contentType());
+    appendView("\r\nContent-Length: ");
+    appendUint(contentLength);
     if (!res.cacheControl().empty()) {
-        head += "\r\nCache-Control: ";
-        head.append(res.cacheControl());
+        appendView("\r\nCache-Control: ");
+        appendView(res.cacheControl());
     }
     if (!res.setCookieHeader().empty()) {
-        head += "\r\nSet-Cookie: ";
-        head.append(res.setCookieHeader());
+        appendView("\r\nSet-Cookie: ");
+        appendView(res.setCookieHeader());
     }
     if (!allowedOrigin.empty() && requestOrigin == allowedOrigin) {
-        head += "\r\nAccess-Control-Allow-Origin: ";
-        head.append(allowedOrigin);
-        head += "\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin";
+        appendView("\r\nAccess-Control-Allow-Origin: ");
+        appendView(allowedOrigin);
+        appendView("\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin");
     }
     for (const auto& [name, value] : res.extraHeaders()) {
-        head += "\r\n";
-        head.append(name.view());
-        head += ": ";
-        head.append(value.view());
+        appendView("\r\n");
+        appendView(name.view());
+        appendView(": ");
+        appendView(value.view());
     }
-    head += keepAlive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n";
-    headerBuf->append(head);
+    appendView(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
 
     if (hasFile) {
         conn->send(headerBuf);
-        std::string filePathStr(res.filePath());
+        PooledString filePathStr(res.filePath(), BlockMemPool::threadLocal());
         conn->sendFile(filePathStr.c_str(),
                        static_cast<long long>(res.fileOffset()),
                        static_cast<long long>(res.fileSize()));
@@ -168,11 +176,13 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
 
     explicit ConnectionContext(const ServerConfig& cfg)
         : parser(cfg.maxBodyBytes), allowedOrigin(cfg.allowedOrigin), altSvc(detail::altSvc(cfg)),
-          remaining(cfg.maxQueuedResponseBytes) {}
+          remaining(cfg.maxQueuedResponseBytes) {
+        parser.setForceHeaderMap(cfg.forceHeaderMap);
+    }
 
     HttpStreamPtr open(const trantor::TcpConnectionPtr& conn, bool keepAlive,
                        std::string_view origin = {}) {
-        auto stream = std::make_shared<Http1Stream>();
+        auto stream = make_segmented_shared<Http1Stream>();
         stream->context = weak_from_this();
         stream->connection = conn;
         stream->id = ++sequence;
@@ -394,6 +404,7 @@ void Server::onShutdown(std::function<void()> callback) {
 }
 
 void Server::start() {
+    bh_http::simd::init();
     if (config_.tlsCertPath.empty() != config_.tlsKeyPath.empty())
         throw std::invalid_argument("TLS requires both certificate and key");
     if (config_.enableHttp2 && config_.tlsCertPath.empty())
@@ -464,7 +475,7 @@ void Server::start() {
 #endif
     impl_->httpServer->setConnectionCallback([this, dispatch](const trantor::TcpConnectionPtr& conn) {
         if (conn->connected()) {
-            auto ctx = std::make_shared<ConnectionContext>(config_);
+            auto ctx = make_segmented_shared<ConnectionContext>(config_);
             conn->setContext(ctx);
 #ifdef BH_HTTP_ENABLE_H2
             if (config_.enableHttp2 && conn->applicationProtocol() == "h2") {
@@ -542,7 +553,7 @@ void Server::start() {
                     if (handshake.empty() || !ctx->pending.empty() || conn->outputPending())
                         return fail(Status::BadRequest);
                     conn->send(handshake);
-                    auto wsConn = std::make_shared<WebSocketConnection>(
+                    auto wsConn = make_segmented_shared<WebSocketConnection>(
                         nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
                         conn, wsIt->second, config_.maxWsMessageBytes);
                     ctx->ws = wsConn;

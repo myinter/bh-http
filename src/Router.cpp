@@ -1,10 +1,23 @@
 #include "bh_http/Router.hpp"
 
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
+#include <array>
 #include <unordered_map>
 
 namespace bh_http {
 
 namespace {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
 
 struct RouteEntry {
     Method method = Method::Other;
@@ -13,18 +26,42 @@ struct RouteEntry {
     std::vector<Middleware> middlewares;
 };
 
-std::vector<std::string_view> splitPath(std::string_view path) {
-    std::vector<std::string_view> segments;
+struct PathSegments {
+    static constexpr std::size_t kInlineMax = 16;
+    std::array<std::string_view, kInlineMax> inlineBuf{};
+    std::size_t inlineCount = 0;
+    PooledVector<std::string_view> overflow{BlockMemPool::threadLocal()};
+
+    void push(std::string_view seg) {
+        if (overflow.empty() && inlineCount < kInlineMax) {
+            inlineBuf[inlineCount++] = seg;
+        } else {
+            if (overflow.empty()) {
+                overflow.reserve(kInlineMax * 2);
+                for (std::size_t i = 0; i < inlineCount; ++i) overflow.push_back(inlineBuf[i]);
+            }
+            overflow.push_back(seg);
+        }
+    }
+
+    std::size_t size() const noexcept { return overflow.empty() ? inlineCount : overflow.size(); }
+    std::string_view operator[](std::size_t idx) const noexcept {
+        return overflow.empty() ? inlineBuf[idx] : overflow[idx];
+    }
+};
+
+PathSegments splitPath(std::string_view path) {
+    PathSegments segments;
     std::size_t pos = 0;
     while (pos < path.size()) {
         while (pos < path.size() && path[pos] == '/') ++pos;
         if (pos >= path.size()) break;
         const std::size_t slash = path.find('/', pos);
         if (slash == std::string_view::npos) {
-            segments.push_back(path.substr(pos));
+            segments.push(path.substr(pos));
             break;
         }
-        segments.push_back(path.substr(pos, slash - pos));
+        segments.push(path.substr(pos, slash - pos));
         pos = slash + 1;
     }
     return segments;
@@ -33,7 +70,8 @@ std::vector<std::string_view> splitPath(std::string_view path) {
 }  // namespace
 
 struct Router::Node {
-    std::unordered_map<std::string, std::unique_ptr<Node>> staticChildren;
+    std::unordered_map<std::string, std::unique_ptr<Node>, TransparentStringHash, std::equal_to<>>
+        staticChildren;
 
     // Single param segment ":name"
     std::string paramName;
@@ -49,7 +87,7 @@ struct Router::Node {
 
     std::vector<RouteEntry> handlers;
 
-    const Node* matchSegments(const std::vector<std::string_view>& segments,
+    const Node* matchSegments(const PathSegments& segments,
                               std::size_t index,
                               PathParams& params) const {
         if (index == segments.size()) {
@@ -60,8 +98,8 @@ struct Router::Node {
 
         const std::string_view seg = segments[index];
 
-        // 1. Exact static segment match (highest priority).
-        if (auto it = staticChildren.find(std::string(seg)); it != staticChildren.end()) {
+        // 1. Exact static segment match (zero-allocation transparent lookup).
+        if (auto it = staticChildren.find(seg); it != staticChildren.end()) {
             if (const Node* hit = it->second->matchSegments(segments, index + 1, params)) {
                 return hit;
             }
@@ -114,7 +152,8 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
                       Dispatch dispatch, std::vector<Middleware> groupMiddlewares) {
     const auto segments = splitPath(pattern);
     Node* node = root_.get();
-    for (const auto seg : segments) {
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto seg = segments[i];
         if (seg == "*") {
             if (!node->wildcardChild) node->wildcardChild = std::make_unique<Node>();
             node = node->wildcardChild.get();

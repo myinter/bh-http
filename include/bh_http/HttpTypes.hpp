@@ -18,6 +18,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -125,6 +127,9 @@ struct Cookie {
 
 class Request {
 public:
+    static constexpr std::size_t kFlatHeaderMaxCount = 32;
+    static constexpr std::size_t kFlatHeaderMaxBytes = 4096;
+
     Request(Method method = Method::Get, std::string_view target = "/")
         : method_(method), target_(target, BlockMemPool::global()) {}
 
@@ -149,15 +154,81 @@ public:
     }
 
     void setHeader(std::string_view lowerName, std::string_view value) {
-        headers_[PooledString(lowerName, BlockMemPool::global())] =
-            PooledString(value, BlockMemPool::global());
+        if (usingHeaderMap_) {
+            headers_[PooledString(lowerName, BlockMemPool::global())] =
+                PooledString(value, BlockMemPool::global());
+            return;
+        }
+        const auto arena = headerArena_.view();
+        const char* base = arena.data();
+        // A caller may pass header() back into setHeader(). Copy before growth or promotion.
+        const auto aliases = [&](std::string_view s) {
+            const std::less<const char*> before;
+            return !s.empty() && !before(s.data(), base) && before(s.data(), base + arena.size());
+        };
+        if (!arena.empty() && (aliases(lowerName) || aliases(value))) {
+            const PooledString nameCopy(lowerName, BlockMemPool::global());
+            const PooledString valueCopy(value, BlockMemPool::global());
+            return setHeader(nameCopy.view(), valueCopy.view());
+        }
+        for (std::size_t i = 0; i < flatHeaderCount_; ++i) {
+            auto& s = flatHeaders_[i];
+            if (s.nameLen == lowerName.size() &&
+                (s.nameLen == 0 || std::memcmp(base + s.nameOff, lowerName.data(), s.nameLen) == 0)) {
+                if (headerArena_.size() + value.size() > kFlatHeaderMaxBytes) {
+                    promoteHeadersToMap();
+                    headers_[PooledString(lowerName, BlockMemPool::global())] =
+                        PooledString(value, BlockMemPool::global());
+                    return;
+                }
+                const auto valOff = static_cast<std::uint32_t>(headerArena_.size());
+                headerArena_.append(value);
+                s.valOff = valOff;
+                s.valLen = static_cast<std::uint32_t>(value.size());
+                return;
+            }
+        }
+        if (flatHeaderCount_ >= kFlatHeaderMaxCount ||
+            headerArena_.size() + lowerName.size() + value.size() > kFlatHeaderMaxBytes) {
+            promoteHeadersToMap();
+            headers_[PooledString(lowerName, BlockMemPool::global())] =
+                PooledString(value, BlockMemPool::global());
+            return;
+        }
+        if (flatHeaderCount_ == 0 && headerArena_.capacity() < 512) {
+            headerArena_.reserve(512);
+        }
+        const auto nameOff = static_cast<std::uint32_t>(headerArena_.size());
+        headerArena_.append(lowerName);
+        const auto valOff = static_cast<std::uint32_t>(headerArena_.size());
+        headerArena_.append(value);
+        flatHeaders_[flatHeaderCount_++] = HeaderSlice{
+            nameOff,
+            static_cast<std::uint32_t>(lowerName.size()),
+            valOff,
+            static_cast<std::uint32_t>(value.size()),
+        };
     }
 
     std::string_view header(std::string_view lowerName) const {
+        if (!usingHeaderMap_) {
+            const char* base = headerArena_.data();
+            for (std::size_t i = 0; i < flatHeaderCount_; ++i) {
+                const auto& s = flatHeaders_[i];
+                if (s.nameLen == lowerName.size() &&
+                    (s.nameLen == 0 || std::memcmp(base + s.nameOff, lowerName.data(), s.nameLen) == 0)) {
+                    return std::string_view(base + s.valOff, s.valLen);
+                }
+            }
+            return {};
+        }
         PooledString key(lowerName, BlockMemPool::threadLocal());
         const auto it = headers_.find(key);
         return it == headers_.end() ? std::string_view{} : it->second.view();
     }
+
+    void forceHeaderMapMode() { promoteHeadersToMap(); }
+    bool isUsingHeaderMap() const noexcept { return usingHeaderMap_; }
 
     void setQueryParam(std::string_view name, std::string_view value) {
         query_[PooledString(name, BlockMemPool::global())] =
@@ -197,11 +268,37 @@ public:
 #endif
 
 private:
+    struct HeaderSlice {
+        std::uint32_t nameOff = 0;
+        std::uint32_t nameLen = 0;
+        std::uint32_t valOff = 0;
+        std::uint32_t valLen = 0;
+    };
+
+    void promoteHeadersToMap() {
+        if (usingHeaderMap_) return;
+        const char* base = headerArena_.data();
+        for (std::size_t i = 0; i < flatHeaderCount_; ++i) {
+            const auto& s = flatHeaders_[i];
+            headers_[PooledString(std::string_view(base + s.nameOff, s.nameLen),
+                                  BlockMemPool::global())] =
+                PooledString(std::string_view(base + s.valOff, s.valLen),
+                             BlockMemPool::global());
+        }
+        flatHeaderCount_ = 0;
+        headerArena_.clear();
+        usingHeaderMap_ = true;
+    }
+
     Method method_;
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
     std::optional<std::string_view> borrowedBody_;
     PooledString remoteIp_{BlockMemPool::global()};
+    PooledString headerArena_{BlockMemPool::global()};
+    std::array<HeaderSlice, kFlatHeaderMaxCount> flatHeaders_{};
+    std::size_t flatHeaderCount_ = 0;
+    bool usingHeaderMap_ = false;
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> headers_{
         BlockMemPool::global()};
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{

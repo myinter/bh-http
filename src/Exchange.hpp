@@ -28,9 +28,10 @@ struct Exchange {
         else headers.emplace_back(std::move(key), std::move(val));
     }
 
-    bool normalize(size_t maxBody, std::string_view ip) {
+    bool normalize(size_t maxBody, std::string_view ip, bool forceHeaderMap) {
         if (scheme != "https" || target.empty() || target.front() != '/') return false;
         request = makeRequest(method, target);
+        if (forceHeaderMap) request.forceHeaderMapMode();
         std::string cookies;
         for (const auto& [key, val] : headers) {
             if (key == "host") {
@@ -92,11 +93,13 @@ struct Exchange {
     void prepareResponse(Response&& value) {
         const auto bytes = value.fileSize();
         if (value.fileSize()) {
-            std::ifstream file(std::string(value.filePath()), std::ios::binary);
-            std::string content(bytes, '\0');
-            if (!file.seekg(value.fileOffset()) || !file.read(content.data(), bytes))
+            PooledString filePath(value.filePath(), BlockMemPool::threadLocal());
+            std::ifstream file(filePath.c_str(), std::ios::binary);
+            PooledString content(BlockMemPool::global());
+            content.resize(bytes);
+            if (!file.seekg(value.fileOffset()) || !file.read(content.data(), static_cast<std::streamsize>(bytes)))
                 value = Response::text(Status::InternalServerError, "Media read failed");
-            else value.setBody(content);
+            else value.setPooledBody(std::move(content));
         }
         response = std::move(value);
     }

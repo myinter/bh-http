@@ -128,7 +128,7 @@ public:
     std::size_t sendToUser(std::uint64_t userId,
                            std::shared_ptr<const PooledString> payload,
                            bool binary = true) const {
-        std::vector<ChannelPtr> targets;
+        PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
         {
             auto& shard = userShard(userId);
             shard.lock.readLock();
@@ -153,7 +153,7 @@ public:
                               std::shared_ptr<const PooledString> payload,
                               bool binary = true,
                               std::uint64_t excludeConnId = 0) const {
-        std::vector<ChannelPtr> targets;
+        PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
         {
             auto& shard = roomShard(roomId);
             shard.lock.readLock();

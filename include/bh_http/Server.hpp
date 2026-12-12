@@ -45,6 +45,7 @@ struct ServerConfig {
     std::size_t maxQuicConnectionsPerIp = 32; // 0 disables this limit
     std::size_t maxQuicStreamsPerConnection = 128;
     std::size_t maxQuicMemoryBytes = 256 * 1024 * 1024;
+    bool forceHeaderMap = false;
 };
 
 // Gauges followed by cumulative counters for one listener.

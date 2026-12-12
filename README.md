@@ -229,6 +229,10 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 
 **CMake integration**
 
+0.1.3 优化了请求头存储、路由、SIMD 扫描及 WebSocket 处理。升级后请使用匹配的头文件重新编译应用。三个 HTTP 版本均可使用 `ServerConfig::forceHeaderMap = true` 强制启用哈希表。
+
+Version 0.1.3 optimizes header storage, routing, SIMD scanning and WebSocket processing. Rebuild applications with matching headers. Set `ServerConfig::forceHeaderMap = true` to use a hash map for all three HTTP versions.
+
 0.1.2 修复了 HTTP/1.1、HTTP/2 和 HTTP/3 中注册取消回调与断连并发发生时的数据竞争。请更新两个 overlay 目录并重新编译应用。`ServerConfig` 自 0.1.1 起增加了字段，旧头文件与新静态库不能混用。
 
 Version 0.1.2 fixes a race between cancellation callback registration and disconnects in HTTP/1.1, HTTP/2 and HTTP/3. Refresh the overlay directories and rebuild your application. The `ServerConfig` layout introduced in 0.1.1 requires matching headers and binaries.
@@ -277,3 +281,20 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --config Release
 ./build/demo
 ```
+
+
+## 性能基准（Performance Benchmarks）
+
+以下为 Apple M1（8 核 ARM64，NEON，Apple Clang 21.0.0，`Release -O3`）下运行 `bh-bench` 的实测数据。
+
+These reference results were measured with `bh-bench` on an Apple M1 (8 cores, ARM64 NEON, Apple Clang 21.0.0, Release -O3). Throughput varies by hardware and workload.
+
+| 测试项 / Benchmark | 实测结果 / Result |
+| --- | --- |
+| **SIMD `findCRLF`**（4 KiB headers，NEON） | **20.61 GB/s**（vs `memchr` **1.14×**） |
+| **SIMD `xorMask4`**（64 KiB WebSocket frame，NEON） | **47.68 GB/s**（vs scalar **18.97×**） |
+| **`HttpParser`**（HTTP/1.1 GET, 12 headers） | **380.9 K req/s**（2.63 µs/req，182.8 MB/s） |
+| **`Router::match()`**（static / single / multiple parameters） | **23.6 M / 19.8 M / 11.2 M ops/s**（42.3 / 50.6 / 89.5 ns/op） |
+| **`CoroutinePool`**（4 Worker，200K tasks） | **3.90 M tasks/s**（256.3 ns/task） |
+| **`ConnectionHub`**（broadcast to 1,000 recipients） | **49.14 M deliveries/s**（20.35 µs/次） |
+| **HTTP/1.1 Keep-Alive loopback**（4 connections，Inline / Worker） | **59.7 K / 62.7 K req/s**（P50 **40.8 / 56.6 µs**） |
