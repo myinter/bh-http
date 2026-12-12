@@ -1,6 +1,7 @@
 #include "Exchange.hpp"
 #ifdef BH_HTTP_ENABLE_H3
 #include "Http3Server.hpp"
+#include "QuicResources.hpp"
 #endif
 #ifdef BH_HTTP_ENABLE_H2
 #include "Http2Session.hpp"
@@ -314,6 +315,7 @@ struct Server::Impl {
     std::unique_ptr<bh_net::CoroutinePool> pool;
     std::unique_ptr<trantor::TcpServer> httpServer;
 #ifdef BH_HTTP_ENABLE_H3
+    std::shared_ptr<detail::QuicResources> quicResources;
     std::unique_ptr<Http3Server> h3;
 #endif
     std::unordered_map<std::string, WebSocketHandlers> wsRoutes;
@@ -334,7 +336,19 @@ struct Server::Impl {
 };
 
 Server::Server(ServerConfig config)
-    : config_(std::move(config)), impl_(std::make_unique<Impl>()) {}
+    : config_(std::move(config)), impl_(std::make_unique<Impl>()) {
+#ifdef BH_HTTP_ENABLE_H3
+    if (config_.enableHttp3)
+        impl_->quicResources = std::make_shared<detail::QuicResources>(config_);
+#endif
+}
+
+QuicStats Server::quicStats() const noexcept {
+#ifdef BH_HTTP_ENABLE_H3
+    if (impl_->quicResources) return impl_->quicResources->snapshot();
+#endif
+    return {};
+}
 
 Server::~Server() {
     stop();
@@ -405,8 +419,11 @@ void Server::start() {
 #ifndef BH_HTTP_ENABLE_H3
     if (config_.enableHttp3) throw std::invalid_argument("Rebuild with BH_HTTP_ENABLE_H3=ON");
 #endif
-    if (config_.enableHttp3 && (config_.tlsCertPath.empty() || !config_.port || !config_.maxQuicConnections))
-        throw std::invalid_argument("HTTP/3 requires TLS, a fixed port and a positive connection limit");
+    if (config_.enableHttp3 && (config_.tlsCertPath.empty() || !config_.port || !config_.maxQuicConnections ||
+        !config_.maxPendingQuicHandshakes || !config_.quicHandshakeTimeoutMs ||
+        !config_.maxQuicMemoryBytes || !config_.maxQuicStreamsPerConnection ||
+        config_.maxQuicStreamsPerConnection > (uint64_t{1} << 60)))
+        throw std::invalid_argument("HTTP/3 requires TLS, a fixed port and valid QUIC resource limits");
     if (!config_.maxPipelineDepth || !config_.maxQueuedResponseBytes)
         throw std::invalid_argument("HTTP queue limits must be positive");
     if (impl_->stopped || impl_->started.exchange(true)) return;
@@ -456,7 +473,7 @@ void Server::start() {
 #ifdef BH_HTTP_ENABLE_H3
     if (config_.enableHttp3) {
         onLoop(impl_->mainLoop, [&] {
-            impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch);
+            impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch, impl_->quicResources);
         });
     }
 #endif

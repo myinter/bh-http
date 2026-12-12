@@ -184,6 +184,27 @@ cfg.allowQuicMigration = true;
 
 Connection migration is on by default. 0-RTT is off by default. Set `cfg.earlyDataGetPaths = {"/api/health"}` only for public, replay-safe GET routes. Ineligible early requests receive 425.
 
+### QUIC 资源限制与统计
+
+**QUIC resource limits and counters**
+
+在构造 `Server` 前通过 `cfg` 调整下列默认值。总连接数包含未完成握手。共享预算覆盖 ngtcp2、nghttp3 的协议分配及框架记录的请求和响应数据，不包含 OpenSSL 和应用的全部内存。单 IP 上限设为 0 可关闭，使用共享出口时需按实际情况调整。
+
+Set these defaults on `cfg` before constructing `Server`. The total includes handshakes. The shared budget covers ngtcp2 and nghttp3 allocations and accounted request and response data. OpenSSL and application allocations can consume additional memory. Tune the per-IP cap for shared addresses or set it to zero to disable it.
+
+```cpp
+cfg.maxQuicConnections = 512;
+cfg.maxPendingQuicHandshakes = 128;
+cfg.quicHandshakeTimeoutMs = 5000;
+cfg.maxQuicConnectionsPerIp = 32;
+cfg.maxQuicStreamsPerConnection = 128;
+cfg.maxQuicMemoryBytes = 256 * 1024 * 1024;
+```
+
+通过 `server.quicStats()` 读取当前连接数、握手数、预算占用和累计拒绝次数。详见[统计说明](GUIDE.md#quic-stats)。
+
+Call `server.quicStats()` for connection, handshake, memory and rejection counters. See the [counter reference](GUIDE.md#quic-stats).
+
 ## 并发、定时器与停机
 
 **Concurrency, timers and shutdown**
@@ -207,6 +228,10 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 ## 在 CMake 中引入
 
 **CMake integration**
+
+从 0.1.0 升级到 0.1.1 时请更新两个 overlay 目录并重新编译应用。`ServerConfig` 增加了字段，旧头文件与新静态库不能混用。
+
+When upgrading from 0.1.0 to 0.1.1, refresh the overlay directories and rebuild your application. The new `ServerConfig` layout requires matching headers and binaries.
 
 将第一个示例保存为 `main.cpp`，在同一目录创建下面两个文件。需要 CMake 3.20+、C++20 编译器和已初始化的 vcpkg。将 `VCPKG_ROOT` 指向 vcpkg 根目录。
 

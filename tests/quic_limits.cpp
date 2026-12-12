@@ -1,0 +1,149 @@
+#include "QuicRandom.hpp"
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+using namespace bh_http;
+using namespace bh_http::detail;
+
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("QUIC resource invariant failed");
+}
+
+void testLimits() {
+    ServerConfig cfg;
+    cfg.maxPendingQuicHandshakes = 1;
+    cfg.maxQuicConnections = 2;
+    cfg.maxQuicConnectionsPerIp = 1;
+    QuicResources r(cfg);
+    std::string ip = "127.0.0.1";
+    check(r.admit(cfg, ip));
+    check(!r.admit(cfg, "::1"));
+    r.established();
+    check(!r.admit(cfg, ip));
+    check(r.admit(cfg, "::1"));
+    check(!r.admit(cfg, "127.0.0.2"));
+    check(!r.migrate(cfg, ip, "::1") && ip == "127.0.0.1");
+    check(r.migrate(cfg, ip, "127.0.0.2") && r.byIp.size() == 2);
+    r.retire(ip, false);
+    r.retire("::1", true);
+    auto counters = r.snapshot();
+    check(counters.activeConnections == 0 && counters.pendingHandshakes == 0 && r.byIp.empty());
+    check(counters.pendingRejects == 1 && counters.connectionRejects == 1 && counters.ipRejects == 2);
+    cfg.maxQuicConnectionsPerIp = 0;
+    check(r.admit(cfg, ip));
+    r.established();
+    check(r.admit(cfg, ip) && r.byIp.empty());
+    r.retire(ip, false);
+    r.retire(ip, true);
+}
+
+void testMemory() {
+    ServerConfig cfg;
+    cfg.maxQuicMemoryBytes = 1024;
+    QuicResources r(cfg);
+    auto* p = static_cast<unsigned char*>(r.zeroed(4, 16, &r));
+    check(p && !p[63]);
+    p[0] = 42;
+    auto charged = r.bytes.load();
+    check(!r.resize(p, 1025, &r) && r.bytes == charged && p[0] == 42);
+    check(!r.zeroed(SIZE_MAX, 2, &r));
+    p = static_cast<unsigned char*>(r.resize(p, 256, &r));
+    check(p && p[0] == 42 && r.bytes == charged + 192);
+    p = static_cast<unsigned char*>(r.resize(p, 16, &r));
+    check(p && p[0] == 42 && r.bytes == charged - 48);
+    r.freeBlock(p, &r);
+    check(r.bytes == 0 && r.memoryRejects == 1);
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back([&] {
+            for (int j = 0; j < 2000; ++j) {
+                if (!r.reserve(300)) continue;
+                check(r.bytes <= r.limit);
+                r.release(300);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(!r.bytes);
+}
+
+int attempts;
+bool failRandom(uint8_t*, size_t) noexcept { return false; }
+bool failToken(uint8_t* p, size_t n) noexcept {
+    return ++attempts == 1 && randomBytes(p, n);
+}
+void testEntropy() {
+    QuicResources r(ServerConfig{});
+    ngtcp2_cid cid{};
+    ngtcp2_stateless_reset_token token{};
+    QuicRandom initial{r, failRandom};
+    check(!initial.connectionId(cid, 16, nullptr) && !cid.datalen);
+    QuicRandom renewal{r, failToken};
+    check(!renewal.connectionId(cid, 16, &token) && !cid.datalen);
+    QuicRandom transport{r, failRandom};
+    ngtcp2_rand_ctx context{&transport};
+    uint8_t data[16];
+    QuicRandom::transport(data, sizeof(data), &context);
+    check(transport.failed && !data[0]);
+    nghttp3_conn* http = nullptr;
+    nghttp3_callbacks cb{};
+    nghttp3_settings settings;
+    nghttp3_settings_default(&settings);
+    QuicRandom h3{r, failRandom};
+    check(h3.createHttp(&http, cb, settings, nullptr, nullptr) == NGHTTP3_ERR_CALLBACK_FAILURE);
+    if (http) nghttp3_conn_del(http);
+    check(r.randomFailures == 4);
+    QuicRandom next{r};
+    check(next.connectionId(cid, 16, &token) && cid.datalen == 16);
+    http = nullptr;
+    check(!next.createHttp(&http, cb, settings, nullptr, nullptr));
+    nghttp3_conn_del(http);
+}
+
+// Integration fixture: only stdin/stdout exposes counters, never a public route.
+int serve(char** argv) {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = static_cast<uint16_t>(std::stoi(argv[1]));
+    cfg.tlsCertPath = argv[2];
+    cfg.tlsKeyPath = argv[3];
+    cfg.ioThreads = cfg.workers = 1;
+    cfg.enableHttp3 = true;
+    cfg.maxPendingQuicHandshakes = 1;
+    cfg.quicHandshakeTimeoutMs = 600;
+    cfg.maxQuicConnectionsPerIp = 1;
+    cfg.maxQuicMemoryBytes = std::stoull(argv[4]);
+    Server server(cfg);
+    server.get("/large", [](const Request&) {
+        Response response;
+        // The listener budget must reject this before trying to read the file.
+        response.sendFile("not-a-real-file", 2 * 1024 * 1024);
+        return response;
+    });
+    server.get("/ok", [](const Request&) { return Response::text(Status::Ok, "ok"); });
+    server.start();
+    auto report = [&] {
+        auto s = server.quicStats();
+        std::cout << s.activeConnections << ' ' << s.pendingHandshakes << ' '
+                  << s.memoryBytes << ' ' << s.handshakesCompleted << ' '
+                  << s.handshakeTimeouts << ' ' << s.pendingRejects << ' '
+                  << s.ipRejects << ' ' << s.memoryRejects << std::endl;
+    };
+    report();
+    std::string cmd;
+    while (std::getline(std::cin, cmd) && cmd != "stop") report();
+    server.stop();
+    return 0;
+}
+}
+
+int main(int argc, char** argv) {
+    if (argc == 5) return serve(argv);
+    testLimits();
+    testMemory();
+    testEntropy();
+}

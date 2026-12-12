@@ -74,9 +74,9 @@ Multi-config generators put the executable under `out/hello/Release/`. Copy the 
 { "dependencies": ["bh-http"] }
 ```
 
-两个 overlay 端口分别下载 bh-http 0.1.0 和 BHCppHPToolKit 0.2.0，并校验 SHA512。OpenSSL 和默认 JSON 依赖来自内置注册表。如果应用直接调用工具库 API，建议在应用清单中显式列出两个库。
+两个 overlay 端口分别下载 bh-http 0.1.1 和 BHCppHPToolKit 0.2.0，并校验 SHA512。OpenSSL 和默认 JSON 依赖来自内置注册表。如果应用直接调用工具库 API，建议在应用清单中显式列出两个库。
 
-The overlay ports download bh-http 0.1.0 and BHCppHPToolKit 0.2.0 and verify their SHA512 hashes. OpenSSL and the default JSON dependencies come from the built-in registry. If your application calls toolkit APIs directly, declare both libraries explicitly.
+The overlay ports download bh-http 0.1.1 and BHCppHPToolKit 0.2.0 and verify their SHA512 hashes. OpenSSL and the default JSON dependencies come from the built-in registry. If your application calls toolkit APIs directly, declare both libraries explicitly.
 
 ```json
 { "dependencies": ["bh-http", "bhcpphptoolkit"] }
@@ -86,9 +86,9 @@ The overlay ports download bh-http 0.1.0 and BHCppHPToolKit 0.2.0 and verify the
 
 **Classic mode**
 
-在 bh-http 根目录运行。切换模式时使用新构建目录。标签 v0.1.0 中的端口从相邻源码构建，使用该标签时保留完整仓库。
+在 bh-http 根目录运行。切换模式时使用新构建目录。标签 v0.1.1 中的端口从相邻源码构建，使用该标签时保留完整仓库。
 
-Run at the bh-http root. Use a separate build directory for classic mode. The port in tag v0.1.0 builds from its adjacent sources. Keep that checkout intact when using the tag.
+Run at the bh-http root. Use a separate build directory for classic mode. The port in tag v0.1.1 builds from its adjacent sources. Keep that checkout intact when using the tag.
 
 ```sh
 "$VCPKG_ROOT/vcpkg" install bh-http --classic --overlay-ports="$PWD/ports"
@@ -343,6 +343,28 @@ server.listenUdp("127.0.0.1", 9002, {
 | `maxQueuedResponseBytes` | 8 MiB | Queued response bodies per connection |
 | `maxQuicConnections` | 512 | QUIC listener |
 | `drainTimeoutMs` | 2000 | Network drain on shutdown |
+
+<a id="quic-stats"></a>
+
+### QUIC 统计与回收
+
+**QUIC counters and cleanup**
+
+`server.quicStats()` 返回线程安全的近似快照。当前值为 `activeConnections`、`pendingHandshakes`、`memoryBytes`。累计值包括 `admitted`、`handshakesCompleted`、`handshakeTimeouts` 和 `randomFailures`。连接、握手、IP、内存和流限制分别记录在 `connectionRejects`、`pendingRejects`、`ipRejects`、`memoryRejects` 和 `streamRejects` 中。重传可能重复触发拒绝，内存拒绝按分配请求计数。连接迁移到新 IP 时重新检查配额。最后一个流引用释放后才归还对应预算。
+
+`server.quicStats()` returns a thread-safe, approximate snapshot. Current gauges are `activeConnections`, `pendingHandshakes` and `memoryBytes`. Totals include `admitted`, `handshakesCompleted`, `handshakeTimeouts` and `randomFailures`. The rejection counters cover connection, pending handshake, IP, allocation and stream limits. Retransmissions can trigger repeated rejections. Memory rejections count failed reservations. Migration checks the new IP quota. A stream retains its budget until its last reference is released.
+
+### 验证 HTTP/3 资源限制
+
+**Testing HTTP/3 resource limits**
+
+独立构建时启用 `-DBH_HTTP_ENABLE_H3=ON -DBH_HTTP_BUILD_QUIC_TESTS=ON`。将 `BH_HTTP_TEST_PYTHON` 指向已安装 aioquic 的 Python 3.10+ 解释器，可运行监听器测试。该测试使用本地回环地址、临时证书和独立端口。
+
+For standalone builds, enable `-DBH_HTTP_ENABLE_H3=ON -DBH_HTTP_BUILD_QUIC_TESTS=ON`. Set `BH_HTTP_TEST_PYTHON` to Python 3.10+ with aioquic installed to run the listener test. It uses loopback, temporary certificates and an ephemeral port.
+
+```sh
+ctest --test-dir build -R quic --output-on-failure
+```
 
 ## 生命周期与许可
 

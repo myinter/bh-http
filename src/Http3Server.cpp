@@ -3,7 +3,7 @@
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <openssl/rand.h>
+#include "QuicRandom.hpp"
 #include <openssl/ssl.h>
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 namespace bh_http {
 namespace {
 constexpr size_t cidSize = 16;
-constexpr size_t maxStreams = 128;
+using detail::QuicResources;
 constexpr size_t maxHeaders = 64 * 1024;
 constexpr int failure = NGTCP2_ERR_CALLBACK_FAILURE;
 constexpr int h3Failure = NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -30,15 +30,16 @@ std::string keyOf(const ngtcp2_cid& id) {
     return {reinterpret_cast<const char*>(id.data), id.datalen};
 }
 
-void randomBytes(uint8_t* p, size_t n) {
-    if (RAND_bytes(p, static_cast<int>(n)) != 1) std::terminate();
-}
-
 struct Session;
 struct Listener final : Http3Server {
     trantor::EventLoop* loop;
     const ServerConfig& cfg;
     Dispatch dispatch;
+    std::shared_ptr<QuicResources> resources;
+    ngtcp2_mem transportMem{resources.get(), QuicResources::allocate, QuicResources::freeBlock,
+                           QuicResources::zeroed, QuicResources::resize};
+    nghttp3_mem httpMem{resources.get(), QuicResources::allocate, QuicResources::freeBlock,
+                        QuicResources::zeroed, QuicResources::resize};
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> tls{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
     bh_net::UdpPeer local;
     std::unordered_map<std::string, std::weak_ptr<Session>> routes;
@@ -46,7 +47,8 @@ struct Listener final : Http3Server {
     bool draining = false;
     bh_net::UdpEndpoint socket;
 
-    Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn);
+    Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn,
+             std::shared_ptr<QuicResources> limits);
     ~Listener() override;
     void receive(const bh_net::UdpPeer& peer, std::string_view packet);
     void drain() override;
@@ -55,8 +57,10 @@ struct Listener final : Http3Server {
 
 struct Budget {
     std::atomic<size_t> input, output;
-    explicit Budget(const ServerConfig& cfg)
-        : input(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)), output(cfg.maxQueuedResponseBytes) {}
+    std::shared_ptr<QuicResources> resources;
+    Budget(const ServerConfig& cfg, std::shared_ptr<QuicResources> limits)
+        : input(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)), output(cfg.maxQueuedResponseBytes),
+          resources(std::move(limits)) {}
 };
 
 struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_this<Stream> {
@@ -64,12 +68,14 @@ struct Stream final : IHttpStream, detail::Exchange, std::enable_shared_from_thi
     trantor::EventLoop* const loop;
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
+    size_t responseHeaderBytes = 0;
     std::atomic<bool> aborted{false}, submitted{false};
     std::function<void()> notify;
 
     Stream(int64_t number, trantor::EventLoop* io, std::weak_ptr<Session> session,
            std::shared_ptr<Budget> limits) : id(number), loop(io), owner(session), budget(limits) {}
     ~Stream() override {
+        budget->resources->release(received + reserved + headerBytes + responseHeaderBytes);
         budget->input.fetch_add(received);
         budget->output.fetch_add(reserved);
     }
@@ -107,8 +113,12 @@ struct Session : std::enable_shared_from_this<Session> {
     trantor::TimerId timer = 0;
     ngtcp2_tstamp scheduled = UINT64_MAX;
     bool dead = false;
+    bool handshaking = true;
+    detail::QuicRandom random;
 
-    explicit Session(Listener& listener) : server(listener), budget(std::make_shared<Budget>(server.cfg)) {}
+    explicit Session(Listener& listener)
+        : server(listener), budget(std::make_shared<Budget>(listener.cfg, listener.resources)),
+          random{*listener.resources} {}
     ~Session() {
         if (http) nghttp3_conn_del(http);
         if (quic) ngtcp2_conn_del(quic);
@@ -135,6 +145,7 @@ struct Session : std::enable_shared_from_this<Session> {
     void retire() {
         if (dead) return;
         dead = true;
+        server.resources->retire(ip, handshaking);
         if (timer) server.loop->invalidateTimer(timer);
         for (auto& [id, stream] : streams) stream->cancel();
         for (const auto& key : ids) server.routes.erase(key);
@@ -149,10 +160,10 @@ struct Session : std::enable_shared_from_this<Session> {
     int setupHttp() {
         if (http) return 0;
         nghttp3_callbacks cb{};
-        cb.rand = randomBytes;
         cb.begin_headers = [](nghttp3_conn*, int64_t id, void* p, void*) {
             auto& s = get(p);
-            if (s.server.draining || s.streams.size() >= maxStreams) {
+            if (s.server.draining || s.streams.size() >= s.server.cfg.maxQuicStreamsPerConnection) {
+                ++s.server.resources->streamRejects;
                 ngtcp2_conn_shutdown_stream(s.quic, 0, id, NGHTTP3_H3_REQUEST_REJECTED);
                 return 0;
             }
@@ -165,7 +176,10 @@ struct Session : std::enable_shared_from_this<Session> {
             if (!stream || stream->dispatched) return 0;
             auto n = nghttp3_rcbuf_get_buf(name);
             auto v = nghttp3_rcbuf_get_buf(value);
-            if ((stream->headerBytes += n.len + v.len + 32) > maxHeaders) return h3Failure;
+            const size_t charge = n.len + v.len + 32;
+            if (charge > maxHeaders - stream->headerBytes ||
+                !stream->budget->resources->reserve(charge)) return h3Failure;
+            stream->headerBytes += charge;
             stream->addHeader({reinterpret_cast<char*>(n.base), n.len},
                               {reinterpret_cast<char*>(v.base), v.len});
             return 0;
@@ -187,7 +201,7 @@ struct Session : std::enable_shared_from_this<Session> {
             if (!stream || stream->dispatched) return 0;
             if (len > s.server.cfg.maxBodyBytes - stream->received)
                 s.reject(*stream, Status::PayloadTooLarge, "Payload Too Large");
-            else if (len > s.budget->input.load())
+            else if (len > s.budget->input.load() || !s.server.resources->reserve(len))
                 s.reject(*stream, Status::ServiceUnavailable, "Server busy");
             else {
                 s.budget->input.fetch_sub(len);
@@ -204,6 +218,7 @@ struct Session : std::enable_shared_from_this<Session> {
             auto& s = get(p);
             auto* stream = s.find(id);
             if (!stream || stream->dispatched || stream->cancelled()) return 0;
+            if (s.random.failed) return h3Failure;
             if (s.earlyStreams.contains(id)) {
                 const auto& req = stream->request;
                 const auto& paths = s.server.cfg.earlyDataGetPaths;
@@ -228,8 +243,8 @@ struct Session : std::enable_shared_from_this<Session> {
         nghttp3_settings opts;
         nghttp3_settings_default(&opts);
         opts.max_field_section_size = maxHeaders;
-        if (nghttp3_conn_server_new(&http, &cb, &opts, nullptr, this)) return failure;
-        nghttp3_conn_set_max_client_streams_bidi(http, maxStreams);
+        if (random.createHttp(&http, cb, opts, &server.httpMem, this)) return failure;
+        nghttp3_conn_set_max_client_streams_bidi(http, server.cfg.maxQuicStreamsPerConnection);
         int64_t control, encoder, decoder;
         if (ngtcp2_conn_open_uni_stream(quic, &control, nullptr) ||
             ngtcp2_conn_open_uni_stream(quic, &encoder, nullptr) ||
@@ -256,13 +271,19 @@ struct Session : std::enable_shared_from_this<Session> {
         cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
         cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
         cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-        cb.rand = [](uint8_t* dest, size_t len, const ngtcp2_rand_ctx*) { randomBytes(dest, len); };
+        cb.rand = detail::QuicRandom::transport;
+        cb.handshake_completed = [](ngtcp2_conn*, void* p) {
+            auto& s = get(p);
+            if (s.handshaking) {
+                s.handshaking = false;
+                s.server.resources->established();
+            }
+            return 0;
+        };
         cb.get_new_connection_id2 = [](ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
                                         size_t length, void* p) {
-            cid->datalen = length;
-            randomBytes(cid->data, length);
-            randomBytes(token->data, sizeof(token->data));
-            return get(p).remember(*cid) ? 0 : failure;
+            auto& s = get(p);
+            return s.random.connectionId(*cid, length, token) && s.remember(*cid) ? 0 : failure;
         };
         cb.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* p) {
             auto& s = get(p);
@@ -276,7 +297,8 @@ struct Session : std::enable_shared_from_this<Session> {
                 bh_net::UdpPeer peer{};
                 peer.length = path->remote.addrlen;
                 std::memcpy(&peer.storage, path->remote.addr, peer.length);
-                get(p).ip = peer.ip();
+                auto& s = get(p);
+                if (!s.server.resources->migrate(s.server.cfg, s.ip, peer.ip())) return failure;
             }
             return 0;
         };
@@ -340,13 +362,15 @@ struct Session : std::enable_shared_from_this<Session> {
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
         settings.initial_ts = now();
+        settings.rand_ctx.native_handle = &random;
+        settings.handshake_timeout = server.cfg.quicHandshakeTimeoutMs * NGTCP2_MILLISECONDS;
         settings.max_tx_udp_payload_size = 1200;
         settings.no_pmtud = 1;
         ngtcp2_transport_params params;
         ngtcp2_transport_params_default(&params);
         params.original_dcid = hd.dcid;
         params.original_dcid_present = 1;
-        params.initial_max_streams_bidi = maxStreams;
+        params.initial_max_streams_bidi = server.cfg.maxQuicStreamsPerConnection;
         params.initial_max_streams_uni = 3;
         params.initial_max_stream_data_bidi_remote = 256 * 1024;
         params.initial_max_stream_data_uni = 64 * 1024;
@@ -355,11 +379,10 @@ struct Session : std::enable_shared_from_this<Session> {
         params.active_connection_id_limit = 4;
         params.disable_active_migration = !server.cfg.allowQuicMigration;
         ngtcp2_cid local{};
-        local.datalen = cidSize;
-        randomBytes(local.data, cidSize);
+        if (!random.connectionId(local, cidSize, nullptr)) return false;
         if (!remember(hd.dcid) || !remember(local) ||
             ngtcp2_conn_server_new(&quic, &hd.scid, &local, &path, hd.version,
-                                   &cb, &settings, &params, nullptr, this)) return false;
+                                   &cb, &settings, &params, &server.transportMem, this) || random.failed) return false;
         ref.get_conn = [](ngtcp2_crypto_conn_ref* r) { return get(r->user_data).quic; };
         ref.user_data = this;
         ssl = SSL_new(server.tls.get());
@@ -420,14 +443,18 @@ struct Session : std::enable_shared_from_this<Session> {
             s->timer = 0;
             s->scheduled = UINT64_MAX;
             auto ts = now();
-            if (ts >= ngtcp2_conn_get_expiry2(s->quic) && ngtcp2_conn_handle_expiry(s->quic, ts))
-                return s->retire();
+            if (ts >= ngtcp2_conn_get_expiry2(s->quic)) {
+                const int rc = ngtcp2_conn_handle_expiry(s->quic, ts);
+                if (rc == NGTCP2_ERR_HANDSHAKE_TIMEOUT) ++s->server.resources->timedOut;
+                if (rc || s->random.failed) return s->retire();
+            }
             s->flush();
         });
     }
 
     void flush() {
         if (dead) return;
+        if (random.failed) return retire();
         const auto ts = now();
         auto quantum = ngtcp2_conn_get_send_quantum2(quic);
         size_t sent = 0;
@@ -449,6 +476,7 @@ struct Session : std::enable_shared_from_this<Session> {
             ngtcp2_ssize used = -1;
             auto len = ngtcp2_conn_writev_stream(quic, &path.path, &pi, packet, sizeof(packet),
                 &used, fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0, id, data, count, ts);
+            if (random.failed) return retire();
             if (len == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
                 nghttp3_conn_block_stream(http, id);
                 continue;
@@ -477,7 +505,7 @@ struct Session : std::enable_shared_from_this<Session> {
         ngtcp2_path_storage_zero(&path);
         auto n = ngtcp2_conn_write_connection_close(quic, &path.path, nullptr, packet,
                                                     sizeof(packet), &error, now());
-        if (n > 0) send(path.path, packet, n);
+        if (n > 0 && !random.failed) send(path.path, packet, n);
         retire();
     }
 };
@@ -492,6 +520,18 @@ StreamResult Stream::sendResponse(Response&& value) {
             return StreamResult::Closed;
         }
     } while (!budget->output.compare_exchange_weak(left, left - bytes));
+    // Reserve before queueing or loading a file. Keep the charge through
+    // retransmission and until all worker references have been released.
+    size_t headers = value.contentType().size() + value.cacheControl().size() +
+                     value.setCookieHeader().size();
+    for (const auto& [name, val] : value.extraHeaders())
+        headers += name.size() + val.size() + 32;
+    if (headers > SIZE_MAX - bytes || !budget->resources->reserve(bytes + headers)) {
+        budget->output.fetch_add(bytes);
+        loop->queueInLoop([self = shared_from_this()] { self->reset(); });
+        return StreamResult::Closed;
+    }
+    responseHeaderBytes = headers;
     reserved = bytes;
     prepareResponse(std::move(value));
     loop->queueInLoop([self = shared_from_this()] {
@@ -509,8 +549,9 @@ void Stream::reset() {
     }
 }
 
-Listener::Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn)
-    : loop(eventLoop), cfg(config), dispatch(std::move(fn)),
+Listener::Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn,
+                       std::shared_ptr<QuicResources> limits)
+    : loop(eventLoop), cfg(config), dispatch(std::move(fn)), resources(std::move(limits)),
       socket(loop, cfg.host, cfg.port, {.onDatagram = [this](auto&, const auto& peer, auto data) {
           receive(peer, data);
       }}) {
@@ -558,17 +599,20 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
     auto it = routes.find({reinterpret_cast<const char*>(header.dcid), header.dcidlen});
     if (it != routes.end()) session = it->second.lock();
     if (!session) {
-        if (draining || connections.size() >= cfg.maxQuicConnections) return;
+        if (draining) return;
         ngtcp2_pkt_hd hd{};
         if (ngtcp2_accept(&hd, bytes, packet.size())) return;
+        auto ip = peer.ip();
+        if (!resources->admit(cfg, ip)) return;
         session = std::make_shared<Session>(*this);
-        session->ip = peer.ip();
+        session->ip = std::move(ip);
         if (!session->init(hd, path)) return session->retire();
         connections.insert(session);
     }
     ngtcp2_pkt_info pi{};
     int rc = ngtcp2_conn_read_pkt(session->quic, &path, &pi, bytes, packet.size(), now());
-    if (rc) return session->retire();
+    if (rc == NGTCP2_ERR_HANDSHAKE_TIMEOUT) ++resources->timedOut;
+    if (rc || session->random.failed) return session->retire();
     session->flush();
 }
 
@@ -596,7 +640,8 @@ Listener::~Listener() {
 }
 } // namespace
 
-std::unique_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn) {
-    return std::make_unique<Listener>(loop, cfg, std::move(fn));
+std::unique_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn,
+                                                  std::shared_ptr<QuicResources> limits) {
+    return std::make_unique<Listener>(loop, cfg, std::move(fn), std::move(limits));
 }
 } // namespace bh_http

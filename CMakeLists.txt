@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.0 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,6 +96,24 @@ if(BH_HTTP_ENABLE_H3)
   target_sources(bh-http PRIVATE src/Http3Server.cpp)
   target_link_libraries(bh-http PRIVATE PkgConfig::QUIC)
   target_compile_definitions(bh-http PRIVATE BH_HTTP_ENABLE_H3=1)
+endif()
+
+option(BH_HTTP_BUILD_QUIC_TESTS "Build HTTP/3 resource tests" OFF)
+if(BH_HTTP_BUILD_QUIC_TESTS AND BH_HTTP_ENABLE_H3)
+  enable_testing()
+  add_executable(quic-limits-test tests/quic_limits.cpp)
+  target_include_directories(quic-limits-test PRIVATE src)
+  target_link_libraries(quic-limits-test PRIVATE bh-http PkgConfig::QUIC)
+  add_test(NAME quic-limits COMMAND quic-limits-test)
+  set_tests_properties(quic-limits PROPERTIES TIMEOUT 15)
+  set(BH_HTTP_TEST_PYTHON "${CMAKE_BINARY_DIR}/h3-client/bin/python"
+      CACHE FILEPATH "Optional Python interpreter with aioquic")
+  if(EXISTS "${BH_HTTP_TEST_PYTHON}")
+    add_test(NAME quic-listener
+      COMMAND "${BH_HTTP_TEST_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/quic_listener.py"
+              "$<TARGET_FILE:quic-limits-test>")
+    set_tests_properties(quic-listener PROPERTIES TIMEOUT 25)
+  endif()
 endif()
 
 if(BH_HTTP_IN_TREE)

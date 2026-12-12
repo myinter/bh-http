@@ -40,6 +40,18 @@ struct ServerConfig {
     std::vector<std::string> earlyDataGetPaths;
     std::size_t maxQuicConnections = 512;
     unsigned drainTimeoutMs = 2000;
+    std::size_t maxPendingQuicHandshakes = 128;
+    unsigned quicHandshakeTimeoutMs = 5000;
+    std::size_t maxQuicConnectionsPerIp = 32; // 0 disables this limit
+    std::size_t maxQuicStreamsPerConnection = 128;
+    std::size_t maxQuicMemoryBytes = 256 * 1024 * 1024;
+};
+
+// Gauges followed by cumulative counters for one listener.
+struct QuicStats {
+    std::size_t activeConnections{}, pendingHandshakes{}, memoryBytes{};
+    std::uint64_t admitted{}, handshakesCompleted{}, handshakeTimeouts{}, randomFailures{};
+    std::uint64_t connectionRejects{}, pendingRejects{}, ipRejects{}, memoryRejects{}, streamRejects{};
 };
 
 // All-in-one high-performance server integrating HTTP/1.1, WebSocket, Raw TCP, Raw UDP,
@@ -98,6 +110,7 @@ public:
     int run();     // Blocking start until SIGINT/SIGTERM or stop().
     void stop();
 
+    QuicStats quicStats() const noexcept;
     std::uint16_t boundPort() const noexcept;
     bh_net::ConnectionHub& hub() noexcept { return hub_; }
     const Router& router() const noexcept { return router_; }

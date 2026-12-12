@@ -377,6 +377,9 @@ source_group(
 
 source_group("Private Headers" FILES ${private_headers})
 
+if(BH_HTTP_IN_TREE)
+  return()
+endif()
 if(BH_HTTP_EMBEDDED_TRANTOR)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/exports/trantor/exports.h DESTINATION ${INSTALL_INCLUDE_DIR}/trantor)
   install(FILES ${public_net_headers} DESTINATION ${INSTALL_INCLUDE_DIR}/trantor/net)
