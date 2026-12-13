@@ -255,9 +255,21 @@ Response executeRoute(const RouteMatch& matched, Request& req) {
     }
 }
 
+// RAII guard that returns a Request to RequestPool on any exit path
+// (Inline handler, Worker coroutine completion, CORS preflight, 404, or 503 overload).
+// RAII 回收守卫：确保 Request 在任意退出路径（Inline、Worker 协程、预检、404、503）都能安全归还复用池。
+struct RequestRecycler {
+    Request& req;
+    bool active = true;
+    ~RequestRecycler() {
+        if (active) RequestPool::release(std::move(req));
+    }
+};
+
 // All parameters are taken by value so C++20 stores them inside the coroutine frame
 // rather than dangling on a temporary lambda closure.
 bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteMatch matched) {
+    RequestRecycler recycler{request};
     stream->sendResponse(executeRoute(matched, request));
     co_return;
 }
@@ -266,6 +278,7 @@ bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteMatch 
 // Scheduling and application routing never depend on TCP or H1 ordering.
 void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
                      std::string_view allowedOrigin, Request&& request, HttpStreamPtr stream) {
+    RequestRecycler recycler{request};
     // CORS preflight fast path
     if (request.method() == Method::Options && !allowedOrigin.empty()) {
         Response preflight(Status::NoContent);
@@ -286,10 +299,14 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
     request.params() = params;
     if (matched.dispatch == Dispatch::Inline) {
         stream->sendResponse(executeRoute(matched, request));
-    } else if (!pool.dispatchLazy([&] {
-        return runWorkerRequest(stream, std::move(request), matched);
-    })) {
-        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+    } else {
+        recycler.active = false;
+        if (!pool.dispatchLazy([&] {
+            return runWorkerRequest(stream, std::move(request), matched);
+        })) {
+            recycler.active = true;
+            stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+        }
     }
 }
 
@@ -430,12 +447,42 @@ void Server::start() {
     const unsigned ioThreads = config_.ioThreads == 0 ? cpus : config_.ioThreads;
 
     impl_->pool = std::make_unique<bh_net::CoroutinePool>(
-        workers, config_.coroutinesPerWorker, config_.pinThreadsToCpu);
+        workers, config_.coroutinesPerWorker, config_.pinThreadsToCpu, 0,
+        config_.threadAffinitySelector);
+
+    if (config_.threadAffinitySelector) {
+        auto selector = config_.threadAffinitySelector;
+        impl_->mainLoop->runInLoop([selector, cpus] {
+            const auto& topo = multi_platforms::getCPUCoreInfos();
+            ThreadAffinityInfo info{ThreadRole::MainAccept, 0, 1, cpus,
+                                    bh_net::currentCpuId(), "MainAccept#0"};
+            const int targetCpu = selector(info, topo);
+            if (targetCpu >= 0) {
+                multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+            }
+        });
+    }
 
     impl_->ioLoopPool = std::make_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
     impl_->ioLoopPool->start();
     auto ioLoops = impl_->ioLoopPool->getLoops();
-    if (config_.pinThreadsToCpu) {
+    if (config_.threadAffinitySelector) {
+        auto selector = config_.threadAffinitySelector;
+        const unsigned totalIo = static_cast<unsigned>(ioLoops.size());
+        for (std::size_t i = 0; i < ioLoops.size(); ++i) {
+            const unsigned idx = static_cast<unsigned>(i);
+            ioLoops[i]->runInLoop([selector, idx, totalIo, cpus] {
+                const std::string label = "HttpIo#" + std::to_string(idx);
+                const auto& topo = multi_platforms::getCPUCoreInfos();
+                ThreadAffinityInfo info{ThreadRole::HttpIo, idx, totalIo, cpus,
+                                        bh_net::currentCpuId(), label};
+                const int targetCpu = selector(info, topo);
+                if (targetCpu >= 0) {
+                    multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+                }
+            });
+        }
+    } else if (config_.pinThreadsToCpu) {
         for (std::size_t i = 0; i < ioLoops.size(); ++i) {
             const unsigned cpu = static_cast<unsigned>(i % cpus);
             ioLoops[i]->runInLoop([cpu] { multi_platforms::bindCurrentThreadToCPU(cpu); });

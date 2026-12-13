@@ -18,13 +18,59 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sched.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace bh_net {
+
+// Thread role passed to ThreadAffinitySelector so developers can pin specific subsystems to specific CPU cores.
+// 线程职责枚举：供 ThreadAffinitySelector 回调识别不同子系统线程，便于自定义绑核策略。
+enum class ThreadRole : std::uint8_t {
+    MainAccept = 0,  // Main event loop (accept / timers / HTTP/3 QUIC) | 主事件循环（Accept / 定时器 / HTTP/3）
+    HttpIo,          // HTTP/1.1, HTTP/2 & WebSocket I/O loop          | HTTP/1.1、HTTP/2 与 WebSocket I/O 线程
+    Worker,          // CoroutinePool business worker thread           | CoroutinePool 业务协程工作线程
+    TcpIo,           // Raw TCP listener I/O loop                      | Raw TCP 独立监听 I/O 线程
+    UdpIo            // Raw UDP listener I/O loop                      | Raw UDP 独立监听 I/O 线程
+};
+
+// Reuse CPUCoreType & CPUCoreInfo directly from BHCppHPToolKit (PlatformThread.hpp).
+// 直接复用 BHCppHPToolKit 的 CPUCoreType 与 CPUCoreInfo（不再重复定义）。
+using CPUCoreType = multi_platforms::CPUCoreType;
+using CPUCoreInfo = multi_platforms::CPUCoreInfo;
+
+struct ThreadAffinityInfo {
+    ThreadRole role = ThreadRole::Worker;
+    unsigned roleIndex = 0;       // 0-based index within the same role | 同角色内序号（从 0 开始）
+    unsigned roleTotal = 1;       // Total threads of this role         | 同角色总线程数
+    unsigned totalCpuCount = 1;   // Logical CPU count on this host     | 当前主机逻辑核心总数
+    int currentCpu = -1;          // Current OS CPU ID (-1 if unknown)  | 当前所在核心 ID（平台不支持时为 -1）
+    std::string_view name;        // Human-readable tag, e.g. Worker#0  | 可读标签，如 "HttpIo#0"、"Worker#2"
+};
+
+// Return >= 0 to pin this thread to that logical CPU core; return < 0 to let the OS schedule it freely.
+// 返回 >= 0 表示将当前线程绑定到对应逻辑核心；返回 < 0 表示不绑核，交由操作系统自由调度。
+using ThreadAffinitySelector =
+    std::function<int(const ThreadAffinityInfo& thread, std::span<const CPUCoreInfo> cpus)>;
+
+inline int currentCpuId() noexcept {
+#if defined(__linux__)
+    return ::sched_getcpu();
+#elif defined(_WIN32)
+    return static_cast<int>(::GetCurrentProcessorNumber());
+#else
+    return -1;
+#endif
+}
 
 class EventLoop;
 
@@ -66,11 +112,22 @@ private:
 // Single-threaded bounded coroutine event loop with optional CPU affinity pinning.
 class EventLoop {
 public:
-    EventLoop(unsigned cpu, std::size_t maxPending = 4096, bool pinToCpu = true)
+    EventLoop(unsigned cpu, std::size_t maxPending = 4096, bool pinToCpu = true,
+              ThreadAffinitySelector selector = nullptr,
+              unsigned roleIndex = 0, unsigned roleTotal = 1, unsigned totalCpus = 1)
         : maxPending_(maxPending),
           queue_(BlockMemPool::global(), maxPending),
-          worker_([this, cpu, pinToCpu] {
-              if (pinToCpu) {
+          worker_([this, cpu, pinToCpu, selector = std::move(selector), roleIndex, roleTotal, totalCpus] {
+              if (selector) {
+                  const std::string label = "Worker#" + std::to_string(roleIndex);
+                  const auto& topo = multi_platforms::getCPUCoreInfos();
+                  ThreadAffinityInfo info{ThreadRole::Worker, roleIndex, roleTotal, totalCpus,
+                                          currentCpuId(), label};
+                  const int targetCpu = selector(info, topo);
+                  if (targetCpu >= 0) {
+                      multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+                  }
+              } else if (pinToCpu) {
                   multi_platforms::bindCurrentThreadToCPU(cpu);
               }
               run();
@@ -131,6 +188,23 @@ public:
 
     Yield yield() noexcept { return Yield{*this}; }
     bool onThread() const noexcept { return current_ == this; }
+    static EventLoop* current() noexcept { return current_; }
+
+    // Resume a suspended Task belonging to this EventLoop from any I/O thread.
+    // 从任意 I/O 线程唤醒归属于本 EventLoop 的已挂起协程（不重复增加 pending_ 计数）。
+    void resume(Task::Handle h) {
+        if (!h) return;
+        SmartLock::Guard lock(queueLock_);
+        auto* item = taskItems_.allocate();
+        item->handle = h;
+        const bool wasEmpty = queued_ == 0;
+        enqueue(item);
+        if (wasEmpty) {
+            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+            lock.unlock();
+            wakeEpoch_.notify_one();
+        }
+    }
 
     void stop() noexcept {
         {
@@ -228,13 +302,15 @@ inline Task makeTask(std::function<void()> job) {
 class CoroutinePool {
 public:
     CoroutinePool(unsigned workerCount, std::size_t maxPending,
-                  bool pinToCpu = true, unsigned firstCpu = 0) {
+                  bool pinToCpu = true, unsigned firstCpu = 0,
+                  ThreadAffinitySelector selector = nullptr) {
         const unsigned count = std::max(1u, workerCount);
         const unsigned cpus = availableCpuCount();
         loops_.reserve(count);
         for (unsigned index = 0; index < count; ++index) {
             const unsigned cpu = (firstCpu + index) % cpus;
-            loops_.push_back(std::make_unique<EventLoop>(cpu, maxPending, pinToCpu));
+            loops_.push_back(std::make_unique<EventLoop>(
+                cpu, maxPending, pinToCpu, selector, index, count, cpus));
         }
     }
 

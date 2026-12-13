@@ -229,6 +229,10 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 
 **CMake integration**
 
+0.1.4 新增 HTTP、WebSocket、TCP 和 UDP 客户端，扩展池化与 SIMD，并可通过 `ServerConfig::threadAffinitySelector` 按线程角色选择 CPU。绑核效果取决于平台。HTTP 客户端支持 HTTP/1.1 和可选的 HTTP/2，HTTP/3 目前仅支持服务端。JSON 功能只依赖 yyjson。请重新编译应用。
+
+Version 0.1.4 adds HTTP, WebSocket, TCP and UDP clients, expands pooling and SIMD, and exposes per-role CPU selection through `ServerConfig::threadAffinitySelector`. Affinity depends on platform support. The HTTP client supports HTTP/1.1 and optional HTTP/2. HTTP/3 is server-only. JSON support now requires only yyjson. Rebuild your application.
+
 0.1.3 优化了请求头存储、路由、SIMD 扫描及 WebSocket 处理。升级后请使用匹配的头文件重新编译应用。三个 HTTP 版本均可使用 `ServerConfig::forceHeaderMap = true` 强制启用哈希表。
 
 Version 0.1.3 optimizes header storage, routing, SIMD scanning and WebSocket processing. Rebuild applications with matching headers. Set `ServerConfig::forceHeaderMap = true` to use a hash map for all three HTTP versions.

@@ -57,7 +57,6 @@ public:
 
 #ifdef BH_HTTP_ENABLE_JSON
     using bh_net::IMessageChannel::sendJson;
-    void sendJson(const Json::Value& value);
 #endif
 
 private:

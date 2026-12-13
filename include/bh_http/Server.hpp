@@ -17,6 +17,12 @@
 
 namespace bh_http {
 
+using CPUCoreType = multi_platforms::CPUCoreType;
+using CPUCoreInfo = multi_platforms::CPUCoreInfo;
+using ThreadRole = bh_net::ThreadRole;
+using ThreadAffinityInfo = bh_net::ThreadAffinityInfo;
+using ThreadAffinitySelector = bh_net::ThreadAffinitySelector;
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;
@@ -46,6 +52,9 @@ struct ServerConfig {
     std::size_t maxQuicStreamsPerConnection = 128;
     std::size_t maxQuicMemoryBytes = 256 * 1024 * 1024;
     bool forceHeaderMap = false;
+    // Optional custom CPU-pinning callback; overrides pinThreadsToCpu when set.
+    // 可选自定义绑核回调；设置后优先于 pinThreadsToCpu，返回 >= 0 绑核，< 0 交给 OS 调度。
+    ThreadAffinitySelector threadAffinitySelector;
 };
 
 // Gauges followed by cumulative counters for one listener.

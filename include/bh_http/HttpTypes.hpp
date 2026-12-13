@@ -11,21 +11,20 @@
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
-#ifdef BH_HTTP_ENABLE_JSON
-#include <json/json.h>
-#endif
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace bh_http {
 
@@ -127,6 +126,10 @@ struct Cookie {
 
 class Request {
 public:
+    // Way B flat-arena thresholds: keep small/typical headers in a single contiguous
+    // buffer for L1 cache locality; automatically promote to PooledHashMap if exceeded.
+    // 方式 B 扁平 Arena 门槛：常规小请求将所有 Header 连续存入单块内存以吃满 L1 Cache；
+    // 超出条目数或总字节数门槛时自动升级回退到 PooledHashMap。
     static constexpr std::size_t kFlatHeaderMaxCount = 32;
     static constexpr std::size_t kFlatHeaderMaxBytes = 4096;
 
@@ -161,14 +164,16 @@ public:
         }
         const auto arena = headerArena_.view();
         const char* base = arena.data();
-        // A caller may pass header() back into setHeader(). Copy before growth or promotion.
+        // A caller may pass header() back into setHeader(). Copy into thread-local pool
+        // before arena growth or map promotion to prevent dangling views.
+        // 调用方可能把 header() 返回的视图再传回 setHeader()；扩容或升级前先拷贝到线程局部池，防止悬垂引用。
         const auto aliases = [&](std::string_view s) {
             const std::less<const char*> before;
             return !s.empty() && !before(s.data(), base) && before(s.data(), base + arena.size());
         };
         if (!arena.empty() && (aliases(lowerName) || aliases(value))) {
-            const PooledString nameCopy(lowerName, BlockMemPool::global());
-            const PooledString valueCopy(value, BlockMemPool::global());
+            const PooledString nameCopy(lowerName, BlockMemPool::threadLocal());
+            const PooledString valueCopy(value, BlockMemPool::threadLocal());
             return setHeader(nameCopy.view(), valueCopy.view());
         }
         for (std::size_t i = 0; i < flatHeaderCount_; ++i) {
@@ -230,6 +235,40 @@ public:
     void forceHeaderMapMode() { promoteHeadersToMap(); }
     bool isUsingHeaderMap() const noexcept { return usingHeaderMap_; }
 
+    // Reset request state for keep-alive reuse: retain warm headerArena_ capacity (<= 4 KiB)
+    // while shrinking oversized body/target buffers to prevent high-water memory bloat.
+    // 重置请求状态以便保活复用：保留常规 headerArena_（≤ 4 KiB）容量，同时对超大 body/target 回缩防内存膨胀。
+    void resetForReuse(Method m = Method::Get, std::string_view target = "/") {
+        method_ = m;
+        borrowedBody_.reset();
+        remoteIp_.clear();
+        flatHeaderCount_ = 0;
+        params_.clear();
+        if (!query_.empty()) query_.clear();
+
+        if (headerArena_.capacity() > kFlatHeaderMaxBytes) {
+            headerArena_ = PooledString(BlockMemPool::global());
+        } else {
+            headerArena_.clear();
+        }
+        if (body_.capacity() > 8192) {
+            body_ = PooledString(BlockMemPool::global());
+        } else {
+            body_.clear();
+        }
+        if (target_.capacity() > 512) {
+            target_ = PooledString(BlockMemPool::global());
+        } else {
+            target_.clear();
+        }
+        if (!target.empty()) target_ = target;
+
+        if (usingHeaderMap_) {
+            headers_.clear();
+            usingHeaderMap_ = false;
+        }
+    }
+
     void setQueryParam(std::string_view name, std::string_view value) {
         query_[PooledString(name, BlockMemPool::global())] =
             PooledString(value, BlockMemPool::global());
@@ -254,17 +293,6 @@ public:
 
 #ifdef BH_HTTP_ENABLE_JSON
     bh_net::json::Document parseJson() const { return bh_net::json::parse(body()); }
-    bool parseJson(Json::Value& out, std::string* errorOut = nullptr) const {
-        const auto raw = body();
-        if (raw.empty()) {
-            if (errorOut) *errorOut = "Empty JSON body";
-            return false;
-        }
-        Json::CharReaderBuilder builder;
-        builder["collectComments"] = false;
-        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-        return reader->parse(raw.data(), raw.data() + raw.size(), &out, errorOut);
-    }
 #endif
 
 private:
@@ -304,6 +332,77 @@ private:
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{
         BlockMemPool::global()};
     PathParams params_;
+};
+
+// Two-tier keep-alive reuse pool for bh_http::Request:
+// - L1: thread-local lock-free stack (up to kTlsMax) for zero-lock Inline & I/O fast paths.
+// - L2: bounded global stack (up to kGlobalMax) to balance I/O-acquire / Worker-release.
+// 两级保活复用池：
+// - L1：线程局部无锁栈（上限 kTlsMax），保证 Inline 与单线程 I/O 零锁借还。
+// - L2：全局有界空闲栈（上限 kGlobalMax），批量补货/回刷以平衡 I/O 线程借出与 Worker 线程归还。
+class RequestPool {
+public:
+    static constexpr std::size_t kTlsMax = 16;
+    static constexpr std::size_t kBatchSize = 8;
+    static constexpr std::size_t kGlobalMax = 256;
+
+    static Request acquire(Method method = Method::Get, std::string_view target = "/") {
+        // Ensure global BlockMemPool is initialized before thread_local cache so destruction order is safe.
+        (void)BlockMemPool::global();
+        auto& tls = tlsCache();
+        if (tls.empty()) {
+            auto& g = globalPool();
+            std::lock_guard<std::mutex> lock(g.mu);
+            const std::size_t take = std::min(kBatchSize, g.items.size());
+            for (std::size_t i = 0; i < take; ++i) {
+                tls.push_back(std::move(g.items.back()));
+                g.items.pop_back();
+            }
+        }
+        if (!tls.empty()) {
+            Request req = std::move(tls.back());
+            tls.pop_back();
+            req.resetForReuse(method, target);
+            return req;
+        }
+        return Request(method, target);
+    }
+
+    static void release(Request&& req) {
+        (void)BlockMemPool::global();
+        req.resetForReuse(Method::Get, {});
+        auto& tls = tlsCache();
+        if (tls.size() < kTlsMax) {
+            tls.push_back(std::move(req));
+            return;
+        }
+        auto& g = globalPool();
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (g.items.size() < kGlobalMax) {
+            g.items.push_back(std::move(req));
+            const std::size_t flushCount = std::min(kBatchSize, tls.size());
+            for (std::size_t i = 0; i < flushCount && g.items.size() < kGlobalMax; ++i) {
+                g.items.push_back(std::move(tls.back()));
+                tls.pop_back();
+            }
+        }
+    }
+
+private:
+    struct GlobalPool {
+        std::mutex mu;
+        std::vector<Request> items;
+    };
+
+    static GlobalPool& globalPool() {
+        static GlobalPool pool;
+        return pool;
+    }
+
+    static std::vector<Request>& tlsCache() {
+        thread_local std::vector<Request> cache;
+        return cache;
+    }
 };
 
 class Response {
@@ -372,15 +471,6 @@ public:
         bh_net::json::Encoded bytes(value);
         if (!bytes) return Response::text(Status::InternalServerError, "JSON encoding failed");
         return Response::text(status, bytes.view(), "application/json; charset=utf-8");
-    }
-    static Response json(Status status, const Json::Value& value) {
-        Json::StreamWriterBuilder builder;
-        builder["indentation"] = "";
-        const std::string encoded = Json::writeString(builder, value);
-        Response res(status);
-        res.setContentType("application/json; charset=utf-8");
-        res.setBody(encoded);
-        return res;
     }
 #endif
 

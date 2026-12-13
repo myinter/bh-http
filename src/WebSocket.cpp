@@ -208,12 +208,4 @@ void WebSocketConnection::setHighWaterMark(std::size_t bytes, HighWaterCallback 
         bytes);
 }
 
-#ifdef BH_HTTP_ENABLE_JSON
-void WebSocketConnection::sendJson(const Json::Value& value) {
-    Json::StreamWriterBuilder builder;
-    builder["indentation"] = "";
-    send(Json::writeString(builder, value), /*binary=*/false);
-}
-#endif
-
 }  // namespace bh_http

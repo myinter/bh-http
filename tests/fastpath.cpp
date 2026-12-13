@@ -1,10 +1,18 @@
 #include "Exchange.hpp"
 #include "SimdScan.hpp"
 #include <cstdlib>
+#include <iostream>
 #include <string>
 
 using namespace bh_http;
-static void check(bool ok) { if (!ok) std::abort(); }
+#define check(ok)                                                                                  \
+    do {                                                                                           \
+        if (!(ok)) {                                                                               \
+            std::cerr << "fastpath check failed at " << __FILE__ << ":" << __LINE__ << ": " #ok   \
+                      << '\n';                                                                     \
+            std::abort();                                                                          \
+        }                                                                                          \
+    } while (false)
 
 int main() {
     const unsigned char mask[] = {0, 255, 3, 91};

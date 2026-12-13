@@ -18,7 +18,6 @@ endif()
 
 if(@BH_HTTP_ENABLE_JSON@)
   find_dependency(yyjson CONFIG)
-  find_dependency(jsoncpp CONFIG)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/bh-http-targets.cmake")

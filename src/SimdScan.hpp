@@ -34,6 +34,7 @@ enum class SimdLevel : std::uint8_t {
 
 // Minimum payload length to engage 64-byte AVX-512 kernels (avoids ZMM transition
 // overhead on short HTTP header lines while maximizing throughput on larger buffers).
+// 启用 64 字节 AVX-512 内核的最小长度门槛（避免短 HTTP Header 触发 ZMM 降频开销，同时兼顾大缓冲区吞吐）。
 inline constexpr std::size_t kAvx512MinBytes = 128;
 
 namespace detail {
@@ -168,12 +169,18 @@ namespace x86 {
 #define BH_TARGET_SSE2
 #endif
 
-BH_TARGET_AVX512 inline const char* findByteAvx512(const char* data, std::size_t len, char target) noexcept {
-    const __m512i needle = _mm512_set1_epi8(target);
+// Cascading x86 SIMD kernels: AVX-512 (64B) -> AVX2 (32B) -> SSE2 (16B) -> Scalar.
+// Each tier hands its remaining tail to the next narrower SIMD tier instead of dropping
+// straight to scalar, so short tails (16~63B) still benefit from SIMD acceleration.
+// 级联 x86 SIMD 内核：AVX-512 (64B) -> AVX2 (32B) -> SSE2 (16B) -> 标量。
+// 每一级将剩余尾部元素降级交给下一级 SIMD 处理，而非直接退回标量，确保 16~63B 尾部仍享受加速。
+
+BH_TARGET_SSE2 inline const char* findByteSse2(const char* data, std::size_t len, char target) noexcept {
+    const __m128i needle = _mm_set1_epi8(target);
     std::size_t i = 0;
-    for (; i + 64 <= len; i += 64) {
-        const __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
-        const __mmask64 mask = _mm512_cmpeq_epi8_mask(chunk, needle);
+    for (; i + 16 <= len; i += 16) {
+        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle)));
         if (mask != 0) {
             return data + i + static_cast<std::size_t>(std::countr_zero(mask));
         }
@@ -191,29 +198,33 @@ BH_TARGET_AVX2 inline const char* findByteAvx2(const char* data, std::size_t len
             return data + i + static_cast<std::size_t>(std::countr_zero(mask));
         }
     }
-    return scalar::findByte(data + i, len - i, target);
+    return (len - i >= 16) ? findByteSse2(data + i, len - i, target)
+                           : scalar::findByte(data + i, len - i, target);
 }
 
-BH_TARGET_SSE2 inline const char* findByteSse2(const char* data, std::size_t len, char target) noexcept {
-    const __m128i needle = _mm_set1_epi8(target);
+BH_TARGET_AVX512 inline const char* findByteAvx512(const char* data, std::size_t len, char target) noexcept {
+    const __m512i needle = _mm512_set1_epi8(target);
     std::size_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle)));
+    for (; i + 64 <= len; i += 64) {
+        const __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
+        const __mmask64 mask = _mm512_cmpeq_epi8_mask(chunk, needle);
         if (mask != 0) {
             return data + i + static_cast<std::size_t>(std::countr_zero(mask));
         }
     }
-    return scalar::findByte(data + i, len - i, target);
+    const std::size_t rem = len - i;
+    if (rem >= 32) return findByteAvx2(data + i, rem, target);
+    if (rem >= 16) return findByteSse2(data + i, rem, target);
+    return scalar::findByte(data + i, rem, target);
 }
 
-BH_TARGET_AVX512 inline const char* findCRLFAvx512(const char* data, std::size_t len) noexcept {
+BH_TARGET_SSE2 inline const char* findCRLFSse2(const char* data, std::size_t len) noexcept {
     const std::size_t limit = len - 1;
-    const __m512i cr = _mm512_set1_epi8('\r');
+    const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
-    for (; i + 64 <= limit; i += 64) {
-        const __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
-        __mmask64 mask = _mm512_cmpeq_epi8_mask(chunk, cr);
+    for (; i + 16 <= limit; i += 16) {
+        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)));
         while (mask != 0) {
             const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
             if (data[i + bit + 1] == '\n') return data + i + bit;
@@ -236,51 +247,27 @@ BH_TARGET_AVX2 inline const char* findCRLFAvx2(const char* data, std::size_t len
             mask &= (mask - 1);
         }
     }
-    return scalar::findCRLF(data + i, len - i);
+    const std::size_t rem = len - i;
+    return (rem >= 17) ? findCRLFSse2(data + i, rem) : scalar::findCRLF(data + i, rem);
 }
 
-BH_TARGET_SSE2 inline const char* findCRLFSse2(const char* data, std::size_t len) noexcept {
+BH_TARGET_AVX512 inline const char* findCRLFAvx512(const char* data, std::size_t len) noexcept {
     const std::size_t limit = len - 1;
-    const __m128i cr = _mm_set1_epi8('\r');
+    const __m512i cr = _mm512_set1_epi8('\r');
     std::size_t i = 0;
-    for (; i + 16 <= limit; i += 16) {
-        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)));
+    for (; i + 64 <= limit; i += 64) {
+        const __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));
+        __mmask64 mask = _mm512_cmpeq_epi8_mask(chunk, cr);
         while (mask != 0) {
             const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
             if (data[i + bit + 1] == '\n') return data + i + bit;
             mask &= (mask - 1);
         }
     }
-    return scalar::findCRLF(data + i, len - i);
-}
-
-BH_TARGET_AVX512 inline void toLowerAsciiAvx512(char* dst, const char* src, std::size_t len) noexcept {
-    const __m512i lo = _mm512_set1_epi8('A' - 1);
-    const __m512i hi = _mm512_set1_epi8('Z' + 1);
-    const __m512i bit = _mm512_set1_epi8(0x20);
-    std::size_t i = 0;
-    for (; i + 64 <= len; i += 64) {
-        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
-        const __mmask64 upper = _mm512_cmpgt_epi8_mask(v, lo) & _mm512_cmpgt_epi8_mask(hi, v);
-        const __m512i lowered = _mm512_mask_add_epi8(v, upper, v, bit);
-        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), lowered);
-    }
-    scalar::toLowerAscii(dst + i, src + i, len - i);
-}
-
-BH_TARGET_AVX2 inline void toLowerAsciiAvx2(char* dst, const char* src, std::size_t len) noexcept {
-    const __m256i lo = _mm256_set1_epi8('A' - 1);
-    const __m256i hi = _mm256_set1_epi8('Z' + 1);
-    const __m256i bit = _mm256_set1_epi8(0x20);
-    std::size_t i = 0;
-    for (; i + 32 <= len; i += 32) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-        const __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(v, lo), _mm256_cmpgt_epi8(hi, v));
-        const __m256i out = _mm256_or_si256(v, _mm256_and_si256(upper, bit));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), out);
-    }
-    scalar::toLowerAscii(dst + i, src + i, len - i);
+    const std::size_t rem = len - i;
+    if (rem >= 33) return findCRLFAvx2(data + i, rem);
+    if (rem >= 17) return findCRLFSse2(data + i, rem);
+    return scalar::findCRLF(data + i, rem);
 }
 
 BH_TARGET_SSE2 inline void toLowerAsciiSse2(char* dst, const char* src, std::size_t len) noexcept {
@@ -297,13 +284,53 @@ BH_TARGET_SSE2 inline void toLowerAsciiSse2(char* dst, const char* src, std::siz
     scalar::toLowerAscii(dst + i, src + i, len - i);
 }
 
-BH_TARGET_AVX512 inline void xorMask4Avx512(char* dst, const unsigned char* src, std::size_t len,
-                                            std::uint32_t mask32, const unsigned char mask[4]) noexcept {
-    const __m512i vmask = _mm512_set1_epi32(static_cast<int>(mask32));
+BH_TARGET_AVX2 inline void toLowerAsciiAvx2(char* dst, const char* src, std::size_t len) noexcept {
+    const __m256i lo = _mm256_set1_epi8('A' - 1);
+    const __m256i hi = _mm256_set1_epi8('Z' + 1);
+    const __m256i bit = _mm256_set1_epi8(0x20);
+    std::size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(v, lo), _mm256_cmpgt_epi8(hi, v));
+        const __m256i out = _mm256_or_si256(v, _mm256_and_si256(upper, bit));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), out);
+    }
+    const std::size_t rem = len - i;
+    if (rem >= 16) {
+        toLowerAsciiSse2(dst + i, src + i, rem);
+    } else {
+        scalar::toLowerAscii(dst + i, src + i, rem);
+    }
+}
+
+BH_TARGET_AVX512 inline void toLowerAsciiAvx512(char* dst, const char* src, std::size_t len) noexcept {
+    const __m512i lo = _mm512_set1_epi8('A' - 1);
+    const __m512i hi = _mm512_set1_epi8('Z' + 1);
+    const __m512i bit = _mm512_set1_epi8(0x20);
     std::size_t i = 0;
     for (; i + 64 <= len; i += 64) {
         const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
-        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), _mm512_xor_si512(v, vmask));
+        const __mmask64 upper = _mm512_cmpgt_epi8_mask(v, lo) & _mm512_cmpgt_epi8_mask(hi, v);
+        const __m512i lowered = _mm512_mask_add_epi8(v, upper, v, bit);
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), lowered);
+    }
+    const std::size_t rem = len - i;
+    if (rem >= 32) {
+        toLowerAsciiAvx2(dst + i, src + i, rem);
+    } else if (rem >= 16) {
+        toLowerAsciiSse2(dst + i, src + i, rem);
+    } else {
+        scalar::toLowerAscii(dst + i, src + i, rem);
+    }
+}
+
+BH_TARGET_SSE2 inline void xorMask4Sse2(char* dst, const unsigned char* src, std::size_t len,
+                                        std::uint32_t mask32, const unsigned char mask[4]) noexcept {
+    const __m128i vmask = _mm_set1_epi32(static_cast<int>(mask32));
+    std::size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(v, vmask));
     }
     for (; i < len; ++i) dst[i] = static_cast<char>(src[i] ^ mask[i & 3]);
 }
@@ -316,18 +343,30 @@ BH_TARGET_AVX2 inline void xorMask4Avx2(char* dst, const unsigned char* src, std
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(v, vmask));
     }
-    for (; i < len; ++i) dst[i] = static_cast<char>(src[i] ^ mask[i & 3]);
+    const std::size_t rem = len - i;
+    if (rem >= 16) {
+        xorMask4Sse2(dst + i, src + i, rem, mask32, mask);
+    } else {
+        for (; i < len; ++i) dst[i] = static_cast<char>(src[i] ^ mask[i & 3]);
+    }
 }
 
-BH_TARGET_SSE2 inline void xorMask4Sse2(char* dst, const unsigned char* src, std::size_t len,
-                                        std::uint32_t mask32, const unsigned char mask[4]) noexcept {
-    const __m128i vmask = _mm_set1_epi32(static_cast<int>(mask32));
+BH_TARGET_AVX512 inline void xorMask4Avx512(char* dst, const unsigned char* src, std::size_t len,
+                                            std::uint32_t mask32, const unsigned char mask[4]) noexcept {
+    const __m512i vmask = _mm512_set1_epi32(static_cast<int>(mask32));
     std::size_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(v, vmask));
+    for (; i + 64 <= len; i += 64) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), _mm512_xor_si512(v, vmask));
     }
-    for (; i < len; ++i) dst[i] = static_cast<char>(src[i] ^ mask[i & 3]);
+    const std::size_t rem = len - i;
+    if (rem >= 32) {
+        xorMask4Avx2(dst + i, src + i, rem, mask32, mask);
+    } else if (rem >= 16) {
+        xorMask4Sse2(dst + i, src + i, rem, mask32, mask);
+    } else {
+        for (; i < len; ++i) dst[i] = static_cast<char>(src[i] ^ mask[i & 3]);
+    }
 }
 
 #undef BH_TARGET_AVX512

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.3 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-option(BH_HTTP_ENABLE_JSON "Enable JSON support (yyjson + jsoncpp)" ON)
+option(BH_HTTP_ENABLE_JSON "Enable JSON support (yyjson)" ON)
 option(BH_HTTP_ENABLE_H2 "Enable HTTP/2 over TLS using nghttp2" OFF)
 option(BH_HTTP_ENABLE_H3 "Enable HTTP/3 over QUIC using ngtcp2 + nghttp3 + OpenSSL 3.5+" OFF)
 
@@ -31,7 +31,6 @@ bh_add_transport()
 
 if(BH_HTTP_ENABLE_JSON AND NOT BH_HTTP_IN_TREE)
   find_package(yyjson CONFIG REQUIRED)
-  find_package(jsoncpp CONFIG REQUIRED)
 endif()
 
 if(BH_HTTP_ENABLE_H2)
@@ -47,11 +46,15 @@ endif()
 
 add_library(bh-http STATIC
   bh_net/src/Runtime.cpp
+  bh_net/src/TcpClient.cpp
   bh_net/src/TcpEndpoint.cpp
+  bh_net/src/UdpClient.cpp
   bh_net/src/UdpEndpoint.cpp
+  src/HttpClient.cpp
   src/HttpParser.cpp
   src/Router.cpp
   src/WebSocket.cpp
+  src/WebSocketClient.cpp
   src/Server.cpp
 )
 add_library(bh::http ALIAS bh-http)
@@ -83,7 +86,7 @@ endif()
 
 if(BH_HTTP_ENABLE_JSON)
   target_compile_definitions(bh-http PUBLIC BH_HTTP_ENABLE_JSON=1)
-  target_link_libraries(bh-http PUBLIC yyjson::yyjson JsonCpp::JsonCpp)
+  target_link_libraries(bh-http PUBLIC yyjson::yyjson)
 endif()
 
 if(BH_HTTP_ENABLE_H2)

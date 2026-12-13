@@ -107,7 +107,7 @@ void parseQueryString(Request& req, std::string_view query) {
 }  // namespace
 
 Request makeRequest(std::string_view method, std::string_view target) {
-    Request request(parseMethod(method), target);
+    Request request = RequestPool::acquire(parseMethod(method), target);
     if (auto q = target.find('?'); q != std::string_view::npos)
         parseQueryString(request, target.substr(q + 1));
     return request;
