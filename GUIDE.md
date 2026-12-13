@@ -74,9 +74,9 @@ Multi-config generators put the executable under `out/hello/Release/`. Copy the 
 { "dependencies": ["bh-http"] }
 ```
 
-两个 overlay 端口分别下载 bh-http 0.1.4 和 BHCppHPToolKit 0.2.0，并校验 SHA512。OpenSSL 和默认 JSON 依赖来自内置注册表。如果应用直接调用工具库 API，建议在应用清单中显式列出两个库。
+两个 overlay 端口分别下载 bh-http 0.1.5 和 BHCppHPToolKit 0.2.0，并校验 SHA512。OpenSSL 和默认 JSON 依赖来自内置注册表。如果应用直接调用工具库 API，建议在应用清单中显式列出两个库。
 
-The overlay ports download bh-http 0.1.4 and BHCppHPToolKit 0.2.0 and verify their SHA512 hashes. OpenSSL and the default JSON dependencies come from the built-in registry. If your application calls toolkit APIs directly, declare both libraries explicitly.
+The overlay ports download bh-http 0.1.5 and BHCppHPToolKit 0.2.0 and verify their SHA512 hashes. OpenSSL and the default JSON dependencies come from the built-in registry. If your application calls toolkit APIs directly, declare both libraries explicitly.
 
 ```json
 { "dependencies": ["bh-http", "bhcpphptoolkit"] }
@@ -86,9 +86,9 @@ The overlay ports download bh-http 0.1.4 and BHCppHPToolKit 0.2.0 and verify the
 
 **Classic mode**
 
-在 bh-http 根目录运行。切换模式时使用新构建目录。标签 v0.1.4 中的端口从相邻源码构建，使用该标签时保留完整仓库。
+在 bh-http 根目录运行。切换模式时使用新构建目录。标签 v0.1.5 中的端口从相邻源码构建，使用该标签时保留完整仓库。
 
-Run at the bh-http root. Use a separate build directory for classic mode. The port in tag v0.1.4 builds from its adjacent sources. Keep that checkout intact when using the tag.
+Run at the bh-http root. Use a separate build directory for classic mode. The port in tag v0.1.5 builds from its adjacent sources. Keep that checkout intact when using the tag.
 
 ```sh
 "$VCPKG_ROOT/vcpkg" install bh-http --classic --overlay-ports="$PWD/ports"

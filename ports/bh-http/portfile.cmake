@@ -1,10 +1,5 @@
-vcpkg_from_github(
-    OUT_SOURCE_PATH SOURCE_PATH
-    REPO myinter/bh-http
-    REF "v${VERSION}"
-    SHA512 1667ccff11663b2889ec02b2c33b145fe1751f473adc9d9fafac1d98dc2aea57011e2f42215c02b28f5ac414091119248254f4d997be448580455ea5280cae1d
-    HEAD_REF main
-)
+# The release archive includes its own sources. The main branch uses a pinned archive.
+get_filename_component(SOURCE_PATH "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 
 set(VCPKG_LIBRARY_LINKAGE static)
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS

@@ -229,9 +229,23 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 
 **CMake integration**
 
-0.1.4 新增 HTTP、WebSocket、TCP 和 UDP 客户端，扩展池化与 SIMD，并可通过 `ServerConfig::threadAffinitySelector` 按线程角色选择 CPU。绑核效果取决于平台。HTTP 客户端支持 HTTP/1.1 和可选的 HTTP/2，HTTP/3 目前仅支持服务端。JSON 功能只依赖 yyjson。请重新编译应用。
+0.1.5 支持 HTTP/3 客户端。安装时启用 `http3` 特性，在协程中使用 HTTPS 地址。默认校验证书，每个请求建立独立 QUIC 连接，失败时不会自动降级。也可在 `Auto` 模式设置 `enableHttp3 = true`。
 
-Version 0.1.4 adds HTTP, WebSocket, TCP and UDP clients, expands pooling and SIMD, and exposes per-role CPU selection through `ServerConfig::threadAffinitySelector`. Affinity depends on platform support. The HTTP client supports HTTP/1.1 and optional HTTP/2. HTTP/3 is server-only. JSON support now requires only yyjson. Rebuild your application.
+Version 0.1.5 adds HTTP/3 client support. Enable the `http3` feature and use an HTTPS URL inside a coroutine. Each request opens a separate QUIC connection with certificate verification enabled by default and no automatic fallback. In `Auto` mode, set `enableHttp3 = true` to opt in.
+
+```cpp
+#include <bh_http/HttpClient.hpp>
+
+// 在协程内使用现有 I/O 循环。Use an existing I/O loop inside a coroutine.
+bh_http::HttpClientConfig cfg;
+cfg.version = bh_http::HttpVersion::Http3;
+bh_http::HttpClient client(loop, cfg);
+auto reply = co_await client.get("https://example.com/");
+```
+
+0.1.4 新增 HTTP、WebSocket、TCP 和 UDP 客户端，扩展池化与 SIMD，并可通过 `ServerConfig::threadAffinitySelector` 按线程角色选择 CPU。绑核效果取决于平台。JSON 功能只依赖 yyjson。请重新编译应用。
+
+Version 0.1.4 adds HTTP, WebSocket, TCP and UDP clients, expands pooling and SIMD, and exposes per-role CPU selection through `ServerConfig::threadAffinitySelector`. Affinity depends on platform support. JSON support now requires only yyjson. Rebuild your application.
 
 0.1.3 优化了请求头存储、路由、SIMD 扫描及 WebSocket 处理。升级后请使用匹配的头文件重新编译应用。三个 HTTP 版本均可使用 `ServerConfig::forceHeaderMap = true` 强制启用哈希表。
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.4 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,7 +96,7 @@ if(BH_HTTP_ENABLE_H2)
 endif()
 
 if(BH_HTTP_ENABLE_H3)
-  target_sources(bh-http PRIVATE src/Http3Server.cpp)
+  target_sources(bh-http PRIVATE src/Http3Server.cpp src/Http3Client.cpp)
   target_link_libraries(bh-http PRIVATE PkgConfig::QUIC)
   target_compile_definitions(bh-http PRIVATE BH_HTTP_ENABLE_H3=1)
 endif()

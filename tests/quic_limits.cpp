@@ -1,3 +1,6 @@
+#include "bh_http/HttpClient.hpp"
+#include <trantor/net/EventLoopThread.h>
+#include <future>
 #include "QuicRandom.hpp"
 #include <array>
 #include <iostream>
@@ -142,6 +145,25 @@ int serve(char** argv) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3) {
+        trantor::EventLoopThread io;
+        io.run();
+        bh_net::CoroutinePool pool(1, 8, false);
+        std::promise<bool> done;
+        auto result = done.get_future();
+        auto run = [&]() -> bh_net::Task {
+            HttpClientConfig cfg;
+            cfg.version = HttpVersion::Http3;
+            HttpClient client(io.getLoop(), cfg);
+            auto reply = co_await client.get(argv[1], std::chrono::seconds(2));
+            std::cerr << "H3 client result: " << static_cast<int>(reply.error) << std::endl;
+            done.set_value(std::string_view(argv[2]) == "trusted"
+                ? reply && reply.value.status() == Status::Ok && reply.value.body() == "ok"
+                : !reply && reply.error != bh_net::ClientError::Timeout);
+        };
+        check(pool.dispatch(run()));
+        return result.get() ? 0 : 1;
+    }
     if (argc == 5) return serve(argv);
     testLimits();
     testMemory();

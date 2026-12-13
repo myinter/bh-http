@@ -4,6 +4,9 @@
 #ifdef BH_HTTP_ENABLE_H2
 #include <nghttp2/nghttp2.h>
 #endif
+#ifdef BH_HTTP_ENABLE_H3
+#include "Http3Client.hpp"
+#endif
 
 #include <trantor/net/TcpClient.h>
 #include <trantor/net/TcpConnection.h>
@@ -397,11 +400,32 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         }
         const std::string key =
             (url.https ? "https://" : "http://") + url.host + ":" + std::to_string(url.port);
-        PooledString wire = serializeRequest(url, req);
+        if (!url.https && config.version == HttpVersion::Http3) {
+            state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::InvalidArgument));
+            return;
+        }
         const bool isHead = (req.method() == Method::Head);
         const auto effectiveTimeout =
             timeout.count() > 0 ? timeout : config.defaultTimeout;
 
+#ifdef BH_HTTP_ENABLE_H3
+        if (url.https && (config.version == HttpVersion::Http3 || (config.version == HttpVersion::Auto && config.enableHttp3))) {
+            detail::executeHttp3Request(
+                pickLoop(), std::move(url.host), url.port, std::string(methodName(req.method())),
+                std::move(url.target), std::string(req.header("content-type")),
+                std::string(req.header("authorization")), std::string(req.header("accept")),
+                PooledString(req.body(), BlockMemPool::global()), config.verifyTls,
+                config.maxResponseBodyBytes, effectiveTimeout, std::move(state));
+            return;
+        }
+#else
+        if (config.version == HttpVersion::Http3) {
+            state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ProtocolError));
+            return;
+        }
+#endif
+
+        PooledString wire = serializeRequest(url, req);
         if (auto reused = borrowIdle(key)) {
             auto self = shared_from_this();
             reused->loop->runInLoop([self, reused, wire = std::move(wire), isHead, effectiveTimeout, state]() {

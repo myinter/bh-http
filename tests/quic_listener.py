@@ -1,5 +1,6 @@
 """Exercise one loopback listener with a paused handshake and a normal client."""
 import asyncio
+import os
 import socket
 import ssl
 import subprocess
@@ -98,6 +99,12 @@ async def check(cert, key, budget):
             await wait_for(lambda s: s["memoryReject"] and s["memory"] <= budget)
             assert await client.get(b"/ok") == b"ok"
         await wait_for(empty)
+        env = dict(os.environ, SSL_CERT_FILE=str(cert))
+        subprocess.run([sys.argv[1], f"https://{HOST}:{port}/ok", "trusted"],
+                       env=env, check=True, timeout=4)
+        await wait_for(empty)
+        subprocess.run([sys.argv[1], f"https://{HOST}:{port}/ok", "untrusted"],
+                       check=True, timeout=4)
     finally:
         if proc.returncode is None:
             proc.stdin.write(b"stop\n")
@@ -113,7 +120,7 @@ async def check(cert, key, budget):
 with tempfile.TemporaryDirectory() as folder:
     cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-out", cert, "-keyout", key],
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1", "-out", cert, "-keyout", key],
                    check=True, stderr=subprocess.DEVNULL)
     for budget in (1, 1024 * 1024):
         asyncio.run(asyncio.wait_for(check(cert, key, budget), 8))
