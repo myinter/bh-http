@@ -229,9 +229,13 @@ server.onShutdown([] { std::clog << "shutting down\n"; });
 
 **CMake integration**
 
-0.1.5 支持 HTTP/3 客户端。安装时启用 `http3` 特性，在协程中使用 HTTPS 地址。默认校验证书，每个请求建立独立 QUIC 连接，失败时不会自动降级。也可在 `Auto` 模式设置 `enableHttp3 = true`。
+0.1.6 支持 HTTP/2 和 HTTP/3 多路复用。安装时启用 `http3` 特性，使用 HTTPS 地址并复用同一个 `HttpClient`，同一主机和端口的请求就能共享 QUIC 会话。默认校验证书。强制 HTTP/3 时不降级。
 
-Version 0.1.5 adds HTTP/3 client support. Enable the `http3` feature and use an HTTPS URL inside a coroutine. Each request opens a separate QUIC connection with certificate verification enabled by default and no automatic fallback. In `Auto` mode, set `enableHttp3 = true` to opt in.
+Version 0.1.6 supports HTTP/2 and HTTP/3 multiplexing. Enable the `http3` feature and reuse one `HttpClient` for HTTPS requests to the same host and port to share a QUIC session. Certificate verification is on by default. Strict HTTP/3 mode never falls back.
+
+在 `Auto` 模式开启 `enableHttp3` 后，连接失败时可回退到 TCP。提交到 QUIC 流后，仅 GET 和 HEAD 允许回退。超时、取消或响应体超限时不会重试。
+
+In `Auto` mode with `enableHttp3`, connection failures can trigger TCP fallback. After submission to a QUIC stream, only GET and HEAD are eligible. Timeouts, cancellations and oversized responses do not trigger retries.
 
 ```cpp
 #include <bh_http/HttpClient.hpp>
@@ -301,18 +305,152 @@ cmake --build build --config Release
 ```
 
 
-## 性能基准（Performance Benchmarks）
+---
 
-以下为 Apple M1（8 核 ARM64，NEON，Apple Clang 21.0.0，`Release -O3`）下运行 `bh-bench` 的实测数据。
+## 协程原生异步客户端（Coroutine-Native Async Clients）
 
-These reference results were measured with `bh-bench` on an Apple M1 (8 cores, ARM64 NEON, Apple Clang 21.0.0, Release -O3). Throughput varies by hardware and workload.
+`bh-http` 与 `bh-net` 内置全套非阻塞异步客户端，原生支持 C++20 `co_await`。在 `CoroutinePool` 业务协程中发起出站请求时，等待网络 I/O 会自动挂起协程、释放 Worker 线程，响应或超时到达后自动回池恢复执行。
 
-| 测试项 / Benchmark | 实测结果 / Result |
-| --- | --- |
-| **SIMD `findCRLF`**（4 KiB headers，NEON） | **20.61 GB/s**（vs `memchr` **1.14×**） |
-| **SIMD `xorMask4`**（64 KiB WebSocket frame，NEON） | **47.68 GB/s**（vs scalar **18.97×**） |
-| **`HttpParser`**（HTTP/1.1 GET, 12 headers） | **380.9 K req/s**（2.63 µs/req，182.8 MB/s） |
-| **`Router::match()`**（static / single / multiple parameters） | **23.6 M / 19.8 M / 11.2 M ops/s**（42.3 / 50.6 / 89.5 ns/op） |
-| **`CoroutinePool`**（4 Worker，200K tasks） | **3.90 M tasks/s**（256.3 ns/task） |
-| **`ConnectionHub`**（broadcast to 1,000 recipients） | **49.14 M deliveries/s**（20.35 µs/次） |
-| **HTTP/1.1 Keep-Alive loopback**（4 connections，Inline / Worker） | **59.7 K / 62.7 K req/s**（P50 **40.8 / 56.6 µs**） |
+`bh-http` and `bh-net` include a full suite of non-blocking C++20 coroutine clients (`co_await`). Issuing outbound requests from a `CoroutinePool` suspends the coroutine without blocking worker threads and resumes it automatically on completion or timeout.
+
+| 客户端 / Client | 支持协议与特性 / Protocols & Features | 连接复用 / Connection Reuse |
+| --- | --- | --- |
+| **`bh_http::HttpClient`** | HTTP/1.1、HTTP/2（TLS ALPN）、HTTP/3（QUIC）、TLS 证书校验、`Auto` 失败自动降级 | H1 Keep-Alive 空闲池 · H2 多路复用会话池 · H3 QUIC 多路复用会话池 |
+| **`bh_http::WebSocketClient`** | RFC 6455 `ws://` / `wss://`、分片重组、`Ping/Pong`、SIMD `xorMask4` 发包掩码 | 长连接全双工复用（`co_await recv()` / `onMessage()`） |
+| **`bh_net::TcpClient`** | 复用 `ICodec`（默认 4 字节长度前缀 `LengthFieldCodec`）、TLS、推流与请求-响应 | 单连接长连复用 |
+| **`bh_net::UdpClient`** | 非阻塞 UDP socket + `trantor::Channel`、`send()` 与 `co_await request()` | 复用本地 UDP socket |
+
+### 1. 异步 HTTP/1.1 · HTTP/2 · HTTP/3 客户端（`bh_http::HttpClient`）
+
+```cpp
+#include <bh_http/HttpClient.hpp>
+#include <bh_net/Runtime.hpp>
+#include <trantor/net/EventLoopThread.h>
+#include <chrono>
+#include <iostream>
+
+// Run outbound HTTP/1.1, HTTP/2 and HTTP/3 requests inside a CoroutinePool task.
+// 在 CoroutinePool 协程内发起异步 HTTP/1.1、HTTP/2 与 HTTP/3 请求。
+bh_net::Task fetchWithHttpClient(trantor::EventLoop* ioLoop) {
+    using namespace std::chrono_literals;
+
+    bh_http::HttpClientConfig cfg;
+    cfg.version = bh_http::HttpVersion::Auto;  // Auto-negotiate protocol | 自动协商协议版本
+    cfg.enableHttp2 = true;                    // Enable HTTP/2 over TLS ALPN | 开启 TLS ALPN HTTP/2
+    cfg.enableHttp3 = true;                    // Prefer HTTP/3 (QUIC); auto-fallback to H2/H1 on failure
+                                               // 优先尝试 HTTP/3（QUIC），不可达时自动降级到 H2/H1
+    cfg.verifyTls = true;                      // Verify server TLS certificates | 开启服务端证书校验
+    cfg.maxConnectionsPerHost = 16;            // Per-host HTTP/1.1 pool cap | 单主机 H1 连接池上限
+
+    // Share an existing EventLoop or EventLoopThreadPool (no extra threads needed).
+    // 直接复用已有的 EventLoop 或 EventLoopThreadPool，无需额外起线程。
+    bh_http::HttpClient client(ioLoop, cfg);
+
+    // 1) Asynchronous GET (suspends coroutine while waiting for network I/O)
+    // 1) 异步 GET 请求（等待网络 I/O 时自动挂起协程，不阻塞工作线程）
+    auto getRes = co_await client.get("https://example.com/api/posts", 3000ms);
+    if (getRes && getRes.value.status() == bh_http::Status::Ok) {
+        std::cout << "GET body: " << getRes.value.body() << '\n';
+    }
+
+    // 2) Asynchronous POST with JSON payload (reuses pooled H1/H2/H3 connection)
+    // 2) 异步 POST JSON 请求（自动复用已建立的 H1 Keep-Alive 或 H2/H3 多路复用连接）
+    auto postRes = co_await client.post(
+        "https://example.com/api/items",
+        R"({"title":"bh-http","fast":true})",
+        "application/json",
+        3000ms);
+    if (postRes) {
+        std::cout << "POST status: " << static_cast<int>(postRes.value.status()) << '\n';
+    }
+
+    // 3) Force strict HTTP/3 (no fallback to H2/H1)
+    // 3) 强制仅使用 HTTP/3（不降级）
+    bh_http::HttpClientConfig h3OnlyCfg;
+    h3OnlyCfg.version = bh_http::HttpVersion::Http3;
+    bh_http::HttpClient h3Client(ioLoop, h3OnlyCfg);
+    auto h3Res = co_await h3Client.get("https://example.com/health", 2000ms);
+    if (h3Res) {
+        std::cout << "H3 status: " << static_cast<int>(h3Res.value.status()) << '\n';
+    }
+
+    h3Client.close();
+    client.close();
+    co_return;
+}
+```
+
+### 2. 异步 WebSocket · Raw TCP · Raw UDP 客户端
+
+```cpp
+#include <bh_http/WebSocketClient.hpp>
+#include <bh_net/TcpClient.hpp>
+#include <bh_net/UdpClient.hpp>
+#include <chrono>
+#include <iostream>
+
+// Coroutine example for WebSocket (ws/wss), framed TCP, and UDP clients.
+// WebSocket（ws/wss）、定长分包 TCP 与 UDP 异步客户端协程范例。
+bh_net::Task callRealtimeBackends(trantor::EventLoop* ioLoop) {
+    using namespace std::chrono_literals;
+
+    // ---- A. WebSocketClient (RFC 6455, SIMD xorMask4 client masking) ----
+    // ---- A. WebSocket 客户端（支持 ws/wss，客户端发包掩码走 SIMD 加速）----
+    bh_http::WebSocketClient ws(ioLoop);
+    if (co_await ws.connect("ws://127.0.0.1:8080/ws/chat", 2000ms)) {
+        ws.send("hello websocket", /*binary=*/false);  // Send text frame | 发送文本帧
+        auto reply = co_await ws.recv(2000ms);         // Await next frame | 挂起等待回包
+        if (reply) {
+            std::cout << "WS reply: " << reply.value.payload.view() << '\n';
+        }
+        ws.close();
+    }
+
+    // ---- B. TcpClient (reuses LengthFieldCodec / DelimiterCodec / RawStreamCodec) ----
+    // ---- B. Raw TCP 客户端（默认复用 4 字节长度前缀 LengthFieldCodec）----
+    bh_net::TcpClientConfig tcpCfg;
+    tcpCfg.host = "127.0.0.1";
+    tcpCfg.port = 9001;
+    tcpCfg.useTls = false;  // Set true for TLS over TCP | 设为 true 开启 TCP TLS
+
+    bh_net::TcpClient tcp(ioLoop, tcpCfg, std::make_shared<bh_net::LengthFieldCodec>());
+    if (co_await tcp.connect()) {
+        auto tcpReply = co_await tcp.request("ping-tcp", 2000ms);
+        if (tcpReply) {
+            std::cout << "TCP reply: " << tcpReply.value.view() << '\n';
+        }
+        tcp.close();
+    }
+
+    // ---- C. UdpClient (non-blocking datagram request/response) ----
+    // ---- C. Raw UDP 客户端（非阻塞数据报收发与超时控制）----
+    bh_net::UdpClient udp(ioLoop, "127.0.0.1", 9002);
+    auto udpReply = co_await udp.request("ping-udp", 1000ms);
+    if (udpReply) {
+        std::cout << "UDP reply: " << udpReply.value.view() << '\n';
+    }
+    udp.close();
+
+    co_return;
+}
+```
+
+---
+
+## 性能基准对比（Performance Benchmarks）
+
+以下为 **bh-http (C++20)**、**Hical (C++20)** 与 **Rust Axum (0.8.9 + Tokio)** 在统一压测口径下的端到端 HTTP/1.1 Keep-Alive 实测对比（4 并发长连接 × 5,000 次请求，携带 9 条常见请求头，读取 `X-Request-Id` 并返回共享只读 JSON 响应体；未开启 HugePage）。完整压测代码与口径说明见 [bh_http_hical_rust_axum.md](bh_http_hical_rust_axum.md)。
+
+End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical (C++20)**, and **Rust Axum (0.8.9 + Tokio)** under identical workload conditions (4 concurrent persistent connections × 5,000 requests, 9 common request headers, reading `X-Request-Id` and returning a shared read-only JSON body; HugePages disabled). See [bh_http_hical_rust_axum.md](bh_http_hical_rust_axum.md) for full server/client source code and methodology.
+
+- **参考环境 / Environment**：Intel Xeon 6（4 P-cores, Granite Rapids）· Alibaba Linux 4 · GCC 14 (`Release -O3`) · `rustc` stable (`--release`, `lto="thin"`)
+
+| 框架与模式 / Framework & Mode | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
+| :--- | :---: | :---: | :---: |
+| **`bh-http`**（扁平 Arena Header + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T） | **118,547 req/s** | **29.6 µs** | **77.2 µs** |
+| **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T） | **80,327 req/s** | **39.3 µs** | **155.2 µs** |
+| **`bh-http`**（扁平 Arena Header + `Dispatch::Worker`，2 I/O + 2 Worker） | **79,700 req/s** | **45.2 µs** | **108.8 µs** |
+| **Rust Axum**（Tokio 4 线程 / Tokio 4T） | 71,224 req/s | 46.1 µs | 98.3 µs |
+| **Rust Axum**（Tokio 2 线程 / Tokio 2T） | 67,627 req/s | 49.2 µs | 102.6 µs |
+| **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T） | 56,943 req/s | 48.7 µs | 111.2 µs |
+| **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T） | 49,894 req/s | 53.8 µs | 162.7 µs |

@@ -127,6 +127,7 @@ int serve(char** argv) {
         response.sendFile("not-a-real-file", 2 * 1024 * 1024);
         return response;
     });
+    server.get("/limit", [](const Request&) { return Response::text(Status::Ok, "oversized"); });
     server.get("/ok", [](const Request&) { return Response::text(Status::Ok, "ok"); });
     server.start();
     auto report = [&] {
@@ -149,20 +150,41 @@ int main(int argc, char** argv) {
         trantor::EventLoopThread io;
         io.run();
         bh_net::CoroutinePool pool(1, 8, false);
-        std::promise<bool> done;
-        auto result = done.get_future();
-        auto run = [&]() -> bh_net::Task {
-            HttpClientConfig cfg;
-            cfg.version = HttpVersion::Http3;
-            HttpClient client(io.getLoop(), cfg);
-            auto reply = co_await client.get(argv[1], std::chrono::seconds(2));
-            std::cerr << "H3 client result: " << static_cast<int>(reply.error) << std::endl;
-            done.set_value(std::string_view(argv[2]) == "trusted"
-                ? reply && reply.value.status() == Status::Ok && reply.value.body() == "ok"
-                : !reply && reply.error != bh_net::ClientError::Timeout);
+        HttpClientConfig cfg;
+        cfg.version = HttpVersion::Http3;
+        cfg.maxResponseBodyBytes = 2;
+        HttpClient client(io.getLoop(), cfg);
+        const bool trusted = std::string_view(argv[2]) == "trusted";
+        const int count = trusted ? 4 : 1;
+        std::array<std::promise<bool>, 4> done;
+        auto run = [&](int index) -> bh_net::Task {
+            for (int n = 0; n < 2; ++n) {
+                if (trusted && index == 0 && n == 0) {
+                    auto url = std::string(argv[1]);
+                    url.replace(url.rfind('/'), std::string::npos, "/limit");
+                    auto limited = co_await client.get(url, std::chrono::seconds(2));
+                    if (limited.error != bh_net::ClientError::Overloaded) {
+                        done[index].set_value(false);
+                        co_return;
+                    }
+                }
+                auto reply = co_await client.get(argv[1], std::chrono::seconds(2));
+                if (!trusted) {
+                    done[index].set_value(!reply && reply.error != bh_net::ClientError::Timeout);
+                    co_return;
+                }
+                if (!reply || reply.value.status() != Status::Ok || reply.value.body() != "ok") {
+                    done[index].set_value(false);
+                    co_return;
+                }
+            }
+            done[index].set_value(true);
         };
-        check(pool.dispatch(run()));
-        return result.get() ? 0 : 1;
+        for (int i = 0; i < count; ++i) check(pool.dispatch(run(i)));
+        bool ok = true;
+        for (int i = 0; i < count; ++i) ok &= done[i].get_future().get();
+        client.close();
+        return ok ? 0 : 1;
     }
     if (argc == 5) return serve(argv);
     testLimits();

@@ -12,11 +12,17 @@
 #include <trantor/net/InetAddress.h>
 #include <openssl/x509v3.h>
 
+
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -56,10 +62,7 @@ ngtcp2_tstamp nowNs() noexcept {
         duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
-    trantor::EventLoop* loop = nullptr;
-    std::string host;
-    std::uint16_t port = 443;
+struct PendingH3Req {
     std::string method;
     std::string target;
     std::string contentType;
@@ -67,9 +70,26 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
     std::string accept;
     PooledString reqBody{BlockMemPool::global()};
     std::size_t reqBodyOffset = 0;
-    bool verifyTls = true;
     std::size_t maxRespBodyBytes = 8 * 1024 * 1024;
+    std::chrono::milliseconds timeout{5000};
     std::shared_ptr<bh_net::ClientOpState<Response>> state;
+    std::function<void()> onFallback;
+    int64_t streamId = -1;
+    bool done = false;
+    trantor::TimerId timer = 0;
+    Response response;
+    PooledString respBody{BlockMemPool::global()};
+};
+
+// Reusable multiplexed QUIC + HTTP/3 client session for one host:port.
+// 单个 host:port 的可复用多路复用 QUIC + HTTP/3 客户端会话。
+struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
+    trantor::EventLoop* loop = nullptr;
+    std::string key;
+    std::string host;
+    std::uint16_t port = 443;
+    bool verifyTls = true;
+    std::function<void(const std::string&)> onEvict;
 
     SocketFd fd = kInvalidFd;
     std::unique_ptr<trantor::Channel> channel;
@@ -83,41 +103,68 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
     ngtcp2_conn* qconn = nullptr;
     nghttp3_conn* h3 = nullptr;
 
-    int64_t reqStreamId = -1;
-    Response response;
-    PooledString respBody{BlockMemPool::global()};
-    trantor::TimerId expiryTimer = 0;
-    bool finished = false;
-    trantor::TimerId timeoutTimer = 0;
     std::shared_ptr<trantor::Resolver> resolver;
+    bool handshakeReady = false;
+    std::atomic<bool> closed{false};
+    trantor::TimerId expiryTimer = 0;
 
-    ~H3ClientCall() { cleanup(); }
+    std::deque<std::shared_ptr<PendingH3Req>> queuedBeforeHandshake;
+    std::unordered_map<int64_t, std::shared_ptr<PendingH3Req>> activeStreams;
 
-    void cleanup() {
-        if (timeoutTimer) {
-            loop->invalidateTimer(timeoutTimer);
-            timeoutTimer = 0;
+    ~H3ClientSession() { closeAll(bh_net::ClientError::ConnectionClosed); }
+
+    void failRequest(const std::shared_ptr<PendingH3Req>& req, bh_net::ClientError err) {
+        if (!req || req->done) return;
+        req->done = true;
+        if (req->timer) loop->invalidateTimer(req->timer);
+        if (err == bh_net::ClientError::Cancelled || err == bh_net::ClientError::Timeout)
+            req->onFallback = nullptr;
+        if (req->onFallback && !req->state->isCompleted()) {
+            auto fb = std::exchange(req->onFallback, nullptr);
+            fb();
+            return;
+        }
+        if (req->state) {
+            req->state->tryComplete(bh_net::ClientResult<Response>::fail(err));
+        }
+    }
+
+    void closeAll(bh_net::ClientError err) {
+        if (closed.exchange(true, std::memory_order_acq_rel)) return;
+        if (onEvict) {
+            auto evict = std::exchange(onEvict, nullptr);
+            evict(key);
         }
         if (expiryTimer != 0 && loop) {
             loop->invalidateTimer(expiryTimer);
             expiryTimer = 0;
         }
+        if (qconn && fd != kInvalidFd && handshakeReady && err != bh_net::ClientError::ProtocolError) {
+            std::array<uint8_t, 1280> closeBuf{};
+            ngtcp2_path_storage ps{};
+            ngtcp2_path_storage_zero(&ps);
+            ngtcp2_pkt_info pi{};
+            ngtcp2_ccerr ccerr{};
+            ngtcp2_ccerr_default(&ccerr);
+            const ngtcp2_ssize n = ngtcp2_conn_write_connection_close(
+                qconn, &ps.path, &pi, closeBuf.data(), closeBuf.size(), &ccerr, nowNs());
+            if (n > 0) {
+                (void)::send(fd, reinterpret_cast<const char*>(closeBuf.data()),
+#ifdef _WIN32
+                             static_cast<int>(n),
+#else
+                             static_cast<size_t>(n),
+#endif
+                             0);
+            }
+        }
         if (channel) {
             channel->disableAll();
             channel->remove();
-            channel.reset();
-        }
-        if (qconn && fd != kInvalidFd && ngtcp2_conn_get_tls_native_handle(qconn)) {
-            ngtcp2_ccerr error;
-            ngtcp2_ccerr_default(&error);
-            if (ngtcp2_conn_get_handshake_completed(qconn))
-                ngtcp2_ccerr_set_application_error(&error, NGHTTP3_H3_NO_ERROR, nullptr, 0);
-            uint8_t packet[1452];
-            ngtcp2_path_storage path;
-            ngtcp2_path_storage_zero(&path);
-            const auto n = ngtcp2_conn_write_connection_close(qconn, &path.path, nullptr,
-                packet, sizeof(packet), &error, nowNs());
-            if (n > 0) (void)::send(fd, reinterpret_cast<const char*>(packet), static_cast<int>(n), 0);
+            auto ch = std::shared_ptr<trantor::Channel>(channel.release());
+            if (loop) {
+                loop->queueInLoop([ch]() {});
+            }
         }
         if (fd != kInvalidFd) {
             closeFd(fd);
@@ -127,62 +174,72 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             nghttp3_conn_del(h3);
             h3 = nullptr;
         }
+        if (ssl) SSL_set_app_data(ssl.get(), nullptr);
         if (qconn) {
             ngtcp2_conn_del(qconn);
             qconn = nullptr;
         }
-        // SSL_free can still call the QUIC record callbacks during a failed handshake.
-        if (ssl) SSL_set_app_data(ssl.get(), nullptr);
         ssl.reset();
         if (osslCtx) {
             ngtcp2_crypto_ossl_ctx_del(osslCtx);
             osslCtx = nullptr;
         }
         sslCtx.reset();
+
+        for (auto& req : queuedBeforeHandshake) failRequest(req, err);
+        queuedBeforeHandshake.clear();
+        for (auto& [_, req] : activeStreams) failRequest(req, err);
+        activeStreams.clear();
     }
 
-    void finishOk() {
-        if (finished) return;
-        finished = true;
-        // The QUIC and channel callbacks still use their objects until they return.
-        loop->queueInLoop([self = shared_from_this()] {
-            if (!self->respBody.empty()) self->response.setPooledBody(std::move(self->respBody));
-            auto st = std::exchange(self->state, nullptr);
-            self->cleanup();
-            if (st) st->tryComplete(bh_net::ClientResult<Response>::ok(std::move(self->response)));
-        });
+    void completeStream(int64_t streamId, uint64_t appErr) {
+        auto it = activeStreams.find(streamId);
+        if (it == activeStreams.end()) return;
+        auto req = it->second;
+        // The upload buffer must survive response FIN until QUIC releases the stream.
+        if (req->done) return;
+        if (appErr == 0) {
+            req->done = true;
+            if (req->timer) loop->invalidateTimer(req->timer);
+            if (!req->respBody.empty()) {
+                req->response.setPooledBody(std::move(req->respBody));
+            }
+            req->onFallback = nullptr;
+            if (req->state) {
+                req->state->tryComplete(bh_net::ClientResult<Response>::ok(std::move(req->response)));
+            }
+        } else {
+            failRequest(req, bh_net::ClientError::ProtocolError);
+        }
     }
 
-    void finishError(bh_net::ClientError err) {
-        if (finished) return;
-        finished = true;
-        loop->queueInLoop([self = shared_from_this(), err] {
-            auto st = std::exchange(self->state, nullptr);
-            self->cleanup();
-            if (st) st->tryComplete(bh_net::ClientResult<Response>::fail(err));
-        });
-    }
-
-    bool setupH3AndSubmitRequest() {
+    bool setupH3() {
         if (h3) return true;
         nghttp3_callbacks cbs{};
         cbs.acked_stream_data = [](nghttp3_conn*, int64_t, uint64_t, void*, void*) -> int { return 0; };
         cbs.stream_close = [](nghttp3_conn*, int64_t streamId, uint64_t appErr, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            if (streamId == self->reqStreamId && !self->finished) {
-                if (appErr == 0) self->finishOk();
-                else self->finishError(bh_net::ClientError::ProtocolError);
-            }
+            static_cast<H3ClientSession*>(userData)->completeStream(streamId, appErr);
             return 0;
         };
         cbs.recv_data = [](nghttp3_conn*, int64_t streamId, const uint8_t* data, size_t len,
                            void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            if (streamId == self->reqStreamId) {
-                if (self->respBody.size() + len > self->maxRespBodyBytes) {
-                    return NGHTTP3_ERR_CALLBACK_FAILURE;
+            auto* self = static_cast<H3ClientSession*>(userData);
+            auto it = self->activeStreams.find(streamId);
+            if (it != self->activeStreams.end()) {
+                auto& req = it->second;
+                if (!req->done && len > req->maxRespBodyBytes - req->respBody.size()) {
+                    // Fail only this stream. A callback failure would tear down all siblings.
+                    req->onFallback = nullptr;
+                    self->failRequest(req, bh_net::ClientError::Overloaded);
+                    self->loop->queueInLoop([owner = self->shared_from_this(), streamId] {
+                        if (owner->qconn && owner->activeStreams.contains(streamId)) {
+                            ngtcp2_conn_shutdown_stream(owner->qconn, 0, streamId, NGHTTP3_H3_REQUEST_CANCELLED);
+                            owner->writePackets();
+                        }
+                    });
+                } else if (!req->done) {
+                    req->respBody.append(std::string_view(reinterpret_cast<const char*>(data), len));
                 }
-                self->respBody.append(std::string_view(reinterpret_cast<const char*>(data), len));
             }
             if (self->qconn) {
                 ngtcp2_conn_extend_max_stream_offset(self->qconn, streamId, len);
@@ -191,7 +248,7 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             return 0;
         };
         cbs.deferred_consume = [](nghttp3_conn*, int64_t streamId, size_t consumed, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
+            auto* self = static_cast<H3ClientSession*>(userData);
             if (self->qconn) {
                 ngtcp2_conn_extend_max_stream_offset(self->qconn, streamId, consumed);
                 ngtcp2_conn_extend_max_offset(self->qconn, consumed);
@@ -200,8 +257,10 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
         };
         cbs.recv_header = [](nghttp3_conn*, int64_t streamId, int32_t, nghttp3_rcbuf* name,
                              nghttp3_rcbuf* value, uint8_t, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            if (streamId != self->reqStreamId) return 0;
+            auto* self = static_cast<H3ClientSession*>(userData);
+            auto it = self->activeStreams.find(streamId);
+            if (it == self->activeStreams.end()) return 0;
+            auto& resp = it->second->response;
             const auto nb = nghttp3_rcbuf_get_buf(name);
             const auto vb = nghttp3_rcbuf_get_buf(value);
             std::string_view k(reinterpret_cast<const char*>(nb.base), nb.len);
@@ -209,32 +268,29 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             if (k == ":status") {
                 int code = 200;
                 std::from_chars(v.data(), v.data() + v.size(), code);
-                self->response.setStatus(static_cast<Status>(code));
+                resp.setStatus(static_cast<Status>(code));
             } else if (k == "content-type") {
-                self->response.setContentType(v);
+                resp.setContentType(v);
             } else if (k == "cache-control") {
-                self->response.setCacheControl(v);
+                resp.setCacheControl(v);
             } else if (k == "set-cookie") {
-                self->response.setRawCookie(v);
+                resp.setRawCookie(v);
             } else if (!k.empty() && k[0] != ':') {
-                self->response.addHeader(k, v);
+                resp.addHeader(k, v);
             }
             return 0;
         };
         cbs.end_stream = [](nghttp3_conn*, int64_t streamId, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            if (streamId == self->reqStreamId) {
-                self->finishOk();
-            }
+            static_cast<H3ClientSession*>(userData)->completeStream(streamId, 0);
             return 0;
         };
         cbs.stop_sending = [](nghttp3_conn*, int64_t streamId, uint64_t appErr, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
+            auto* self = static_cast<H3ClientSession*>(userData);
             if (self->qconn) ngtcp2_conn_shutdown_stream_read(self->qconn, 0, streamId, appErr);
             return 0;
         };
         cbs.reset_stream = [](nghttp3_conn*, int64_t streamId, uint64_t appErr, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
+            auto* self = static_cast<H3ClientSession*>(userData);
             if (self->qconn) ngtcp2_conn_shutdown_stream_write(self->qconn, 0, streamId, appErr);
             return 0;
         };
@@ -250,9 +306,50 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
         if (ngtcp2_conn_open_uni_stream(qconn, &encId, nullptr) != 0 ||
             ngtcp2_conn_open_uni_stream(qconn, &decId, nullptr) != 0 ||
             nghttp3_conn_bind_qpack_streams(h3, encId, decId) != 0) return false;
+        return true;
+    }
 
-        if (ngtcp2_conn_open_bidi_stream(qconn, &reqStreamId, nullptr) != 0) return false;
+    void submitRequestOnLoop(std::shared_ptr<PendingH3Req> req) {
+        if (closed.load(std::memory_order_relaxed)) {
+            failRequest(req, bh_net::ClientError::ConnectionClosed);
+            return;
+        }
+        if (req->timeout.count() > 0) {
+            const double sec = std::chrono::duration<double>(req->timeout).count();
+            req->timer = loop->runAfter(sec, [weak = weak_from_this(), pending = std::weak_ptr<PendingH3Req>(req)] {
+                auto self = weak.lock();
+                auto r = pending.lock();
+                if (!self || !r || r->done) return;
+                r->timer = 0;
+                if (r->streamId < 0) {
+                    std::erase(self->queuedBeforeHandshake, r);
+                    if (self->queuedBeforeHandshake.empty())
+                        self->closeAll(bh_net::ClientError::Timeout);
+                } else if (self->qconn) {
+                    ngtcp2_conn_shutdown_stream(self->qconn, 0, r->streamId, NGHTTP3_H3_REQUEST_CANCELLED);
+                }
+                self->failRequest(r, bh_net::ClientError::Timeout);
+                self->writePackets();
+            });
+        }
+        if (!handshakeReady) {
+            queuedBeforeHandshake.push_back(std::move(req));
+            return;
+        }
+        submitBidiStream(std::move(req));
+        writePackets();
+    }
 
+    void submitBidiStream(std::shared_ptr<PendingH3Req> req) {
+        if (!qconn || !h3) {
+            failRequest(req, bh_net::ClientError::ConnectionClosed);
+            return;
+        }
+        int64_t streamId = -1;
+        if (ngtcp2_conn_open_bidi_stream(qconn, &streamId, nullptr) != 0) {
+            failRequest(req, bh_net::ClientError::Overloaded);
+            return;
+        }
         const std::string authority = host + ":" + std::to_string(port);
         auto makeNv = [](std::string_view n, std::string_view v) {
             return nghttp3_nv{const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(n.data())),
@@ -260,27 +357,32 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
                               n.size(), v.size(), NGHTTP3_NV_FLAG_NONE};
         };
         std::vector<nghttp3_nv> nva;
-        nva.push_back(makeNv(":method", method));
+        nva.push_back(makeNv(":method", req->method));
         nva.push_back(makeNv(":scheme", "https"));
         nva.push_back(makeNv(":authority", authority));
-        nva.push_back(makeNv(":path", target));
-        if (!contentType.empty()) nva.push_back(makeNv("content-type", contentType));
-        if (!authorization.empty()) nva.push_back(makeNv("authorization", authorization));
-        if (!accept.empty()) nva.push_back(makeNv("accept", accept));
+        nva.push_back(makeNv(":path", req->target));
+        if (!req->contentType.empty()) nva.push_back(makeNv("content-type", req->contentType));
+        if (!req->authorization.empty()) nva.push_back(makeNv("authorization", req->authorization));
+        if (!req->accept.empty()) nva.push_back(makeNv("accept", req->accept));
 
         nghttp3_data_reader dr{};
         nghttp3_data_reader* drPtr = nullptr;
-        if (!reqBody.empty()) {
-            dr.read_data = [](nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t veccnt,
+        if (!req->reqBody.empty()) {
+            dr.read_data = [](nghttp3_conn*, int64_t sid, nghttp3_vec* vec, size_t veccnt,
                               uint32_t* pflags, void* userData, void*) -> nghttp3_ssize {
-                auto* self = static_cast<H3ClientCall*>(userData);
-                if (veccnt == 0) return 0;
-                const std::size_t rem = self->reqBody.size() - self->reqBodyOffset;
+                auto* self = static_cast<H3ClientSession*>(userData);
+                auto it = self->activeStreams.find(sid);
+                if (it == self->activeStreams.end() || veccnt == 0) {
+                    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                    return 0;
+                }
+                auto& r = it->second;
+                const std::size_t rem = r->reqBody.size() - r->reqBodyOffset;
                 if (rem > 0) {
                     vec[0].base = const_cast<uint8_t*>(
-                        reinterpret_cast<const uint8_t*>(self->reqBody.data() + self->reqBodyOffset));
+                        reinterpret_cast<const uint8_t*>(r->reqBody.data() + r->reqBodyOffset));
                     vec[0].len = rem;
-                    self->reqBodyOffset += rem;
+                    r->reqBodyOffset += rem;
                     *pflags |= NGHTTP3_DATA_FLAG_EOF;
                     return 1;
                 }
@@ -289,11 +391,18 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             };
             drPtr = &dr;
         }
-        return nghttp3_conn_submit_request(h3, reqStreamId, nva.data(), nva.size(), drPtr, nullptr) == 0;
+        req->streamId = streamId;
+        // Never replay an unsafe operation after it may have reached the peer.
+        if (req->method != "GET" && req->method != "HEAD") req->onFallback = nullptr;
+        activeStreams[streamId] = req;
+        if (nghttp3_conn_submit_request(h3, streamId, nva.data(), nva.size(), drPtr, nullptr) != 0) {
+            activeStreams.erase(streamId);
+            failRequest(req, bh_net::ClientError::ProtocolError);
+        }
     }
 
     void scheduleExpiry() {
-        if (!qconn || finished) return;
+        if (!qconn || closed.load(std::memory_order_relaxed)) return;
         if (expiryTimer != 0) {
             loop->invalidateTimer(expiryTimer);
             expiryTimer = 0;
@@ -305,9 +414,9 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
         auto self = shared_from_this();
         expiryTimer = loop->runAfter(std::max(0.001, delaySec), [self]() {
             self->expiryTimer = 0;
-            if (self->finished || !self->qconn) return;
+            if (self->closed.load(std::memory_order_relaxed) || !self->qconn) return;
             if (ngtcp2_conn_handle_expiry(self->qconn, nowNs()) != 0) {
-                self->finishError(bh_net::ClientError::Timeout);
+                self->closeAll(bh_net::ClientError::Timeout);
                 return;
             }
             self->writePackets();
@@ -315,14 +424,14 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
     }
 
     void writePackets() {
-        if (!qconn || finished) return;
+        if (!qconn || closed.load(std::memory_order_relaxed)) return;
         std::array<uint8_t, 1452> pktBuf{};
         ngtcp2_path_storage ps{};
         ngtcp2_path_storage_zero(&ps);
         ngtcp2_pkt_info pi{};
         const ngtcp2_tstamp ts = nowNs();
 
-        for (int iter = 0; iter < 64 && !finished && qconn; ++iter) {
+        for (int iter = 0; iter < 64 && !closed.load(std::memory_order_relaxed) && qconn; ++iter) {
             int64_t streamId = -1;
             int fin = 0;
             std::array<nghttp3_vec, 16> vec{};
@@ -331,7 +440,7 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             if (h3 && ngtcp2_conn_get_max_data_left(qconn) > 0) {
                 sveccnt = nghttp3_conn_writev_stream(h3, &streamId, &fin, vec.data(), vec.size());
                 if (sveccnt < 0) {
-                    finishError(bh_net::ClientError::ProtocolError);
+                    closeAll(bh_net::ClientError::ProtocolError);
                     return;
                 }
             }
@@ -355,7 +464,7 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
                     }
                     continue;
                 }
-                finishError(bh_net::ClientError::ProtocolError);
+                closeAll(bh_net::ClientError::ProtocolError);
                 return;
             }
             if (nwrite == 0) break;
@@ -374,8 +483,8 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
     }
 
     bool start(const std::string& ip) {
-        static const int init = ngtcp2_crypto_ossl_init();
-        if (init != 0) return false;
+        static const int osslInit = ngtcp2_crypto_ossl_init();
+        if (osslInit != 0) return false;
         remotePeer = bh_net::UdpPeer::fromIpPort(ip, port);
         const int family = remotePeer.storage.ss_family == AF_INET6 ? AF_INET6 : AF_INET;
         fd = ::socket(family, SOCK_DGRAM, 0);
@@ -445,15 +554,22 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
                        : NGTCP2_ERR_CALLBACK_FAILURE;
         };
         cbs.handshake_completed = [](ngtcp2_conn*, void* userData) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            return self->setupH3AndSubmitRequest() ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+            auto* self = static_cast<H3ClientSession*>(userData);
+            if (!self->setupH3()) return NGTCP2_ERR_CALLBACK_FAILURE;
+            self->handshakeReady = true;
+            while (!self->queuedBeforeHandshake.empty()) {
+                auto req = std::move(self->queuedBeforeHandshake.front());
+                self->queuedBeforeHandshake.pop_front();
+                self->submitBidiStream(std::move(req));
+            }
+            return 0;
         };
         cbs.recv_stream_data = [](ngtcp2_conn*, uint32_t flags, int64_t streamId, uint64_t,
                                   const uint8_t* data, size_t datalen, void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
+            auto* self = static_cast<H3ClientSession*>(userData);
             if (!self->h3) return 0;
             const int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) ? 1 : 0;
-            const nghttp3_ssize n = nghttp3_conn_read_stream(self->h3, streamId, data, datalen, fin);
+            const auto n = nghttp3_conn_read_stream(self->h3, streamId, data, datalen, fin);
             if (n < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
             ngtcp2_conn_extend_max_stream_offset(self->qconn, streamId, n);
             ngtcp2_conn_extend_max_offset(self->qconn, n);
@@ -461,19 +577,22 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
         };
         cbs.acked_stream_data_offset = [](ngtcp2_conn*, int64_t streamId, uint64_t, uint64_t datalen,
                                           void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
-            if (self->h3) {
-                if (nghttp3_conn_add_ack_offset(self->h3, streamId, datalen) != 0) {
-                    return NGTCP2_ERR_CALLBACK_FAILURE;
-                }
-            }
-            return 0;
+            auto* self = static_cast<H3ClientSession*>(userData);
+            return (self->h3 && nghttp3_conn_add_ack_offset(self->h3, streamId, datalen) != 0)
+                       ? NGTCP2_ERR_CALLBACK_FAILURE
+                       : 0;
         };
         cbs.stream_close = [](ngtcp2_conn*, uint32_t, int64_t streamId, uint64_t appErr,
                               void* userData, void*) -> int {
-            auto* self = static_cast<H3ClientCall*>(userData);
+            auto* self = static_cast<H3ClientSession*>(userData);
             if (self->h3) (void)nghttp3_conn_close_stream(self->h3, streamId, appErr);
+            self->completeStream(streamId, appErr);
+            self->activeStreams.erase(streamId);
             return 0;
+        };
+        cbs.extend_max_stream_data = [](ngtcp2_conn*, int64_t id, uint64_t, void* data, void*) -> int {
+            auto* h = static_cast<H3ClientSession*>(data)->h3;
+            return h && nghttp3_conn_unblock_stream(h, id) ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
         };
         cbs.extend_max_local_streams_bidi = [](ngtcp2_conn*, uint64_t, void*) -> int { return 0; };
 
@@ -483,9 +602,10 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
 
         ngtcp2_transport_params params{};
         ngtcp2_transport_params_default(&params);
-        params.initial_max_streams_bidi = 16;
+        params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+        params.initial_max_streams_bidi = 128;
         params.initial_max_streams_uni = 16;
-        params.initial_max_data = 4 * 1024 * 1024;
+        params.initial_max_data = 8 * 1024 * 1024;
         params.initial_max_stream_data_bidi_local = 1024 * 1024;
         params.initial_max_stream_data_bidi_remote = 1024 * 1024;
         params.initial_max_stream_data_uni = 256 * 1024;
@@ -500,7 +620,7 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
             return false;
         }
         connRef.get_conn = [](ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn* {
-            return static_cast<H3ClientCall*>(ref->user_data)->qconn;
+            return static_cast<H3ClientSession*>(ref->user_data)->qconn;
         };
         connRef.user_data = this;
         SSL_set_app_data(ssl.get(), &connRef);
@@ -509,7 +629,7 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
         channel = std::make_unique<trantor::Channel>(loop, static_cast<int>(fd));
         auto self = shared_from_this();
         channel->setReadCallback([self]() {
-            if (self->finished || !self->qconn) return;
+            if (self->closed.load(std::memory_order_relaxed) || !self->qconn) return;
             std::array<uint8_t, 65536> buf{};
             for (;;) {
                 const auto n = ::recv(self->fd, reinterpret_cast<char*>(buf.data()),
@@ -525,18 +645,16 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
                     {reinterpret_cast<sockaddr*>(&self->remotePeer.storage), self->remotePeer.length},
                     nullptr};
                 ngtcp2_pkt_info pi{};
-                const int rv = ngtcp2_conn_read_pkt(
-                    self->qconn, &p, &pi, buf.data(), static_cast<size_t>(n), nowNs());
-                if (rv != 0) {
-                    self->finishError(bh_net::ClientError::ProtocolError);
+                if (ngtcp2_conn_read_pkt(self->qconn, &p, &pi, buf.data(),
+                                         static_cast<size_t>(n), nowNs()) != 0) {
+                    self->closeAll(bh_net::ClientError::ProtocolError);
                     return;
                 }
-                if (self->finished) return;
+                if (self->closed.load(std::memory_order_relaxed)) return;
             }
             self->writePackets();
         });
         channel->enableReading();
-
         writePackets();
         return true;
     }
@@ -544,64 +662,117 @@ struct H3ClientCall : std::enable_shared_from_this<H3ClientCall> {
 
 }  // namespace
 
-void executeHttp3Request(trantor::EventLoop* loop,
-                         std::string host,
-                         std::uint16_t port,
-                         std::string method,
-                         std::string target,
-                         std::string contentType,
-                         std::string authorization,
-                         std::string accept,
-                         PooledString body,
-                         bool verifyTls,
-                         std::size_t maxResponseBodyBytes,
-                         std::chrono::milliseconds timeout,
-                         std::shared_ptr<bh_net::ClientOpState<Response>> state) {
-    if (!loop) {
-        state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::InvalidArgument));
+struct Http3ClientPool::Impl : std::enable_shared_from_this<Impl> {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<H3ClientSession>> sessions;
+    std::atomic<bool> closed{false};
+};
+
+Http3ClientPool::Http3ClientPool() : impl_(std::make_shared<Impl>()) {}
+Http3ClientPool::~Http3ClientPool() { close(); }
+
+void Http3ClientPool::execute(trantor::EventLoop* loop,
+                              std::string host,
+                              std::uint16_t port,
+                              std::string method,
+                              std::string target,
+                              std::string contentType,
+                              std::string authorization,
+                              std::string accept,
+                              PooledString body,
+                              bool verifyTls,
+                              std::size_t maxResponseBodyBytes,
+                              std::chrono::milliseconds timeout,
+                              std::shared_ptr<bh_net::ClientOpState<Response>> state,
+                              std::function<void()> onFallback) {
+    if (!loop || impl_->closed.load(std::memory_order_relaxed)) {
+        state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
         return;
     }
-    auto call = std::make_shared<H3ClientCall>();
-    call->loop = loop;
-    call->host = std::move(host);
-    call->port = port;
-    call->method = std::move(method);
-    call->target = std::move(target);
-    call->contentType = std::move(contentType);
-    call->authorization = std::move(authorization);
-    call->accept = std::move(accept);
-    call->reqBody = std::move(body);
-    call->verifyTls = verifyTls;
-    call->maxRespBodyBytes = maxResponseBodyBytes;
-    call->state = std::move(state);
+    auto req = std::make_shared<PendingH3Req>();
+    req->method = std::move(method);
+    req->target = std::move(target);
+    req->contentType = std::move(contentType);
+    req->authorization = std::move(authorization);
+    req->accept = std::move(accept);
+    req->reqBody = std::move(body);
+    req->maxRespBodyBytes = maxResponseBodyBytes;
+    req->timeout = timeout;
+    req->state = std::move(state);
+    req->onFallback = std::move(onFallback);
 
-    loop->runInLoop([call, timeout]() {
-        const double sec = timeout.count() > 0 ? std::chrono::duration<double>(timeout).count() : 30.0;
-        call->timeoutTimer = call->loop->runAfter(sec, [call] {
-            call->timeoutTimer = 0;
-            call->finishError(bh_net::ClientError::Timeout);
-        });
-        if (call->host.find('\0') != std::string::npos) {
-            call->finishError(bh_net::ClientError::InvalidArgument);
+    const std::string key = host + ":" + std::to_string(port);
+    std::shared_ptr<H3ClientSession> session;
+    bool isNew = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->closed.load()) {
+            loop->queueInLoop([req] {
+                req->state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
+            });
+            return;
+        }
+        auto it = impl_->sessions.find(key);
+        if (it != impl_->sessions.end() && !it->second->closed.load(std::memory_order_relaxed)) {
+            session = it->second;
+        } else {
+            session = std::make_shared<H3ClientSession>();
+            session->loop = loop;
+            session->key = key;
+            session->host = host;
+            session->port = port;
+            session->verifyTls = verifyTls;
+            std::weak_ptr<Impl> weakImpl = impl_;
+            session->onEvict = [weakImpl, identity = session.get()](const std::string& k) {
+                if (auto s = weakImpl.lock()) {
+                    std::lock_guard<std::mutex> g(s->mu);
+                    auto it = s->sessions.find(k);
+                    if (it != s->sessions.end() && it->second.get() == identity) s->sessions.erase(it);
+                }
+            };
+            impl_->sessions[key] = session;
+            isNew = true;
+        }
+    }
+
+    session->loop->queueInLoop([session, req = std::move(req), isNew]() mutable {
+        session->submitRequestOnLoop(std::move(req));
+        if (!isNew || session->closed.load()) return;
+        const auto& host = session->host;
+        if (host.empty() || host.find('\0') != std::string::npos) {
+            session->closeAll(bh_net::ClientError::InvalidArgument);
             return;
         }
         unsigned char addr[16];
-        if (inet_pton(AF_INET, call->host.c_str(), addr) == 1 ||
-            inet_pton(AF_INET6, call->host.c_str(), addr) == 1) {
-            if (!call->start(call->host)) call->finishError(bh_net::ClientError::ConnectFailed);
+        if (inet_pton(AF_INET, host.c_str(), addr) == 1 || inet_pton(AF_INET6, host.c_str(), addr) == 1) {
+            if (!session->start(host)) session->closeAll(bh_net::ClientError::ConnectFailed);
             return;
         }
-        call->resolver = trantor::Resolver::newResolver(call->loop);
-        call->resolver->resolve(call->host, [weak = std::weak_ptr<H3ClientCall>(call)](const trantor::InetAddress& address) {
+        session->resolver = trantor::Resolver::newResolver(session->loop);
+        session->resolver->resolve(host, [weak = session->weak_from_this()](const trantor::InetAddress& address) {
             if (auto owner = weak.lock()) {
                 owner->loop->queueInLoop([owner, address] {
-                    if (owner->finished) return;
+                    if (owner->closed.load()) return;
                     if (address.isUnspecified() || !owner->start(address.toIp()))
-                        owner->finishError(bh_net::ClientError::ConnectFailed);
+                        owner->closeAll(bh_net::ClientError::ConnectFailed);
                 });
             }
         });
     });
+}
+
+void Http3ClientPool::close() {
+    if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
+    std::unordered_map<std::string, std::shared_ptr<H3ClientSession>> copy;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        copy.swap(impl_->sessions);
+    }
+    for (auto& [_, s] : copy) {
+        if (s && s->loop) {
+            s->loop->queueInLoop([s]() { s->closeAll(bh_net::ClientError::Cancelled); });
+        }
+    }
 }
 
 }  // namespace bh_http::detail

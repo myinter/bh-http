@@ -99,10 +99,12 @@ async def check(cert, key, budget):
             await wait_for(lambda s: s["memoryReject"] and s["memory"] <= budget)
             assert await client.get(b"/ok") == b"ok"
         await wait_for(empty)
+        before = (await stats())["completed"]
         env = dict(os.environ, SSL_CERT_FILE=str(cert))
         subprocess.run([sys.argv[1], f"https://{HOST}:{port}/ok", "trusted"],
                        env=env, check=True, timeout=4)
         await wait_for(empty)
+        assert (await stats())["completed"] == before + 1, "expected one handshake for nine requests"
         subprocess.run([sys.argv[1], f"https://{HOST}:{port}/ok", "untrusted"],
                        check=True, timeout=4)
     finally:
