@@ -1,8 +1,7 @@
-vcpkg_from_github(
+vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
-    REPO myinter/BHCppHPToolKit
-    REF "v${VERSION}"
-    SHA512 b6c5f0a94501f3692b6cdb54e74c2b12fd275a60d6225cafbefe40e91bf1b5dc23adb5d5f2ff31fbdfda8431ce78d0da8841abaa9ff4af7833b9c0dd88f3c3a5
+    URL "https://github.com/myinter/BHCppHPToolKit.git"
+    REF "f404acb70534fe263e6469e6c81243e6f13838f6"
     HEAD_REF main
 )
 

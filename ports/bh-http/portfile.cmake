@@ -1,8 +1,7 @@
-vcpkg_from_github(
+vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
-    REPO myinter/bh-http
-    REF "v${VERSION}"
-    SHA512 d6ea5d6a09def589ba394d276e052f369edca0419ca7f0a47a3ca76928591ef39e4d3ee744d068e96e44b9bcb66ebf5ef42eb3e96668a80582064346cc60628b
+    URL "https://github.com/myinter/bh-http.git"
+    REF "55ff37518523cde59a1f0a0424ddad82516f0a0f"
     HEAD_REF main
 )
 
