@@ -137,18 +137,11 @@ class Socket : NonCopyable
             LOG_ERROR << "ioctlsocket error";
         }
 #else
-        // non-block
-        int flags = ::fcntl(sockfd, F_GETFL, 0);
-        flags |= O_NONBLOCK;
-        int ret = ::fcntl(sockfd, F_SETFL, flags);
-        // TODO check
-
-        // close-on-exec
-        flags = ::fcntl(sockfd, F_GETFD, 0);
-        flags |= FD_CLOEXEC;
-        ret = ::fcntl(sockfd, F_SETFD, flags);
-        // TODO check
-
+        // 新创建或新接受的套接字默认没有额外状态标志，直接设置目标标志即可，
+        // 省掉 F_GETFL / F_GETFD 两次系统调用（每个新连接由 4 次 fcntl 降为 2 次）。
+        int ret = ::fcntl(sockfd, F_SETFL, O_NONBLOCK);
+        (void)ret;
+        ret = ::fcntl(sockfd, F_SETFD, FD_CLOEXEC);
         (void)ret;
 #endif
     }

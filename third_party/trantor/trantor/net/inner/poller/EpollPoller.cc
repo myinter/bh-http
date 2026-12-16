@@ -78,9 +78,9 @@ EpollPoller::~EpollPoller()
 #endif
 }
 #ifdef _WIN32
-void EpollPoller::postEvent(uint64_t event)
+bool EpollPoller::postEvent(uint64_t event)
 {
-    epoll_post_signal(epollfd_, event);
+    return epoll_post_signal(epollfd_, event) != 0;
 }
 #endif
 void EpollPoller::poll(int timeoutMs, ChannelList *activeChannels)

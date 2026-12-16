@@ -25,6 +25,7 @@
 #endif
 #include <thread>
 #include <array>
+#include <mutex>
 
 namespace trantor
 {
@@ -65,7 +66,6 @@ class TcpConnectionImpl : public TcpConnection,
 
     TcpConnectionImpl(EventLoop *loop,
                       int socketfd,
-                      const InetAddress &localAddr,
                       const InetAddress &peerAddr,
                       TLSPolicyPtr policy = nullptr,
                       SSLContextPtr ctx = nullptr);
@@ -90,10 +90,7 @@ class TcpConnectionImpl : public TcpConnection,
     void sendStream(
         std::function<std::size_t(char *, std::size_t)> callback) override;
 
-    const InetAddress &localAddr() const override
-    {
-        return localAddr_;
-    }
+    const InetAddress &localAddr() const override;
     const InetAddress &peerAddr() const override
     {
         return peerAddr_;
@@ -242,14 +239,19 @@ class TcpConnectionImpl : public TcpConnection,
     EventLoop *loop_;
     std::unique_ptr<Channel> ioChannelPtr_;
     std::unique_ptr<Socket> socketPtr_;
-    MsgBuffer readBuffer_;
+    // 连接读缓冲初始保留 16 KiB，与 MsgBuffer::readFd 的最小可读空间一致，
+    // 常规 HTTP 请求可在一次 readv 中读完，并在请求结束后保留这块容量复用。
+    MsgBuffer readBuffer_{16 * 1024};
     using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
     WriteQueue writeBufferList_;
     void readCallback();
     void writeCallback();
     void startPendingEncryption();
     void finishEncryptionHandshake();
-    InetAddress localAddr_, peerAddr_;
+    // 本地地址延迟到首次访问时解析，避免每个新连接都执行一次 getsockname。
+    mutable std::once_flag localAddrOnce_;
+    mutable InetAddress localAddr_;
+    InetAddress peerAddr_;
     ConnStatus status_{ConnStatus::Connecting};
     void handleClose();
     void handleError();
@@ -258,7 +260,7 @@ class TcpConnectionImpl : public TcpConnection,
                              const char *data,
                              size_t len);
     // -1: error, 0: EAGAIN, >0: bytes sent
-    ssize_t sendNodeInLoop(const BufferNodePtr &node);
+    ssize_t sendNodeInLoop(const BufferNodePtr &node, size_t budgetLimit);
 #ifndef _WIN32
     void sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
@@ -271,7 +273,6 @@ class TcpConnectionImpl : public TcpConnection,
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
     size_t highWaterMarkLen_{0};
-    std::string name_;
 
     size_t bytesSent_{0};
     size_t bytesReceived_{0};

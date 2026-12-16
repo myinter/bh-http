@@ -172,15 +172,35 @@ void KQueue::update(Channel *channel)
 {
     struct kevent ev[2];
     int n = 0;
-    auto events = channel->events();
+    const auto events = channel->events();
+    const int fd = channel->fd();
     int oldEvents = 0;
-    if (channels_.find(channel->fd()) != channels_.end())
+    Channel *oldChannel = nullptr;
+    // 一次查找同时读取旧事件掩码并更新登记项，避免 find + operator[] 两次哈希查找。
+    auto it = channels_.find(fd);
+    if (it == channels_.end())
     {
-        oldEvents = channels_[channel->fd()].first;
+        channels_.emplace(fd, std::make_pair(events, channel));
+    }
+    else
+    {
+        oldEvents = it->second.first;
+        oldChannel = it->second.second;
+        it->second = {events, channel};
     }
 
-    auto fd = channel->fd();
-    channels_[fd] = {events, channel};
+    // 事件掩码和所属 Channel 都没有变化时不需要进入内核；
+    // 原来即使 n == 0 也会调用一次空 kevent。
+    if (oldEvents == events && oldChannel == channel)
+    {
+        return;
+    }
+    if (oldChannel != channel)
+    {
+        // 极少数情况下同一 fd 上换了 Channel 对象：内核里 knote 的 udata 仍指向旧对象，
+        // 按“全新注册”重新下发一次 EV_ADD 以更新 udata；kqueue 会修改已有条目而不是重复添加。
+        oldEvents = 0;
+    }
 
     if ((events & Channel::kReadEvent) && (!(oldEvents & Channel::kReadEvent)))
     {
@@ -225,7 +245,10 @@ void KQueue::update(Channel *channel)
                0,
                (void *)(intptr_t)channel);
     }
-    kevent(kqfd_, ev, n, NULL, 0, NULL);
+    if (n > 0)
+    {
+        kevent(kqfd_, ev, n, NULL, 0, NULL);
+    }
 }
 #else
 KQueue::KQueue(EventLoop *loop) : Poller(loop)

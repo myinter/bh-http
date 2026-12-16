@@ -65,6 +65,7 @@ class FileBufferNode : public BufferNode
             }
             fileBytesToSend_ = length;
         }
+        offset_ = offset;
         lseek(sendFd_, offset, SEEK_SET);
     }
     bool isFile() const override
@@ -74,6 +75,10 @@ class FileBufferNode : public BufferNode
     int getFd() const override
     {
         return sendFd_;
+    }
+    long long getOffset() const override
+    {
+        return offset_;
     }
     void getData(const char *&data, size_t &len) override
     {
@@ -118,6 +123,9 @@ class FileBufferNode : public BufferNode
         fileBytesToSend_ -= static_cast<long long>(len);
         if (fileBytesToSend_ < 0)
             fileBytesToSend_ = 0;
+        // 发送路径每消费一段数据都会调用 retrieve，同步推进偏移量，
+        // 使 macOS sendfile 下一轮能从正确的文件位置继续发送。
+        offset_ += static_cast<long long>(len);
     }
     long long remainingBytes() const override
     {
@@ -140,6 +148,7 @@ class FileBufferNode : public BufferNode
   private:
     int sendFd_{-1};
     long long fileBytesToSend_{0};
+    long long offset_{0};
     SegmentedUniquePtr<MsgBuffer> msgBufferPtr_;
 };
 

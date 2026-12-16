@@ -46,6 +46,7 @@ using ssize_t = long long;
 #include <signal.h>
 #include <fcntl.h>
 #include <exception>
+#include <cerrno>
 
 namespace trantor
 {
@@ -61,8 +62,9 @@ int createEventfd()
 
     return evtfd;
 }
-const int kPollTimeMs = 10000;
 #endif
+// 通知通道持续失败时，限制已入队任务等待下一次轮询的时间。
+constexpr int kPollTimeMs = 1000;
 thread_local EventLoop *t_loopInThisThread = nullptr;
 
 EventLoop::EventLoop()
@@ -99,7 +101,11 @@ EventLoop::EventLoop()
     wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
     wakeupChannelPtr_->enableReading();
 #else
-    poller_->setEventCallback([](uint64_t event) { assert(event == 1); });
+    poller_->setEventCallback([this](uint64_t event) {
+        assert(event == 1);
+        // Windows 没有单独的唤醒 fd，通知在 poll 阶段消费，消费后立即允许下一次写入。
+        wakeupPending_.exchange(false, std::memory_order_acq_rel);
+    });
 #endif
 }
 #ifdef __linux__
@@ -220,7 +226,7 @@ void EventLoop::loop()
 #ifdef __linux__
             poller_->poll(kPollTimeMs, &activeChannels_);
 #else
-            poller_->poll(static_cast<int>(timerQueue_->getTimeout()),
+            poller_->poll(static_cast<int>(std::min<int64_t>(timerQueue_->getTimeout(), kPollTimeMs)),
                           &activeChannels_);
             timerQueue_->processTimers();
 #endif
@@ -358,18 +364,42 @@ void EventLoop::doRunInLoopFuncs()
 }
 void EventLoop::wakeup()
 {
-    // if (!looping_)
-    //     return;
-    uint64_t tmp = 1;
-#ifdef __linux__
-    int ret = write(wakeupFd_, &tmp, sizeof(tmp));
-    (void)ret;
-#elif defined _WIN32
-    poller_->postEvent(1);
+    // 已经把事件循环从 poll 中唤醒、但通知尚未被消费时，后续生产者直接复用这次唤醒。
+    // 必须先把任务放入 MpscQueue，再登记唤醒标记，保证消费者清空标记后总能看到任务。
+    if (wakeupPending_.exchange(true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+    // 重试期间保留通知所有权，覆盖已经合并到本次通知的其它生产者。
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+#ifdef _WIN32
+        if (poller_->postEvent(1))
+            return;
 #else
-    int ret = write(wakeupFd_[1], &tmp, sizeof(tmp));
-    (void)ret;
+#ifdef __linux__
+        const int fd = wakeupFd_;
+#else
+        const int fd = wakeupFd_[1];
 #endif
+        const uint64_t tmp = 1;
+        ssize_t ret;
+        do
+        {
+            ret = write(fd, &tmp, sizeof(tmp));
+        } while (ret < 0 && errno == EINTR);
+        if (ret == sizeof(tmp) ||
+            (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+            return;
+#endif
+    }
+#ifdef _WIN32
+    const auto error = GetLastError();
+#else
+    const auto error = errno;
+#endif
+    wakeupPending_.store(false, std::memory_order_release);
+    LOG_ERROR << "EventLoop wakeup failed after 3 attempts, error=" << error;
 }
 void EventLoop::wakeupRead()
 {
@@ -382,6 +412,10 @@ void EventLoop::wakeupRead()
     uint64_t tmp;
     ret = read(wakeupFd_[0], &tmp, sizeof(tmp));
 #endif
+    // 先清除标记再交给调用方处理队列：
+    // 清除前入队的任务会在本轮 doRunInLoopFuncs 中排空；
+    // 清除后入队的任务会看到 false 并重新写入唤醒 fd，因此不会丢失唤醒。
+    wakeupPending_.exchange(false, std::memory_order_acq_rel);
     if (ret < 0)
         LOG_SYSERR << "wakeup read error";
 }

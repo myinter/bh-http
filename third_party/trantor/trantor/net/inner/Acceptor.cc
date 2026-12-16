@@ -62,40 +62,56 @@ void Acceptor::listen()
 
 void Acceptor::readCallback()
 {
-    InetAddress peer;
-    int newsock = sock_.accept(&peer);
-    if (newsock >= 0)
+    // 每次可读事件最多接受 kMaxAcceptPerTurn 个连接，避免突发建连长时间占用事件循环。
+    // 达到预算后剩余已完成握手的连接仍处于可读状态，
+    // 水平触发的 kqueue/epoll 会在下一轮 poll 继续唤醒监听 fd。
+    static constexpr int kMaxAcceptPerTurn = 64;
+    for (int accepted = 0; accepted < kMaxAcceptPerTurn; ++accepted)
     {
-        if (afterAcceptSetSockOptCallback_)
-            afterAcceptSetSockOptCallback_(newsock);
-        if (newConnectionCallback_)
+        InetAddress peer;
+        int newsock = sock_.accept(&peer);
+        if (newsock >= 0)
         {
-            newConnectionCallback_(newsock, peer);
-        }
-        else
-        {
+            if (afterAcceptSetSockOptCallback_)
+                afterAcceptSetSockOptCallback_(newsock);
+            if (newConnectionCallback_)
+            {
+                newConnectionCallback_(newsock, peer);
+            }
+            else
+            {
 #ifndef _WIN32
-            ::close(newsock);
+                ::close(newsock);
 #else
-            closesocket(newsock);
+                closesocket(newsock);
 #endif
+            }
+            continue;
         }
-    }
-    else
-    {
-        LOG_SYSERR << "Acceptor::readCallback";
-// Read the section named "The special problem of
-// accept()ing when you can't" in libev's doc.
-// By Marc Lehmann, author of libev.
-/// errno is thread safe
+
 #ifndef _WIN32
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        {
+            // 监听队列已经取空，这是最常见的情况。
+            return;
+        }
+        if (errno == EINTR)
+        {
+            continue;
+        }
         if (errno == EMFILE)
         {
+            // 延续原逻辑：先关掉占位的 /dev/null，再接受并立即关闭一个连接，
+            // 给上层留出 fd 名额后重新占用 /dev/null，然后返回等待下一轮事件。
             ::close(idleFd_);
             idleFd_ = sock_.accept(&peer);
-            ::close(idleFd_);
+            if (idleFd_ >= 0)
+                ::close(idleFd_);
             idleFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            return;
         }
 #endif
+        LOG_SYSERR << "Acceptor::readCallback";
+        return;
     }
 }

@@ -24,6 +24,7 @@
 #endif
 #include <errno.h>
 #include <assert.h>
+#include <limits>
 
 using namespace trantor;
 namespace trantor
@@ -183,29 +184,39 @@ void MsgBuffer::retrieveAll()
     }
     tail_ = head_ = buffer_.empty() ? 0 : kBufferOffset;
 }
-ssize_t MsgBuffer::readFd(int fd, int *retErrno)
+ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t maxBytes)
 {
-    char extBuffer[8192];
-    struct iovec vec[2];
-    size_t writable = writableBytes();
+    // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
+    // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
+    // 在剩余预算内预留 kMinReadSize，连接读缓冲的初始容量与此保持一致，
+    // 普通大小的请求不会触发扩容；超过 retain 阈值的缓冲会在 retrieveAll 时回收到池中。
+    static constexpr size_t kMinReadSize = 16 * 1024;
+    if (maxBytes == 0)
+    {
+        if (offeredBytes)
+            *offeredBytes = 0;
+        return 0;
+    }
+    ensureWritableBytes(std::min(kMinReadSize, maxBytes));
+    const size_t writable = std::min(writableBytes(), maxBytes);
+    // iovec 长度字段在部分平台是 int，这里做上界裁剪，避免超大缓冲区截断。
+    const size_t requested =
+        std::min(writable, static_cast<size_t>(std::numeric_limits<int>::max()));
+    if (offeredBytes != nullptr)
+    {
+        *offeredBytes = requested;
+    }
+    struct iovec vec[1];
     vec[0].iov_base = begin() + tail_;
-    vec[0].iov_len = static_cast<int>(writable);
-    vec[1].iov_base = extBuffer;
-    vec[1].iov_len = sizeof(extBuffer);
-    const int iovcnt = (writable < sizeof extBuffer) ? 2 : 1;
-    ssize_t n = ::readv(fd, vec, iovcnt);
+    vec[0].iov_len = static_cast<int>(requested);
+    ssize_t n = ::readv(fd, vec, 1);
     if (n < 0)
     {
         *retErrno = errno;
     }
-    else if (static_cast<size_t>(n) <= writable)
-    {
-        tail_ += n;
-    }
     else
     {
-        tail_ = buffer_.size();
-        append(extBuffer, n - writable);
+        tail_ += static_cast<size_t>(n);
     }
     return n;
 }

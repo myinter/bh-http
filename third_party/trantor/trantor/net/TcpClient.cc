@@ -152,7 +152,6 @@ void TcpClient::newConnection(int sockfd)
 {
     loop_->assertInLoopThread();
     InetAddress peerAddr(Socket::getPeerAddr(sockfd));
-    InetAddress localAddr(Socket::getLocalAddr(sockfd));
     // TODO poll with zero timeout to double confirm the new connection
     // TODO use make_shared if necessary
     TcpConnectionPtr conn;
@@ -161,14 +160,11 @@ void TcpClient::newConnection(int sockfd)
     {
         assert(sslContextPtr_);
         conn = make_segmented_shared<TcpConnectionImpl>(
-            loop_, sockfd, localAddr, peerAddr, tlsPolicyPtr_, sslContextPtr_);
+            loop_, sockfd, peerAddr, tlsPolicyPtr_, sslContextPtr_);
     }
     else
     {
-        conn = make_segmented_shared<TcpConnectionImpl>(loop_,
-                                                   sockfd,
-                                                   localAddr,
-                                                   peerAddr);
+        conn = make_segmented_shared<TcpConnectionImpl>(loop_, sockfd, peerAddr);
     }
     conn->setConnectionCallback(connectionCallback_);
     conn->setRecvMsgCallback(messageCallback_);

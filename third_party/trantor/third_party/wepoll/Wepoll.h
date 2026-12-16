@@ -111,7 +111,7 @@ extern "C"
                                  struct epoll_event* events,
                                  int maxevents,
                                  int timeout);
-    WEPOLL_EXPORT void epoll_post_signal(HANDLE ephnd, uint64_t event);
+    WEPOLL_EXPORT int epoll_post_signal(HANDLE ephnd, uint64_t event);
 
 #ifdef __cplusplus
 } /* extern "C" */

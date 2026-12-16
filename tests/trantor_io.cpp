@@ -1,0 +1,101 @@
+#include <trantor/net/inner/TcpConnectionImpl.h>
+#include <trantor/net/EventLoop.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstdlib>
+#include <cstdint>
+#include <stdexcept>
+
+namespace {
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+int connectLoopbackTcp(std::uint16_t port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "socket failed");
+    timeval tv{};
+    tv.tv_sec = 3;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void testTrantorIoLimits() {
+    constexpr size_t budget = 65536;
+    char path[] = "/tmp/bh-trantor-XXXXXX";
+    int file = mkstemp(path);
+    require(file >= 0, "temporary file failed");
+    struct Cleanup {
+        int fd;
+        const char* name;
+        ~Cleanup() { close(fd); unlink(name); }
+    } cleanup{file, path};
+    require(ftruncate(file, 8 * budget) == 0, "file setup failed");
+    trantor::MsgBuffer buf(16384);
+    int error = 0;
+    for (int turn = 0; turn < 4; ++turn) {
+        size_t left = budget;
+        while (left) {
+            size_t offered = 0;
+            auto n = buf.readFd(file, &error, &offered, left);
+            require(n > 0 && size_t(n) == offered && offered <= left, "read exceeded budget");
+            left -= offered;
+        }
+    }
+
+    for (bool truncateFile : {false, true}) {
+        trantor::EventLoop loop;
+        int listener = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(addr);
+        require(bind(listener, reinterpret_cast<sockaddr*>(&addr), len) == 0 &&
+                listen(listener, 1) == 0 &&
+                getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
+                "listener setup failed");
+        int peer = connectLoopbackTcp(ntohs(addr.sin_port));
+        require(peer >= 0, "loopback connection failed");
+        int fd = accept(listener, nullptr, nullptr);
+        close(listener);
+        require(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0, "accept failed");
+        auto conn = std::make_shared<trantor::TcpConnectionImpl>(
+            &loop, fd, trantor::InetAddress());
+        int closes = 0;
+        conn->setCloseCallback([&](const auto&) { ++closes; loop.quit(); });
+        conn->connectEstablished();
+        if (truncateFile) {
+            conn->sendFile(path, 17, 6 * budget);
+            require(conn->bytesSent() > 0 && conn->bytesSent() <= budget,
+                    "sendfile exceeded initial budget");
+            require(ftruncate(file, 0) == 0, "truncate failed");
+        } else {
+            conn->shutdown();
+            require(shutdown(peer, SHUT_WR) == 0, "peer shutdown failed");
+        }
+        loop.runAfter(2.0, [&] { loop.quit(); });
+        loop.loop();
+        close(peer);
+        require(closes == 1, truncateFile ? "sendfile EOF stalled" : "shutdown EOF stalled");
+        conn->connectDestroyed();
+    }
+}
+}
+
+int main() {
+    testTrantorIoLimits();
+}

@@ -2448,11 +2448,11 @@ static inline SOCKET ws__ioctl_get_bsp_socket(SOCKET socket, DWORD ioctl)
         return INVALID_SOCKET;
 }
 
-void epoll_post_signal(HANDLE port_handle, uint64_t event)
+int epoll_post_signal(HANDLE port_handle, uint64_t event)
 {
     ULONG_PTR ev;
     ev = (ULONG_PTR)event;
-    PostQueuedCompletionStatus(port_handle, 1, ev, NULL);
+    return PostQueuedCompletionStatus(port_handle, 1, ev, NULL) != 0;
 }
 
 SOCKET ws_get_base_socket(SOCKET socket)

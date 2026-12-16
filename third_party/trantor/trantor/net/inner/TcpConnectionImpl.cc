@@ -21,9 +21,15 @@
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <limits>
+#include <mutex>
 #ifdef __linux__
 #include <sys/sendfile.h>
 #include <poll.h>
+#endif
+#ifdef __APPLE__
+#include <sys/types.h>
+#include <sys/socket.h>
 #endif
 #include <sys/types.h>
 #ifndef _WIN32
@@ -31,6 +37,11 @@
 #endif
 
 using namespace trantor;
+
+// 每轮事件循环中流式/文件节点最多发送的字节数，超过后把事件循环让给同一循环上的其它连接。
+// 原先该上限写在 sendNodeInLoop 内部，每个节点都会重新获得 64 KiB 预算；
+// 现在改为由调用方传入，在 writeCallback 中按回调累计，保证排队多个节点时总预算仍然有界。
+static constexpr size_t kMaxStreamBytesPerLoopTurn = 64 * 1024;
 
 #ifdef _WIN32
 // Winsock does not set errno, and WSAGetLastError() has different values than
@@ -70,24 +81,23 @@ static inline bool isEAGAIN()
 
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
-                                     const InetAddress &localAddr,
                                      const InetAddress &peerAddr,
                                      TLSPolicyPtr policy,
                                      SSLContextPtr ctx)
     : loop_(loop),
       ioChannelPtr_(new Channel(loop, socketfd)),
       socketPtr_(new Socket(socketfd)),
-      localAddr_(localAddr),
       peerAddr_(peerAddr)
 {
-    LOG_TRACE << "new connection:" << peerAddr.toIpPort() << "->"
-              << localAddr.toIpPort();
+    LOG_TRACE << "new connection:" << peerAddr.toIpPort();
     ioChannelPtr_->setReadCallback([this]() { readCallback(); });
     ioChannelPtr_->setWriteCallback([this]() { writeCallback(); });
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });
     ioChannelPtr_->setErrorCallback([this]() { handleError(); });
     socketPtr_->setKeepAlive(true);
-    name_ = localAddr.toIpPort() + "--" + peerAddr.toIpPort();
+    // HTTP/1.1 短响应、TLS 记录和 WebSocket 小帧经常需要多次 write；
+    // 默认关闭 Nagle，避免等待对端 ACK / delayed ACK 造成的延迟抖动。
+    socketPtr_->setTcpNoDelay(true);
 
     if (policy != nullptr)
     {
@@ -102,6 +112,16 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
         tlsProviderPtr_->setCloseCallback(onSslCloseAlert);
     }
 }
+const InetAddress &TcpConnectionImpl::localAddr() const
+{
+    // 本地地址只在真正被读取时通过 getsockname 解析一次。
+    // 大多数连接从不调用 localAddr()，延迟解析可以为每个新连接省下一次系统调用。
+    std::call_once(localAddrOnce_, [this]() {
+        localAddr_ = InetAddress(Socket::getLocalAddr(socketPtr_->fd()));
+    });
+    return localAddr_;
+}
+
 TcpConnectionImpl::~TcpConnectionImpl()
 {
     std::size_t readableTlsBytes = 0;
@@ -135,51 +155,81 @@ void TcpConnectionImpl::readCallback()
 {
     // LOG_TRACE<<"read Callback";
     loop_->assertInLoopThread();
-    int ret = 0;
+    // 单次事件循环最多读取 64 KiB，与发送侧的每轮预算保持一致，
+    // 防止持续有数据的连接独占事件循环，让同一循环上的其它连接有机会被处理。
+    static constexpr size_t kMaxReadBytesPerLoopTurn = 64 * 1024;
 
-    ssize_t n = readBuffer_.readFd(socketPtr_->fd(), &ret);
-    // LOG_TRACE<<"read "<<n<<" bytes from socket";
-    if (n == 0)
+    int ret = 0;
+    size_t totalRead = 0;
+    bool peerClosed = false;
+    bool closeOnError = false;
+
+    while (totalRead < kMaxReadBytesPerLoopTurn)
     {
-        // socket closed by peer
-        handleClose();
-    }
-    else if (n < 0)
-    {
-        if (errno == EPIPE || errno == ECONNRESET)
+        size_t offered = 0;
+        ssize_t n = readBuffer_.readFd(socketPtr_->fd(),
+                                       &ret,
+                                       &offered,
+                                       kMaxReadBytesPerLoopTurn - totalRead);
+        // LOG_TRACE<<"read "<<n<<" bytes from socket";
+        if (n == 0)
         {
+            // 对端关闭了写方向。若本轮已经读到数据，先派发数据再关闭连接。
+            peerClosed = true;
+            break;
+        }
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                LOG_TRACE << "EAGAIN, errno=" << errno
+                          << " fd=" << socketPtr_->fd();
+                break;
+            }
+            if (errno == EPIPE || errno == ECONNRESET)
+            {
 #ifdef _WIN32
-            LOG_TRACE << "WSAENOTCONN or WSAECONNRESET, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
+                LOG_TRACE << "WSAENOTCONN or WSAECONNRESET, errno=" << errno
+                          << " fd=" << socketPtr_->fd();
 #else
-            LOG_TRACE << "EPIPE or ECONNRESET, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
+                LOG_TRACE << "EPIPE or ECONNRESET, errno=" << errno
+                          << " fd=" << socketPtr_->fd();
 #endif
-            return;
-        }
+                // 保持原有行为：这类错误不在读回调中直接关闭连接，
+                // 本轮已经读到的数据仍交给上层处理。
+                break;
+            }
 #ifdef _WIN32
-        if (errno == WSAECONNABORTED)
-        {
-            LOG_TRACE << "WSAECONNABORTED, errno=" << errno;
-            handleClose();
-            return;
-        }
-#else
-        if (errno == EAGAIN)  // TODO: any others?
-        {
-            LOG_TRACE << "EAGAIN, errno=" << errno
-                      << " fd=" << socketPtr_->fd();
-            return;
-        }
+            if (errno == WSAECONNABORTED)
+            {
+                LOG_TRACE << "WSAECONNABORTED, errno=" << errno;
+            }
+            else
 #endif
-        LOG_SYSERR << "read socket error";
-        handleClose();
-        return;
+            {
+                LOG_SYSERR << "read socket error";
+            }
+            closeOnError = true;
+            break;
+        }
+        totalRead += static_cast<size_t>(n);
+        // 没有读满本次提供的空间，说明内核当前已没有立即可读的数据；
+        // 直接结束本轮，省掉对小请求再探测一次 EAGAIN 的多余系统调用。
+        // 若之后还有数据到达，水平触发的 kqueue/epoll 会再次唤醒本连接。
+        if (static_cast<size_t>(n) < offered)
+        {
+            break;
+        }
     }
-    extendLife();
-    if (n > 0)
+
+    if (totalRead > 0)
     {
-        bytesReceived_ += n;
+        extendLife();
+        bytesReceived_ += totalRead;
         if (tlsProviderPtr_)
         {
             tlsProviderPtr_->recvData(&readBuffer_);
@@ -194,6 +244,12 @@ void TcpConnectionImpl::readCallback()
         {
             recvMsgCallback_(shared_from_this(), &readBuffer_);
         }
+    }
+
+    // 关闭路径放在数据派发之后，并检查当前状态，避免上层回调已经主动关闭连接时重复触发关闭回调。
+    if ((peerClosed || closeOnError) && status_ != ConnStatus::Disconnected)
+    {
+        handleClose();
     }
 }
 void TcpConnectionImpl::extendLife()
@@ -233,6 +289,12 @@ void TcpConnectionImpl::writeCallback()
                 return;
             }
         }
+        // 每轮事件循环为流式/文件节点共享 64 KiB 发送预算：
+        // 预算按整个回调累计，而不是在每次 sendNodeInLoop 调用里重新开始，
+        // 避免队列里多个节点叠加后绕过单连接限流。
+        // 内存响应节点的数据已经全部就绪，直接写入内核缓冲区即可，不受此预算限制，
+        // 这样大体积已编码响应不会被拆成多次事件循环往返。
+        size_t streamBytesLeft = kMaxStreamBytesPerLoopTurn;
         while (!writeBufferList_.empty())
         {
             auto &nodePtr = writeBufferList_.front();
@@ -252,8 +314,24 @@ void TcpConnectionImpl::writeCallback()
             }
             else
             {
+                const bool limited = nodePtr->isStream() || nodePtr->isFile();
+                if (limited && streamBytesLeft == 0)
+                {
+                    // 本轮预算已用完：保持可写事件，下一轮事件循环再继续。
+                    if (!ioChannelPtr_->isWriting())
+                        ioChannelPtr_->enableWriting();
+                    return;
+                }
+                const size_t nodeBudget =
+                    limited ? streamBytesLeft : std::numeric_limits<size_t>::max();
                 // continue sending
-                auto n = sendNodeInLoop(nodePtr);
+                auto n = sendNodeInLoop(nodePtr, nodeBudget);
+                if (limited && n > 0)
+                {
+                    const auto sent = static_cast<size_t>(n);
+                    streamBytesLeft =
+                        sent >= streamBytesLeft ? 0 : streamBytesLeft - sent;
+                }
                 if (nodePtr->remainingBytes() > 0 || n < 0)
                     return;
             }
@@ -294,7 +372,9 @@ void TcpConnectionImpl::connectEstablished()
     loop_->runInLoop([thisPtr]() {
         LOG_TRACE << "connectEstablished";
         assert(thisPtr->status_ == ConnStatus::Connecting);
-        thisPtr->ioChannelPtr_->tie(thisPtr);
+        // TcpServer / TcpClient 会在连接关闭后把 connectDestroyed() 投递回连接所属循环，
+        // 并由投递任务持续持有连接引用直到当前事件轮次结束，因此事件分发期间对象必定存活，
+        // 不再需要在每个就绪事件里 weak_ptr::lock() 维护一次原子引用计数。
         thisPtr->ioChannelPtr_->enableReading();
         thisPtr->status_ = ConnStatus::Connected;
 
@@ -337,12 +417,14 @@ void TcpConnectionImpl::handleError()
 #endif
         err == ECONNRESET)
     {
-        LOG_TRACE << "[" << name_ << "] - SO_ERROR = " << err << " "
+        LOG_TRACE << "[" << localAddr().toIpPort() << "--"
+                  << peerAddr_.toIpPort() << "] - SO_ERROR = " << err << " "
                   << strerror_tl(err);
     }
     else
     {
-        LOG_ERROR << "[" << name_ << "] - SO_ERROR = " << err << " "
+        LOG_ERROR << "[" << localAddr().toIpPort() << "--"
+                  << peerAddr_.toIpPort() << "] - SO_ERROR = " << err << " "
                   << strerror_tl(err);
     }
 }
@@ -664,7 +746,10 @@ void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
         pendingTlsWriteBufferList_.push_back(std::move(node));
         return;
     }
-    if (writeBufferList_.empty() && sendNodeInLoop(node) < 0)
+    const bool limitedNode = node->isStream() || node->isFile();
+    const size_t directBudget =
+        limitedNode ? kMaxStreamBytesPerLoopTurn : std::numeric_limits<size_t>::max();
+    if (writeBufferList_.empty() && sendNodeInLoop(node, directBudget) < 0)
         return;
     if (node->remainingBytes() > 0)
     {
@@ -690,7 +775,7 @@ void TcpConnectionImpl::sendStream(
         }
         if (writeBufferList_.empty())
         {
-            auto n = sendNodeInLoop(node);
+            auto n = sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
             if (node->remainingBytes() > 0 && n >= 0)
                 writeBufferList_.push_back(std::move(node));
             return;
@@ -712,7 +797,7 @@ void TcpConnectionImpl::sendStream(
             }
             if (thisPtr->writeBufferList_.empty())
             {
-                auto n = thisPtr->sendNodeInLoop(node);
+                auto n = thisPtr->sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
                 if (node->remainingBytes() > 0 && n >= 0)
                     thisPtr->writeBufferList_.push_back(std::move(node));
             }
@@ -724,38 +809,43 @@ void TcpConnectionImpl::sendStream(
     }
 }
 
-// Most bytes one stream node may write before handing the event loop back to
-// its other connections. The stall a co-located connection sees is linear in
-// this value, while throughput is flat for anything above a single chunk, so
-// it is kept small: four of StreamBufferNode's 16KB chunks, which measured at
-// roughly a millisecond per turn.
-static constexpr ssize_t kMaxStreamBytesPerLoopTurn = 64 * 1024;
-
-ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
+ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
+                                          size_t budgetLimit)
 {
     loop_->assertInLoopThread();
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (nodePtr->isFile() && !tlsProviderPtr_)
     {
         static const long long kMaxSendBytes = 0x7ffff000;
-        LOG_TRACE << "send file in loop using linux kernel sendfile()";
+        LOG_TRACE << "send file in loop using kernel sendfile()";
         auto toSend = nodePtr->remainingBytes();
         if (toSend <= 0)
         {
             LOG_ERROR << "0 or negative bytes to send";
             return -1;
         }
-        ssize_t bytesSent;
+        // 先限制在内核上限内，再转换为 size_t，避免大文件在 32 位平台截断。
+        const auto chunk = std::min(
+            static_cast<size_t>(std::min(toSend, kMaxSendBytes)), budgetLimit);
+        if (chunk == 0)
+        {
+            if (!ioChannelPtr_->isWriting())
+                ioChannelPtr_->enableWriting();
+            return 0;
+        }
+        ssize_t bytesSent = 0;
+#ifdef __linux__
+        // Linux 的 sendfile 在传入 offset=nullptr 时会使用并推进文件描述符自身的偏移量。
         do
         {
             bytesSent = sendfile(socketPtr_->fd(),
                                  nodePtr->getFd(),
                                  nullptr,
-                                 static_cast<size_t>(std::min(toSend, kMaxSendBytes)));
+                                 static_cast<size_t>(chunk));
         } while (bytesSent < 0 && errno == EINTR);
         if (bytesSent > 0)
         {
-            nodePtr->retrieve(bytesSent);
+            nodePtr->retrieve(static_cast<size_t>(bytesSent));
             bytesSent_ += bytesSent;
         }
         else if (bytesSent < 0 && isEAGAIN())
@@ -768,8 +858,54 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             forceClose();
             return -1;
         }
+#else
+        // macOS 的 sendfile 按值接收 offset，并由 len 参数返回实际发送字节数；
+        // 非阻塞套接字发送缓冲区不足时返回 -1 且 errno 为 EAGAIN，同时 len 给出已发送部分。
+        off_t sentLen = static_cast<off_t>(chunk);
+        int rc = 0;
+        do
+        {
+            sentLen = static_cast<off_t>(chunk);
+            rc = ::sendfile(nodePtr->getFd(),
+                            socketPtr_->fd(),
+                            static_cast<off_t>(nodePtr->getOffset()),
+                            &sentLen,
+                            nullptr,
+                            0);
+        } while (rc < 0 && errno == EINTR && sentLen == 0);
+        // 成功但没有进展表示文件提前结束。EAGAIN 零进展仍需等待可写。
+        if (rc == 0 && sentLen == 0)
+        {
+            forceClose();
+            return -1;
+        }
+        if (rc == 0 ||
+            (rc < 0 &&
+             (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)))
+        {
+            bytesSent = static_cast<ssize_t>(sentLen);
+        }
+        else
+        {
+            // 出错前可能已经发出了一部分数据，先记账再按原有策略关闭连接。
+            if (sentLen > 0)
+            {
+                nodePtr->retrieve(static_cast<size_t>(sentLen));
+                bytesSent_ += static_cast<size_t>(sentLen);
+            }
+            forceClose();
+            return -1;
+        }
+        if (bytesSent > 0)
+        {
+            nodePtr->retrieve(static_cast<size_t>(bytesSent));
+            bytesSent_ += bytesSent;
+        }
+#endif
         extendLife();
-        if (bytesSent < toSend)
+        // 文件节点还可能有剩余数据时保持可写通知，下一轮事件循环继续发送。
+        // 这里按剩余量判断，避免超过单次 sendfile 长度上限的文件漏开可写事件。
+        if (nodePtr->remainingBytes() > 0)
         {
             LOG_TRACE << "bytesSent = " << bytesSent << " toSend = " << toSend;
             if (!ioChannelPtr_->isWriting())
@@ -786,14 +922,12 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
     ssize_t hasSent = 0;
     while ((nodePtr->remainingBytes() > 0))
     {
-        // A peer that drains as fast as the producer fills never makes write()
-        // return EAGAIN, and a short write is this loop's only other exit.
-        // Without a budget one stream can push a whole multi-gigabyte response
-        // without once returning to the event loop, and every other connection
-        // sharing that loop is served nothing until it finishes. Yield instead:
-        // the channel is level triggered, so handleWrite() resumes this node on
-        // the next poll, after whatever else was ready has been served.
-        if (hasSent >= kMaxStreamBytesPerLoopTurn)
+        // 对端消费速度与生产者一样快时 write() 不会返回 EAGAIN，短写是唯一的其它退出条件。
+        // 因此由调用方传入本轮预算：流式节点达到预算后立即让出事件循环，
+        // 通道是水平触发的，下一轮 poll 会在处理完其它就绪连接后继续发送本节点。
+        // 内存响应节点传入 size_t 最大值，表示不设人为上限，交由内核发送缓冲区决定。
+        const size_t sentSoFar = static_cast<size_t>(hasSent);
+        if (sentSoFar >= budgetLimit)
         {
             if (!ioChannelPtr_->isWriting())
                 ioChannelPtr_->enableWriting();
@@ -806,7 +940,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr)
             nodePtr->done();
             break;
         }
-        const auto budget = static_cast<std::size_t>(kMaxStreamBytesPerLoopTurn - hasSent);
+        const size_t budget = budgetLimit - sentSoFar;
         len = std::min(len, budget);
         ssize_t nWritten;
 #ifndef _WIN32
@@ -1144,7 +1278,7 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
             else if (thisPtr->writeBufferList_.empty() &&
                      node->remainingBytes() > 0)
             {
-                auto n = thisPtr->sendNodeInLoop(node);
+                auto n = thisPtr->sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
                 if (n >= 0 && (node->remainingBytes() > 0 || node->available()))
                     thisPtr->writeBufferList_.push_back(std::move(node));
             }

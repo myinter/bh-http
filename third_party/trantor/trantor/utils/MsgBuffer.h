@@ -274,10 +274,15 @@ class TRANTOR_EXPORT MsgBuffer
      *
      * @param fd The file descriptor. It is usually a socket.
      * @param retErrno The error code when reading.
+     * @param maxBytes Upper bound for this read. Zero skips the read.
+     * @param offeredBytes Optional output: number of bytes requested by this
+     * read. When fewer bytes were returned, the caller can stop reading for
+     * this event-loop turn without probing EAGAIN.
      * @return ssize_t The number of bytes read from the file descriptor. -1 is
      * returned when an error occurs.
      */
-    ssize_t readFd(int fd, int *retErrno);
+    ssize_t readFd(int fd, int *retErrno, size_t *offeredBytes = nullptr,
+                   size_t maxBytes = static_cast<size_t>(-1));
 
     /**
      * @brief Remove the data before a certain position from the buffer.

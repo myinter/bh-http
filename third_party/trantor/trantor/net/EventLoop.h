@@ -311,6 +311,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::unique_ptr<TimerQueue> timerQueue_;
     MpscQueue<Func> funcsOnQuit_;
     bool callingFuncs_{false};
+    // 记录是否已经向唤醒 fd 写入过一次通知。
+    // 多个生产者在事件循环尚未读取该通知时共享同一次唤醒，避免每次 queueInLoop 都触发一次 write 系统调用。
+    std::atomic<bool> wakeupPending_{false};
 #ifdef __linux__
     int wakeupFd_;
     std::unique_ptr<Channel> wakeupChannelPtr_;

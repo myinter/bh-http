@@ -55,6 +55,13 @@ class BufferNode : public NonCopyable
         LOG_FATAL << "Not a file buffer node";
         return -1;
     }
+    // 文件节点当前待发送部分在文件中的起始偏移量。
+    // 供不支持自动推进文件描述符偏移的 sendfile 实现（如 macOS）使用。
+    virtual long long getOffset() const
+    {
+        LOG_FATAL << "Not a file buffer node";
+        return 0;
+    }
     virtual bool available() const
     {
         return true;
