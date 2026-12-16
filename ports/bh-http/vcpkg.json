@@ -1,6 +1,6 @@
 {
   "name": "bh-http",
-  "version-semver": "0.1.10",
+  "version-semver": "0.1.11",
   "description": "Lightweight high-performance C++20 HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and Raw TCP/UDP server framework with built-in CPU-pinned coroutine pool.",
   "homepage": "https://github.com/myinter/bh-http",
   "license": "MIT",
