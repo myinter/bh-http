@@ -1,7 +1,7 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/bh-http.git"
-    REF "89cc36d5d65bf5a40d295c1277cf448d260184f8"
+    REF "d6f51c94b543a9718adf44ffd0197944018f7f67"
     HEAD_REF main
 )
 
