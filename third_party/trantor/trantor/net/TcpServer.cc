@@ -15,6 +15,7 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/net/TcpServer.h>
 #include <trantor/utils/Logger.h>
+#include <trantor/utils/SmartSync.h>
 #include <functional>
 #include <vector>
 #include "Acceptor.h"
@@ -160,9 +161,8 @@ void TcpServer::stop()
     }
     else
     {
-        std::promise<void> pro;
-        auto f = pro.get_future();
-        loop_->queueInLoop([this, &pro]() {
+        sync::Event done;
+        loop_->queueInLoop([this, &done]() {
             acceptorPtr_.reset();
             std::vector<TcpConnectionPtr> connPtrs;
             connPtrs.reserve(connSet_.size());
@@ -174,20 +174,19 @@ void TcpServer::stop()
             {
                 connection->forceClose();
             }
-            pro.set_value();
+            done.set();
         });
-        f.get();
+        done.wait();
     }
     loopPoolPtr_.reset();
     for (auto &iter : timingWheelMap_)
     {
-        std::promise<void> pro;
-        auto f = pro.get_future();
-        iter.second->getLoop()->runInLoop([&iter, &pro]() mutable {
+        sync::Event done;
+        iter.second->getLoop()->runInLoop([&iter, &done]() mutable {
             iter.second.reset();
-            pro.set_value();
+            done.set();
         });
-        f.get();
+        done.wait();
     }
 }
 void TcpServer::handleCloseInLoop(const TcpConnectionPtr &connectionPtr)

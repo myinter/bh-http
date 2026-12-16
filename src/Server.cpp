@@ -325,7 +325,27 @@ struct Server::Impl {
     trantor::EventLoop* mainLoop = nullptr;
     std::shared_ptr<trantor::EventLoopThreadPool> ioLoopPool;
     std::unique_ptr<bh_net::CoroutinePool> pool;
+    std::unique_ptr<bh_net::CoroutinePool> httpPool;
+    std::unique_ptr<bh_net::CoroutinePool> wsPool;
+    std::unique_ptr<bh_net::CoroutinePool> tcpPool;
+    std::unique_ptr<bh_net::CoroutinePool> udpPool;
     std::unique_ptr<trantor::TcpServer> httpServer;
+
+    bh_net::CoroutinePool& poolFor(ThreadRole role) noexcept {
+        if (role == ThreadRole::HttpWorker && httpPool) return *httpPool;
+        if (role == ThreadRole::WebSocketWorker && wsPool) return *wsPool;
+        if (role == ThreadRole::TcpWorker && tcpPool) return *tcpPool;
+        if (role == ThreadRole::UdpWorker && udpPool) return *udpPool;
+        return *pool;
+    }
+
+    void stopAllPools() noexcept {
+        if (httpPool) httpPool->stop();
+        if (wsPool) wsPool->stop();
+        if (tcpPool) tcpPool->stop();
+        if (udpPool) udpPool->stop();
+        if (pool) pool->stop();
+    }
 #ifdef BH_HTTP_ENABLE_H3
     std::shared_ptr<detail::QuicResources> quicResources;
     std::unique_ptr<Http3Server> h3;
@@ -367,7 +387,24 @@ Server::~Server() {
     if (impl_->controller.joinable()) impl_->controller.join();
 }
 
-void Server::ws(std::string path, WebSocketHandlers handlers) {
+void Server::ws(std::string path, WebSocketHandlers handlers, Dispatch dispatch) {
+    if (dispatch == Dispatch::Worker && handlers.onMessage) {
+        auto origMsg = std::move(handlers.onMessage);
+        auto* implPtr = impl_.get();
+        handlers.onMessage = [implPtr, origMsg = std::move(origMsg)](
+                                 const bh_net::ChannelPtr& ch, std::string_view payload, bool binary) {
+            PooledString copy(payload, BlockMemPool::global());
+            auto& targetPool = implPtr->poolFor(ThreadRole::WebSocketWorker);
+            if (!targetPool.dispatchTo(
+                ch->id(),
+                bh_net::makeTask([origMsg, ch, data = std::move(copy), binary]() {
+                    origMsg(ch, data.view(), binary);
+                }))) {
+                // A dropped stream message would leave the peer out of sync.
+                ch->close();
+            }
+        };
+    }
     impl_->wsRoutes[std::move(path)] = std::move(handlers);
 }
 
@@ -375,7 +412,25 @@ std::uint16_t Server::listenTcp(std::string host,
                                 std::uint16_t port,
                                 std::shared_ptr<bh_net::ICodec> codec,
                                 bh_net::TcpHandlers handlers,
-                                std::size_t ioThreads) {
+                                std::size_t ioThreads,
+                                Dispatch dispatch) {
+    if (dispatch == Dispatch::Worker && handlers.onPacket) {
+        auto origPacket = std::move(handlers.onPacket);
+        auto* implPtr = impl_.get();
+        handlers.onPacket = [implPtr, origPacket = std::move(origPacket)](
+                                const bh_net::ChannelPtr& ch, std::string_view payload) {
+            PooledString copy(payload, BlockMemPool::global());
+            auto& targetPool = implPtr->poolFor(ThreadRole::TcpWorker);
+            if (!targetPool.dispatchTo(
+                ch->id(),
+                bh_net::makeTask([origPacket, ch, data = std::move(copy)]() {
+                    origPacket(ch, data.view());
+                }))) {
+                // A dropped stream message would leave the peer out of sync.
+                ch->close();
+            }
+        };
+    }
     trantor::InetAddress addr(host, port, host.find(':') != std::string::npos);
     if (addr.isUnspecified()) throw std::invalid_argument("Invalid TCP bind address");
     auto endpoint = std::make_unique<bh_net::TcpEndpoint>(
@@ -394,7 +449,21 @@ std::uint16_t Server::listenTcp(std::string host,
 std::uint16_t Server::listenUdp(std::string host,
                                 std::uint16_t port,
                                 bh_net::UdpHandlers handlers,
-                                std::size_t maxDatagramBytes) {
+                                std::size_t maxDatagramBytes,
+                                Dispatch dispatch) {
+    if (dispatch == Dispatch::Worker && handlers.onDatagram) {
+        auto origDg = std::move(handlers.onDatagram);
+        auto* implPtr = impl_.get();
+        handlers.onDatagram = [implPtr, origDg = std::move(origDg)](
+                                  bh_net::UdpEndpoint& ep, const bh_net::UdpPeer& peer, std::string_view payload) {
+            PooledString copy(payload, BlockMemPool::global());
+            auto& targetPool = implPtr->poolFor(ThreadRole::UdpWorker);
+            (void)targetPool.dispatch(
+                bh_net::makeTask([origDg, &ep, peer, data = std::move(copy)]() {
+                    origDg(ep, peer, data.view());
+                }));
+        };
+    }
     auto endpoint = std::make_unique<bh_net::UdpEndpoint>(
         impl_->mainLoop, std::move(host), port, std::move(handlers), maxDatagramBytes);
     endpoint->start();
@@ -447,16 +516,37 @@ void Server::start() {
     const unsigned ioThreads = config_.ioThreads == 0 ? cpus : config_.ioThreads;
 
     impl_->pool = std::make_unique<bh_net::CoroutinePool>(
-        workers, config_.coroutinesPerWorker, config_.pinThreadsToCpu, 0,
-        config_.threadAffinitySelector);
+        workers, std::max<std::size_t>(1, config_.coroutinesPerWorker), config_.pinThreadsToCpu, 0,
+        config_.threadAffinitySelector, ThreadRole::Worker);
+    if (config_.httpPool.threads > 0) {
+        impl_->httpPool = std::make_unique<bh_net::CoroutinePool>(
+            config_.httpPool.threads, std::max<std::size_t>(1, config_.httpPool.coroutinesPerThread),
+            config_.pinThreadsToCpu, 0, config_.threadAffinitySelector, ThreadRole::HttpWorker);
+    }
+    if (config_.wsPool.threads > 0) {
+        impl_->wsPool = std::make_unique<bh_net::CoroutinePool>(
+            config_.wsPool.threads, std::max<std::size_t>(1, config_.wsPool.coroutinesPerThread),
+            config_.pinThreadsToCpu, 0, config_.threadAffinitySelector, ThreadRole::WebSocketWorker);
+    }
+    if (config_.tcpPool.threads > 0) {
+        impl_->tcpPool = std::make_unique<bh_net::CoroutinePool>(
+            config_.tcpPool.threads, std::max<std::size_t>(1, config_.tcpPool.coroutinesPerThread),
+            config_.pinThreadsToCpu, 0, config_.threadAffinitySelector, ThreadRole::TcpWorker);
+    }
+    if (config_.udpPool.threads > 0) {
+        impl_->udpPool = std::make_unique<bh_net::CoroutinePool>(
+            config_.udpPool.threads, std::max<std::size_t>(1, config_.udpPool.coroutinesPerThread),
+            config_.pinThreadsToCpu, 0, config_.threadAffinitySelector, ThreadRole::UdpWorker);
+    }
 
-    if (config_.threadAffinitySelector) {
+    if (config_.threadAffinitySelector || config_.pinThreadsToCpu) {
         auto selector = config_.threadAffinitySelector;
         impl_->mainLoop->runInLoop([selector, cpus] {
             const auto& topo = multi_platforms::getCPUCoreInfos();
             ThreadAffinityInfo info{ThreadRole::MainAccept, 0, 1, cpus,
                                     bh_net::currentCpuId(), "MainAccept#0"};
-            const int targetCpu = selector(info, topo);
+            const int targetCpu = selector ? selector(info, topo)
+                                           : bh_net::defaultThreadAffinity(info, topo);
             if (targetCpu >= 0) {
                 multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
             }
@@ -466,7 +556,7 @@ void Server::start() {
     impl_->ioLoopPool = std::make_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
     impl_->ioLoopPool->start();
     auto ioLoops = impl_->ioLoopPool->getLoops();
-    if (config_.threadAffinitySelector) {
+    if (config_.threadAffinitySelector || config_.pinThreadsToCpu) {
         auto selector = config_.threadAffinitySelector;
         const unsigned totalIo = static_cast<unsigned>(ioLoops.size());
         for (std::size_t i = 0; i < ioLoops.size(); ++i) {
@@ -476,16 +566,12 @@ void Server::start() {
                 const auto& topo = multi_platforms::getCPUCoreInfos();
                 ThreadAffinityInfo info{ThreadRole::HttpIo, idx, totalIo, cpus,
                                         bh_net::currentCpuId(), label};
-                const int targetCpu = selector(info, topo);
+                const int targetCpu = selector ? selector(info, topo)
+                                               : bh_net::defaultThreadAffinity(info, topo);
                 if (targetCpu >= 0) {
                     multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
                 }
             });
-        }
-    } else if (config_.pinThreadsToCpu) {
-        for (std::size_t i = 0; i < ioLoops.size(); ++i) {
-            const unsigned cpu = static_cast<unsigned>(i % cpus);
-            ioLoops[i]->runInLoop([cpu] { multi_platforms::bindCurrentThreadToCPU(cpu); });
         }
     }
 
@@ -510,7 +596,7 @@ void Server::start() {
             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
             return;
         }
-        dispatchRequest(router_, *impl_->pool, config_.allowedOrigin,
+        dispatchRequest(router_, impl_->poolFor(ThreadRole::HttpWorker), config_.allowedOrigin,
                         std::move(req), std::move(stream));
     };
 #ifdef BH_HTTP_ENABLE_H3
@@ -649,6 +735,10 @@ void Server::stop() {
     }
     // Callbacks must return before the controller can join their loops.
     if (trantor::EventLoop::getEventLoopOfCurrentThread() ||
+        (impl_->httpPool && impl_->httpPool->onWorkerThread()) ||
+        (impl_->wsPool && impl_->wsPool->onWorkerThread()) ||
+        (impl_->tcpPool && impl_->tcpPool->onWorkerThread()) ||
+        (impl_->udpPool && impl_->udpPool->onWorkerThread()) ||
         (impl_->pool && impl_->pool->onWorkerThread()) ||
         std::this_thread::get_id() == impl_->controller.get_id()) return;
     impl_->stopFuture.wait();
@@ -669,7 +759,7 @@ void Server::drain() {
             return impl_->httpServer->stopAccepting();
         });
         barrier(); // finish dispatch before shutting the worker queues
-        impl_->pool->stop();
+        impl_->stopAllPools();
         barrier(); // publish all worker replies before checking transport buffers
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(config_.drainTimeoutMs);
@@ -706,8 +796,8 @@ void Server::drain() {
         barrier();
         onLoop(impl_->mainLoop, [] {}); // process connectionClosed
         barrier(); // process connectDestroyed before releasing I/O loops
-    } else if (impl_->pool) {
-        impl_->pool->stop();
+    } else {
+        impl_->stopAllPools();
     }
     for (auto& tcp : impl_->tcpEndpoints) tcp->stop();
     for (auto& udp : impl_->udpEndpoints) udp->stop();

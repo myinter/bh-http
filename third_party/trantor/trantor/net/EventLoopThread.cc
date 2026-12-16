@@ -23,9 +23,10 @@ using namespace trantor;
 EventLoopThread::EventLoopThread(const std::string &threadName)
     : loopThreadName_(threadName), thread_([this]() { loopFuncs(); })
 {
-    auto f = promiseForLoopPointer_.get_future();
+    loopPointerReady_.wait();
     // Convert shared_ptr to weak_ptr
-    loop_ = f.get();
+    loop_ = loopPointer_;
+    loopPointer_.reset();
 }
 
 EventLoopThread::~EventLoopThread()
@@ -59,19 +60,28 @@ void EventLoopThread::loopFuncs()
 #endif
     thread_local static std::shared_ptr<EventLoop> loop =
         make_segmented_shared<EventLoop>();
-    loop->queueInLoop([this]() { promiseForLoop_.set_value(1); });
-    promiseForLoopPointer_.set_value(loop);
-    auto f = promiseForRun_.get_future();
-    (void)f.get();
+    loop->queueInLoop([this]() { loopStarted_.set(); });
+    loopPointer_ = loop;
+    loopPointerReady_.set();
+    runRequested_.wait();
     loop->loop();
 }
 
 void EventLoopThread::run()
 {
-    std::call_once(once_, [this]() {
-        auto f = promiseForLoop_.get_future();
-        promiseForRun_.set_value(1);
-        // Make sure the event loop loops before returning.
-        (void)f.get();
-    });
+    bool signalRun = false;
+    {
+        SmartLock::Guard guard(runLock_);
+        if (!runSignaled_)
+        {
+            runSignaled_ = true;
+            signalRun = true;
+        }
+    }
+    if (signalRun)
+    {
+        runRequested_.set();
+    }
+    // Make sure the event loop loops before returning.
+    loopStarted_.wait();
 }

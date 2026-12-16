@@ -23,12 +23,23 @@ using ThreadRole = bh_net::ThreadRole;
 using ThreadAffinityInfo = bh_net::ThreadAffinityInfo;
 using ThreadAffinitySelector = bh_net::ThreadAffinitySelector;
 
+// Per-role CoroutinePool sizing: threads=0 falls back to the general workers pool.
+// 按协议角色独立配置的协程工作池：threads=0 时回退复用通用 workers 池；默认每线程 4 个协程。
+struct RolePoolConfig {
+    unsigned threads = 0;
+    std::size_t coroutinesPerThread = 4;
+};
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;
     unsigned ioThreads = 0;       // 0 -> matches available CPU count
     unsigned workers = 0;         // 0 -> matches available CPU count
-    std::size_t coroutinesPerWorker = 32;
+    std::size_t coroutinesPerWorker = 4;  // Default 4 coroutines per worker thread | 默认每线程 4 个协程
+    RolePoolConfig httpPool;      // Dedicated HTTP/1.1+2+3 worker pool | HTTP 专用工作池
+    RolePoolConfig wsPool;        // Dedicated WebSocket worker pool    | WebSocket 专用工作池
+    RolePoolConfig tcpPool;       // Dedicated Raw TCP worker pool      | Raw TCP 专用工作池
+    RolePoolConfig udpPool;       // Dedicated Raw UDP worker pool      | Raw UDP 专用工作池
     std::size_t maxBodyBytes = 2 * 1024 * 1024;
     std::size_t maxWsMessageBytes = 4 * 1024 * 1024;
     unsigned idleTimeoutSeconds = 30;
@@ -96,19 +107,21 @@ public:
     }
 
     // WebSocket route registration (RFC 6455, shares IMessageChannel with TCP).
-    void ws(std::string path, WebSocketHandlers handlers);
+    void ws(std::string path, WebSocketHandlers handlers, Dispatch dispatch = Dispatch::Inline);
 
     // Additional Raw TCP & Raw UDP listeners sharing the same Runtime / EventLoop / ConnectionHub.
     std::uint16_t listenTcp(std::string host,
                             std::uint16_t port,
                             std::shared_ptr<bh_net::ICodec> codec,
                             bh_net::TcpHandlers handlers,
-                            std::size_t ioThreads = 1);
+                            std::size_t ioThreads = 1,
+                            Dispatch dispatch = Dispatch::Inline);
 
     std::uint16_t listenUdp(std::string host,
                             std::uint16_t port,
                             bh_net::UdpHandlers handlers,
-                            std::size_t maxDatagramBytes = 65507);
+                            std::size_t maxDatagramBytes = 65507,
+                            Dispatch dispatch = Dispatch::Inline);
 
     // Timers hosted on the main EventLoop.
     void scheduleAfter(double delaySeconds, std::function<void()> task);

@@ -38,10 +38,29 @@ namespace bh_net {
 enum class ThreadRole : std::uint8_t {
     MainAccept = 0,  // Main event loop (accept / timers / HTTP/3 QUIC) | 主事件循环（Accept / 定时器 / HTTP/3）
     HttpIo,          // HTTP/1.1, HTTP/2 & WebSocket I/O loop          | HTTP/1.1、HTTP/2 与 WebSocket I/O 线程
-    Worker,          // CoroutinePool business worker thread           | CoroutinePool 业务协程工作线程
+    Worker,          // General fallback CoroutinePool worker          | 通用兜底业务协程工作线程
+    HttpWorker,      // Dedicated HTTP/1.1+2+3 business worker         | HTTP 专用业务协程工作线程
+    WebSocketWorker, // Dedicated WebSocket business worker            | WebSocket 专用业务协程工作线程
+    TcpWorker,       // Dedicated Raw TCP business worker              | Raw TCP 专用业务协程工作线程
+    UdpWorker,       // Dedicated Raw UDP business worker              | Raw UDP 专用业务协程工作线程
     TcpIo,           // Raw TCP listener I/O loop                      | Raw TCP 独立监听 I/O 线程
     UdpIo            // Raw UDP listener I/O loop                      | Raw UDP 独立监听 I/O 线程
 };
+
+inline const char* threadRoleName(ThreadRole role) noexcept {
+    switch (role) {
+        case ThreadRole::MainAccept: return "MainAccept";
+        case ThreadRole::HttpIo: return "HttpIo";
+        case ThreadRole::Worker: return "Worker";
+        case ThreadRole::HttpWorker: return "HttpWorker";
+        case ThreadRole::WebSocketWorker: return "WebSocketWorker";
+        case ThreadRole::TcpWorker: return "TcpWorker";
+        case ThreadRole::UdpWorker: return "UdpWorker";
+        case ThreadRole::TcpIo: return "TcpIo";
+        case ThreadRole::UdpIo: return "UdpIo";
+    }
+    return "Worker";
+}
 
 // Reuse CPUCoreType & CPUCoreInfo directly from BHCppHPToolKit (PlatformThread.hpp).
 // 直接复用 BHCppHPToolKit 的 CPUCoreType 与 CPUCoreInfo（不再重复定义）。
@@ -61,6 +80,35 @@ struct ThreadAffinityInfo {
 // 返回 >= 0 表示将当前线程绑定到对应逻辑核心；返回 < 0 表示不绑核，交由操作系统自由调度。
 using ThreadAffinitySelector =
     std::function<int(const ThreadAffinityInfo& thread, std::span<const CPUCoreInfo> cpus)>;
+
+// Built-in default topology-aware CPU affinity policy used when pinThreadsToCpu=true and no custom selector is set.
+// 内置默认绑核策略（当 pinThreadsToCpu=true 且未指定自定义 threadAffinitySelector 时启用）：
+// - 优先将 I/O 与各协议 Worker 均匀分布到非超线程的 Big/Medium 物理核；
+// - MainAccept 优先放置到 Little 小核（无小核时均匀分布）。
+inline int defaultThreadAffinity(const ThreadAffinityInfo& info,
+                                 std::span<const CPUCoreInfo> cpus) noexcept {
+    if (cpus.empty()) return -1;
+    std::vector<unsigned> primaryCores;
+    std::vector<unsigned> littleCores;
+    primaryCores.reserve(cpus.size());
+    for (const auto& c : cpus) {
+        if (c.type == CPUCoreType::HyperThread) continue;
+        if (c.type == CPUCoreType::Little) {
+            littleCores.push_back(c.index);
+        } else {
+            primaryCores.push_back(c.index);
+        }
+    }
+    if (info.role == ThreadRole::MainAccept && !littleCores.empty()) {
+        return static_cast<int>(littleCores[0]);
+    }
+    const auto& pool = !primaryCores.empty() ? primaryCores : littleCores;
+    if (pool.empty()) {
+        return static_cast<int>(cpus[info.roleIndex % cpus.size()].index);
+    }
+    const unsigned roleOffset = static_cast<unsigned>(info.role);
+    return static_cast<int>(pool[(roleOffset + info.roleIndex) % pool.size()]);
+}
 
 inline int currentCpuId() noexcept {
 #if defined(__linux__)
@@ -114,21 +162,30 @@ class EventLoop {
 public:
     EventLoop(unsigned cpu, std::size_t maxPending = 4096, bool pinToCpu = true,
               ThreadAffinitySelector selector = nullptr,
-              unsigned roleIndex = 0, unsigned roleTotal = 1, unsigned totalCpus = 1)
+              unsigned roleIndex = 0, unsigned roleTotal = 1, unsigned totalCpus = 1,
+              ThreadRole role = ThreadRole::Worker)
         : maxPending_(maxPending),
           queue_(BlockMemPool::global(), maxPending),
-          worker_([this, cpu, pinToCpu, selector = std::move(selector), roleIndex, roleTotal, totalCpus] {
+          worker_([this, cpu, pinToCpu, selector = std::move(selector), roleIndex, roleTotal, totalCpus, role] {
+              const auto& topo = multi_platforms::getCPUCoreInfos();
               if (selector) {
-                  const std::string label = "Worker#" + std::to_string(roleIndex);
-                  const auto& topo = multi_platforms::getCPUCoreInfos();
-                  ThreadAffinityInfo info{ThreadRole::Worker, roleIndex, roleTotal, totalCpus,
+                  const std::string label = std::string(threadRoleName(role)) + "#" + std::to_string(roleIndex);
+                  ThreadAffinityInfo info{role, roleIndex, roleTotal, totalCpus,
                                           currentCpuId(), label};
                   const int targetCpu = selector(info, topo);
                   if (targetCpu >= 0) {
                       multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
                   }
               } else if (pinToCpu) {
-                  multi_platforms::bindCurrentThreadToCPU(cpu);
+                  const std::string label = std::string(threadRoleName(role)) + "#" + std::to_string(roleIndex);
+                  ThreadAffinityInfo info{role, roleIndex, roleTotal, totalCpus,
+                                          currentCpuId(), label};
+                  const int targetCpu = defaultThreadAffinity(info, topo);
+                  if (targetCpu >= 0) {
+                      multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+                  } else {
+                      multi_platforms::bindCurrentThreadToCPU(cpu);
+                  }
               }
               run();
           }) {}
@@ -301,17 +358,25 @@ inline Task makeTask(std::function<void()> job) {
 // Round-robin bounded coroutine worker pool with overload pre-check and CPU pinning.
 class CoroutinePool {
 public:
-    CoroutinePool(unsigned workerCount, std::size_t maxPending,
+    CoroutinePool(unsigned workerCount, std::size_t maxPending = 4,
                   bool pinToCpu = true, unsigned firstCpu = 0,
-                  ThreadAffinitySelector selector = nullptr) {
+                  ThreadAffinitySelector selector = nullptr,
+                  ThreadRole role = ThreadRole::Worker) {
         const unsigned count = std::max(1u, workerCount);
         const unsigned cpus = availableCpuCount();
         loops_.reserve(count);
         for (unsigned index = 0; index < count; ++index) {
             const unsigned cpu = (firstCpu + index) % cpus;
             loops_.push_back(std::make_unique<EventLoop>(
-                cpu, maxPending, pinToCpu, selector, index, count, cpus));
+                cpu, maxPending, pinToCpu, selector, index, count, cpus, role));
         }
+    }
+
+    // Dispatch to a deterministic worker shard (e.g. conn->id()) to preserve per-connection FIFO order.
+    // 按固定分片键（如连接 ID）派发到同一 Worker 线程，保证单连接消息严格 FIFO 保序。
+    bool dispatchTo(std::uint64_t shardKey, Task task) {
+        if (loops_.empty()) return false;
+        return loops_[static_cast<std::size_t>(shardKey % loops_.size())]->tryDispatch(task);
     }
 
     static unsigned availableCpuCount() noexcept {

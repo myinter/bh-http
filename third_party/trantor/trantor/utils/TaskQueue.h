@@ -15,8 +15,8 @@
 #pragma once
 
 #include "NonCopyable.h"
+#include <trantor/utils/SmartSync.h>
 #include <functional>
-#include <future>
 #include <string>
 namespace trantor
 {
@@ -43,13 +43,12 @@ class TaskQueue : public NonCopyable
      */
     void syncTaskInQueue(const std::function<void()> &task)
     {
-        std::promise<int> prom;
-        std::future<int> fut = prom.get_future();
+        sync::Event done;
         runTaskInQueue([&]() {
             task();
-            prom.set_value(1);
+            done.set();
         });
-        fut.get();
+        done.wait();
     };
     virtual ~TaskQueue()
     {

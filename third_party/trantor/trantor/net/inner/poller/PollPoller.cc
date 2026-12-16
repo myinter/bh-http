@@ -14,6 +14,7 @@
 #include "PollPoller.h"
 
 #include <trantor/utils/Logger.h>
+#include <trantor/utils/SmartSync.h>
 #include "trantor/net/Channel.h"
 
 #include <assert.h>
@@ -24,14 +25,25 @@ using namespace trantor;
 
 #include <errno.h>
 #include <poll.h>
-static std::once_flag warning_flag;
+static SmartLock warning_lock;
+static bool warning_logged = false;
 
 PollPoller::PollPoller(EventLoop* loop) : Poller(loop)
 {
-    std::call_once(warning_flag, []() {
+    bool should_warn = false;
+    {
+        SmartLock::Guard guard(warning_lock);
+        if (!warning_logged)
+        {
+            warning_logged = true;
+            should_warn = true;
+        }
+    }
+    if (should_warn)
+    {
         LOG_WARN << "Creating a PollPoller. This poller is slow and should "
                     "only be used when no other pollers are available";
-    });
+    }
 }
 
 PollPoller::~PollPoller()

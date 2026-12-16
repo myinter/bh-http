@@ -23,7 +23,6 @@
 #include <sstream>
 #include <memory>
 #include <queue>
-#include <semaphore>
 
 namespace trantor
 {
@@ -117,7 +116,7 @@ class TRANTOR_EXPORT AsyncFileLogger : NonCopyable
 
   protected:
     SmartLock mutex_;
-    std::binary_semaphore wake_{0};
+    AtomicSemaphore wake_{0};
     bool wakePending_{false};
     void signalWriter();  // Caller holds mutex_.
     StringPtr logBufferPtr_;

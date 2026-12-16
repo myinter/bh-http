@@ -16,10 +16,10 @@
 
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/NonCopyable.h>
+#include <trantor/utils/SmartSync.h>
 #include <trantor/exports.h>
 #include <thread>
 #include <memory>
-#include <future>
 
 namespace trantor
 {
@@ -59,13 +59,15 @@ class TRANTOR_EXPORT EventLoopThread : NonCopyable
   private:
     // With C++20, use std::atomic<std::shared_ptr<EventLoop>>
     std::weak_ptr<EventLoop> loop_;
+    std::shared_ptr<EventLoop> loopPointer_;
 
     std::string loopThreadName_;
     void loopFuncs();
-    std::promise<std::shared_ptr<EventLoop>> promiseForLoopPointer_;
-    std::promise<int> promiseForRun_;
-    std::promise<int> promiseForLoop_;
-    std::once_flag once_;
+    sync::Event loopPointerReady_;
+    sync::Event runRequested_;
+    sync::Event loopStarted_;
+    SmartLock runLock_;
+    bool runSignaled_{false};
     std::thread thread_;
 };
 
