@@ -304,6 +304,83 @@ cmake --build build --config Release
 ./build/demo
 ```
 
+### 通过 CMake 源码目录 / `FetchContent` 直接接入
+
+**Direct CMake Integration (`add_subdirectory` / `FetchContent`)**
+
+如果项目不使用 vcpkg overlay，也可以将 `bh-http` 作为子目录或通过 `FetchContent` 引入，按需开启协议选项并链接唯一目标 `bh::http`（需已安装 OpenSSL、BHCppHPToolKit，以及按需安装 yyjson / libnghttp2 / libngtcp2 / libnghttp3）。
+
+If you prefer not to use vcpkg overlay ports, include `bh-http` via `add_subdirectory` or `FetchContent`, toggle the desired feature options, and link against the single target `bh::http` (requires OpenSSL, BHCppHPToolKit, and optional yyjson / libnghttp2 / libngtcp2 / libnghttp3).
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(demo LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# 可选特性开关 / Optional feature flags
+set(BH_HTTP_ENABLE_JSON ON CACHE BOOL "" FORCE)   # Enable yyjson support | 启用 yyjson
+set(BH_HTTP_ENABLE_H2   OFF CACHE BOOL "" FORCE)  # Enable HTTP/2 (nghttp2) | 启用 HTTP/2
+set(BH_HTTP_ENABLE_H3   OFF CACHE BOOL "" FORCE)  # Enable HTTP/3 (ngtcp2+nghttp3+OpenSSL 3.5+) | 启用 HTTP/3
+
+# 方式 A：本地子目录（如 git submodule） / Option A: local subdirectory
+add_subdirectory(third_party/bh-http)
+
+# 方式 B：FetchContent 自动拉取 / Option B: FetchContent
+# include(FetchContent)
+# FetchContent_Declare(bh_http
+#   GIT_REPOSITORY https://github.com/myinter/bh-http.git
+#   GIT_TAG main
+#   GIT_SHALLOW TRUE
+# )
+# FetchContent_MakeAvailable(bh_http)
+
+add_executable(demo main.cpp)
+target_link_libraries(demo PRIVATE bh::http)
+```
+
+| CMake 选项 / Option | 默认值 / Default | 说明 / Description |
+| :--- | :---: | :--- |
+| `BH_HTTP_ENABLE_JSON` | `ON` | 启用 `yyjson` JSON 编解码 / Enable `yyjson` JSON support |
+| `BH_HTTP_ENABLE_H2` | `OFF` | 启用 HTTP/2（需 `libnghttp2 >= 1.61`）/ Enable HTTP/2 via `nghttp2` |
+| `BH_HTTP_ENABLE_H3` | `OFF` | 启用 HTTP/3 QUIC（需 OpenSSL 3.5+、`ngtcp2`、`nghttp3`）/ Enable HTTP/3 via QUIC |
+
+---
+
+## 按协议隔离的 Worker 协程池与 CPU 绑核（Per-Role Worker Pools & CPU Affinity）
+
+可为 **HTTP、WebSocket、Raw TCP、Raw UDP** 分别指定独立的 Worker 线程数与每线程协程数（默认每线程 **4 个协程**；`threads = 0` 时回退复用通用 `workers` 池），并通过 `ThreadAffinitySelector` 基于 `BHCppHPToolKit` 的 CPU 拓扑（`Big` / `Medium` / `Little` / `HyperThread`）精细绑核；未设置回调时自动启用框架内置的大小核默认绑核策略。
+
+Configure dedicated worker thread counts and per-thread coroutine budgets for **HTTP, WebSocket, Raw TCP, and Raw UDP** (default **4 coroutines per thread**; `threads = 0` falls back to the general `workers` pool). Use `ThreadAffinitySelector` with `BHCppHPToolKit`'s CPU topology (`Big` / `Medium` / `Little` / `HyperThread`) for custom core pinning, or omit it to use the built-in topology-aware default policy.
+
+```cpp
+bh_http::ServerConfig cfg;
+cfg.ioThreads = 2;
+cfg.workers = 2;
+cfg.coroutinesPerWorker = 4;  // Default 4 coroutines per thread | 默认每线程 4 个协程
+
+// Per-protocol dedicated worker pools: {threads, coroutinesPerThread}
+// 按协议隔离的专用工作池：{线程数, 每线程协程数}（WebSocket/TCP 按连接 ID 固定分片保序）
+cfg.httpPool = {2, 8};  // HttpWorker: 2 threads, 8 coroutines/thread
+cfg.wsPool   = {2, 4};  // WebSocketWorker: 2 threads, 4 coroutines/thread
+cfg.tcpPool  = {2, 4};  // TcpWorker: 2 threads, 4 coroutines/thread
+cfg.udpPool  = {1, 4};  // UdpWorker: 1 thread, 4 coroutines/thread
+
+// Optional custom CPU affinity selector (omit to use built-in default topology policy)
+// 可选自定义绑核回调（不设置则自动使用内置大小核默认绑核策略）
+cfg.threadAffinitySelector = [](const bh_http::ThreadAffinityInfo& info,
+                                std::span<const multi_platforms::CPUCoreInfo> cpus) -> int {
+    // Return >= 0 to pin to that logical CPU; return < 0 to let the OS schedule freely
+    // 返回 >= 0 绑定到指定逻辑核心；返回 < 0 交由操作系统调度
+    return bh_net::defaultThreadAffinity(info, cpus);
+};
+
+// Enable dedicated Worker dispatch for WebSocket / TCP / UDP (default is Dispatch::Inline)
+// 为 WebSocket / TCP / UDP 开启专用 Worker 池派发（默认为 Dispatch::Inline）
+server.ws("/ws/chat", std::move(wsHandlers), bh_http::Dispatch::Worker);
+server.listenTcp("0.0.0.0", 9001, codec, std::move(tcpHandlers), 1, bh_http::Dispatch::Worker);
+server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispatch::Worker);
+```
 
 ---
 
@@ -454,3 +531,20 @@ End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical 
 | **Rust Axum**（Tokio 2 线程 / Tokio 2T） | 67,627 req/s | 49.2 µs | 102.6 µs |
 | **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T） | 56,943 req/s | 48.7 µs | 111.2 µs |
 | **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T） | 49,894 req/s | 53.8 µs | 162.7 µs |
+
+---
+
+## Tips：生产构建优化（LTO & PGO）
+
+**Production Build Tips: LTO & PGO**
+
+在生产环境发布构建时，开发者可根据自身业务场景按需开启 **LTO（链接时优化）** 与 **PGO（基于剖析的优化）**，无需修改业务代码即可进一步压榨性能：
+
+For production releases, you may optionally enable **LTO (Link-Time Optimization)** and **PGO (Profile-Guided Optimization)** to extract additional throughput and lower tail latency without modifying application code:
+
+- **LTO（`-flto` / `-flto=thin`）**：打通 `bh::http`、内置 `trantor` 与业务代码之间的跨文件内联与死代码消除，通常带来 **+3% ~ 8%** 吞吐增益，几乎无维护成本。
+  - **LTO (`-flto` / `-flto=thin`)**: Enables cross-TU inlining and dead-code elimination across `bh::http`, embedded `trantor`, and application code, typically yielding **+3% to +8%** throughput at minimal cost.
+- **PGO（`-fprofile-generate` → 真实流量压测 → `-fprofile-use`）**：基于线上真实热点优化分支预测与指令缓存（I-Cache）布局，在路由匹配、协程调度与端到端长连接场景下通常可进一步带来 **+5% ~ 15%** 的吞吐提升及显著的 P99 延迟下降。
+  - **PGO (`-fprofile-generate` → real workload profiling → `-fprofile-use`)**: Guides branch layout and I-Cache locality using real traffic profiles, typically delivering an additional **+5% to +15%** throughput gain and lower P99 latency on routing, coroutine dispatch, and end-to-end Keep-Alive workloads.
+- **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；框架默认不强制开启 LTO/PGO，交由开发者在生产构建脚本中按需决策。
+  - Always collect PGO profiles using **production-representative traffic** (avoid mixing synthetic fallback paths that skew branch weights). LTO/PGO are intentionally left opt-in so developers can enable them in their own release pipelines.
