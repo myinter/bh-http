@@ -91,10 +91,13 @@ int Socket::accept(InetAddress *peeraddr)
 #else
     int connfd =
         static_cast<int>(::accept(sockFd_, (struct sockaddr *)&addr6, &size));
-    setNonBlockAndCloseOnExec(connfd);
 #endif
     if (connfd >= 0)
     {
+#ifndef __linux__
+        // accept 失败时保留原始错误，避免 fcntl(-1) 将 EAGAIN 覆盖为 EBADF。
+        setNonBlockAndCloseOnExec(connfd);
+#endif
         peeraddr->setSockAddrInet6(addr6);
     }
     return connfd;
