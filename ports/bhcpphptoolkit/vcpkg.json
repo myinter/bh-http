@@ -1,6 +1,6 @@
 {
   "name": "bhcpphptoolkit",
-  "version-semver": "0.2.10",
+  "version-semver": "0.2.11",
   "description": "A header-only high-performance C++ toolkit with pooled containers, segmented memory utilities, and lightweight synchronization primitives.",
   "homepage": "https://github.com/myinter/BHCppHPToolKit",
   "license": "MIT",
