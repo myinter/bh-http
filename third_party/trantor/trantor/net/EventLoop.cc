@@ -152,6 +152,10 @@ EventLoop::~EventLoop()
     close(wakeupFd_[0]);
     close(wakeupFd_[1]);
 #endif
+    if (t_loopInThisThread == this)
+    {
+        t_loopInThisThread = nullptr;
+    }
 }
 EventLoop *EventLoop::getEventLoopOfCurrentThread()
 {

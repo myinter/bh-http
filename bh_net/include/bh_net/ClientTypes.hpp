@@ -113,15 +113,12 @@ public:
     }
 
     bool await_suspend(std::coroutine_handle<> h) {
-        EventLoop* origin = EventLoop::current();
-        if (!state_->suspend(h, origin)) {
-            return false;
-        }
         if (starter_) {
             auto fn = std::move(starter_);
             fn(state_);
         }
-        return true;
+        EventLoop* origin = EventLoop::current();
+        return state_->suspend(h, origin);
     }
 
     ClientResult<T> await_resume() { return state_->takeResult(); }

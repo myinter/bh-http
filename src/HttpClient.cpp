@@ -243,7 +243,7 @@ struct ResponseParser {
                 sizeStr = trimSpaces(sizeStr);
                 std::size_t chunkSz = 0;
                 const auto res = std::from_chars(sizeStr.data(), sizeStr.data() + sizeStr.size(), chunkSz, 16);
-                if (res.ec != std::errc{}) {
+                if (res.ec != std::errc{} || res.ptr != sizeStr.data() + sizeStr.size()) {
                     state = State::Error;
                     return true;
                 }
@@ -254,7 +254,7 @@ struct ResponseParser {
                     state = State::Done;
                     return true;
                 }
-                if (bodyBuf.size() + chunkSz > maxBodyBytes) {
+                if (chunkSz > maxBodyBytes - bodyBuf.size()) {
                     state = State::Error;
                     return true;
                 }
@@ -628,9 +628,27 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
 #endif
                 pc->client->enableSSL(std::move(tls));
             }
+            auto detachClient = [](const std::shared_ptr<PooledConn>& conn) {
+                if (conn && conn->loop) {
+                    conn->loop->queueInLoop([conn]() {
+                        if (conn->client) {
+                            conn->client->setConnectionCallback({});
+                            conn->client->setConnectionErrorCallback({});
+                            conn->client->setMessageCallback({});
+                            conn->client.reset();
+                        }
+                    });
+                }
+            };
+            std::weak_ptr<Impl> weakSelf = self;
             pc->client->setConnectionCallback(
-                [self, pc, url, wire = std::move(wire), reqMethod, reqContentType, reqAuth, reqAccept,
+                [weakSelf, pc, detachClient, url, wire = std::move(wire), reqMethod, reqContentType, reqAuth, reqAccept,
                  effectiveTimeout, reqBodyCopy = std::move(reqBodyCopy)](const trantor::TcpConnectionPtr& c) mutable {
+                    auto self = weakSelf.lock();
+                    if (!self) {
+                        detachClient(pc);
+                        return;
+                    }
                     if (c->connected()) {
                         pc->conn = c;
                         if (!pc->activeState || pc->activeState->isCompleted()) return;
@@ -735,15 +753,18 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                     bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectionClosed));
                             }
                         }
+                        detachClient(pc);
                     }
                 });
-            pc->client->setConnectionErrorCallback([pc]() {
+            pc->client->setConnectionErrorCallback([pc, detachClient]() {
                 if (auto st = std::exchange(pc->activeState, nullptr)) {
                     st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectFailed));
                 }
+                detachClient(pc);
             });
-            pc->client->setMessageCallback([self, pc](const trantor::TcpConnectionPtr& c, trantor::MsgBuffer* buf) {
-                if (!buf) return;
+            pc->client->setMessageCallback([weakSelf, pc](const trantor::TcpConnectionPtr& c, trantor::MsgBuffer* buf) {
+                auto self = weakSelf.lock();
+                if (!self || !buf) return;
 #ifdef BH_HTTP_ENABLE_H2
                 if (pc->h2) {
                     const ssize_t consumed = nghttp2_session_mem_recv(
@@ -860,7 +881,13 @@ void HttpClient::close() {
     for (auto& [_, pc] : h2Copy) {
         if (pc && pc->loop) {
             pc->loop->runInLoop([pc]() {
-                if (pc->client) pc->client->disconnect();
+                if (pc->client) {
+                    pc->client->disconnect();
+                    pc->client->setConnectionCallback({});
+                    pc->client->setConnectionErrorCallback({});
+                    pc->client->setMessageCallback({});
+                    pc->client.reset();
+                }
             });
         }
     }
@@ -869,7 +896,13 @@ void HttpClient::close() {
         for (auto& pc : q) {
             if (pc && pc->loop) {
                 pc->loop->runInLoop([pc]() {
-                    if (pc->client) pc->client->disconnect();
+                    if (pc->client) {
+                        pc->client->disconnect();
+                        pc->client->setConnectionCallback({});
+                        pc->client->setConnectionErrorCallback({});
+                        pc->client->setMessageCallback({});
+                        pc->client.reset();
+                    }
                 });
             }
         }

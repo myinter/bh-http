@@ -68,12 +68,17 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
     while (buffer.readableBytes() >= 2) {
         const auto* data = reinterpret_cast<const unsigned char*>(buffer.peek());
         const bool fin = (data[0] & 0x80) != 0;
+        const std::uint8_t rsv = data[0] & 0x70;
         const std::uint8_t opcode = data[0] & 0x0f;
         const bool masked = (data[1] & 0x80) != 0;
         std::uint64_t payloadLen = data[1] & 0x7f;
 
-        // RFC 6455: client-to-server frames MUST be masked.
-        if (!masked) {
+        // RFC 6455: RSV bits must be 0 when no extensions are negotiated, and client frames MUST be masked.
+        if (rsv != 0 || !masked) {
+            return false;
+        }
+        // RFC 6455 §5.5: Control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+        if ((opcode & 0x08) != 0 && (!fin || payloadLen > 125)) {
             return false;
         }
 
@@ -84,6 +89,7 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
             offset += 2;
         } else if (payloadLen == 127) {
             if (buffer.readableBytes() < offset + 8) return true;
+            if ((data[offset] & 0x80) != 0) return false; // RFC 6455 §5.2: MSB must be 0
             payloadLen = 0;
             for (int i = 0; i < 8; ++i) {
                 payloadLen = (payloadLen << 8) | data[offset + i];
@@ -125,6 +131,7 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
             continue;
         }
         if (opcode == 0x1 || opcode == 0x2) {
+            if (fragmented_) return false; // RFC 6455 §5.4: interleaved data frames are invalid.
             if (fin) {
                 deliver(unmasked.view(), opcode == 0x2);
             } else {
@@ -183,8 +190,27 @@ void WebSocketConnection::sendFrame(std::uint8_t opcode, std::string_view payloa
 }
 
 void WebSocketConnection::send(std::shared_ptr<const PooledString> payload, bool binary) {
-    if (!payload) return;
-    sendFrame(binary ? 0x2 : 0x1, payload->view());
+    if (!payload || !conn_ || !conn_->connected()) return;
+    const std::size_t len = payload->size();
+    auto headerBuf = make_segmented_shared<trantor::MsgBuffer>(16);
+    char header[10];
+    std::size_t headerLen = 0;
+    header[headerLen++] = static_cast<char>(0x80 | (binary ? 0x2 : 0x1));
+    if (len <= 125) {
+        header[headerLen++] = static_cast<char>(len);
+    } else if (len <= 65535) {
+        header[headerLen++] = static_cast<char>(126);
+        header[headerLen++] = static_cast<char>((len >> 8) & 0xff);
+        header[headerLen++] = static_cast<char>(len & 0xff);
+    } else {
+        header[headerLen++] = static_cast<char>(127);
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            header[headerLen++] = static_cast<char>((static_cast<std::uint64_t>(len) >> shift) & 0xff);
+        }
+    }
+    headerBuf->append(header, headerLen);
+    const auto view = payload->view();
+    conn_->sendBuffers(std::move(headerBuf), std::move(payload), view);
 }
 
 void WebSocketConnection::send(std::string_view payload, bool binary) {

@@ -153,7 +153,7 @@ struct TcpEndpoint::Impl {
         server.setIoLoopNum(ioThreads);
         server.setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
             if (conn->connected()) {
-                auto ch = std::make_shared<TcpChannel>(
+                auto ch = make_segmented_shared<TcpChannel>(
                     nextTcpChannelId.fetch_add(1, std::memory_order_relaxed), conn, codec);
                 conn->setContext(ch);
                 if (handlers.onConnect) handlers.onConnect(ch);

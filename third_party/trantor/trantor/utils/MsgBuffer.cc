@@ -73,11 +73,14 @@ void MsgBuffer::ensureWritableBytes(size_t len)
         return;
     }
     // create new buffer
-    size_t newLen;
-    if ((buffer_.size() * 2) > (kBufferOffset + readableBytes() + len))
-        newLen = buffer_.size() * 2;
-    else
-        newLen = readableBytes() + len;
+    const size_t readable = readableBytes();
+    if (len > std::numeric_limits<size_t>::max() - kBufferOffset - readable)
+        throw std::bad_alloc();
+    const size_t required = readable + len;
+    const size_t doubled = buffer_.size() <= std::numeric_limits<size_t>::max() / 2
+                               ? buffer_.size() * 2
+                               : std::numeric_limits<size_t>::max();
+    const size_t newLen = doubled > kBufferOffset + required ? doubled : required;
     MsgBuffer newbuffer(newLen);
     newbuffer.initCap_ = initCap_;
     newbuffer.append(*this);
@@ -141,19 +144,22 @@ void MsgBuffer::addInFrontInt64(const uint64_t l)
 uint16_t MsgBuffer::peekInt16() const
 {
     assert(readableBytes() >= 2);
-    uint16_t rs = *(static_cast<const uint16_t *>((void *)peek()));
+    uint16_t rs = 0;
+    std::memcpy(&rs, peek(), sizeof(rs));
     return ntohs(rs);
 }
 uint32_t MsgBuffer::peekInt32() const
 {
     assert(readableBytes() >= 4);
-    uint32_t rl = *(static_cast<const uint32_t *>((void *)peek()));
+    uint32_t rl = 0;
+    std::memcpy(&rl, peek(), sizeof(rl));
     return ntohl(rl);
 }
 uint64_t MsgBuffer::peekInt64() const
 {
     assert(readableBytes() >= 8);
-    uint64_t rll = *(static_cast<const uint64_t *>((void *)peek()));
+    uint64_t rll = 0;
+    std::memcpy(&rll, peek(), sizeof(rll));
     return ntoh64(rll);
 }
 

@@ -67,15 +67,22 @@ const char* reasonPhrase(Status status) noexcept {
     return "OK";
 }
 
+bool hasHeaderControl(std::string_view sv) noexcept {
+    return sv.find_first_of("\r\n\0", 0, 3) != std::string_view::npos;
+}
+
 void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
                        Response&& res,
                        bool keepAlive,
+                       bool isHead,
                        std::string_view allowedOrigin,
                        std::string_view requestOrigin) {
     if (!conn || !conn->connected()) return;
 
-    const bool hasFile = !res.filePath().empty() && res.fileSize() > 0;
-    const std::size_t contentLength = hasFile ? res.fileSize() : res.body().size();
+    const bool noContent = res.status() == Status::NoContent;
+    const bool hasFile = !isHead && !noContent && !res.filePath().empty() && res.fileSize() > 0;
+    const std::size_t contentLength =
+        !res.filePath().empty() && res.fileSize() > 0 ? res.fileSize() : res.body().size();
 
     auto headerBuf = make_segmented_shared<trantor::MsgBuffer>(256);
     auto appendView = [&](std::string_view sv) {
@@ -91,24 +98,29 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
     appendUint(static_cast<std::uint16_t>(res.status()));
     appendView(" ");
     appendView(reasonPhrase(res.status()));
-    appendView("\r\nContent-Type: ");
-    appendView(res.contentType());
-    appendView("\r\nContent-Length: ");
-    appendUint(contentLength);
-    if (!res.cacheControl().empty()) {
+    if (!res.contentType().empty() && !hasHeaderControl(res.contentType())) {
+        appendView("\r\nContent-Type: ");
+        appendView(res.contentType());
+    }
+    if (!noContent) {
+        appendView("\r\nContent-Length: ");
+        appendUint(contentLength);
+    }
+    if (!res.cacheControl().empty() && !hasHeaderControl(res.cacheControl())) {
         appendView("\r\nCache-Control: ");
         appendView(res.cacheControl());
     }
-    if (!res.setCookieHeader().empty()) {
+    if (!res.setCookieHeader().empty() && !hasHeaderControl(res.setCookieHeader())) {
         appendView("\r\nSet-Cookie: ");
         appendView(res.setCookieHeader());
     }
-    if (!allowedOrigin.empty() && requestOrigin == allowedOrigin) {
+    if (!allowedOrigin.empty() && requestOrigin == allowedOrigin && !hasHeaderControl(allowedOrigin)) {
         appendView("\r\nAccess-Control-Allow-Origin: ");
         appendView(allowedOrigin);
         appendView("\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin");
     }
     for (const auto& [name, value] : res.extraHeaders()) {
+        if (name.empty() || hasHeaderControl(name.view()) || hasHeaderControl(value.view())) continue;
         appendView("\r\n");
         appendView(name.view());
         appendView(": ");
@@ -116,7 +128,9 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
     }
     appendView(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
 
-    if (hasFile) {
+    if (isHead || noContent) {
+        conn->send(headerBuf);
+    } else if (hasFile) {
         conn->send(headerBuf);
         PooledString filePathStr(res.filePath(), BlockMemPool::threadLocal());
         conn->sendFile(filePathStr.c_str(),
@@ -148,7 +162,8 @@ struct Http1Stream final : detail::CancellableStream, std::enable_shared_from_th
     std::atomic<bool> submitted{false};
     bool ready = false;
     bool keepAlive = true;
-    std::string origin;
+    bool isHead = false;
+    PooledString origin{BlockMemPool::global()};
     Response response;
     std::size_t reserved = 0;
 
@@ -170,6 +185,7 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
     std::shared_ptr<WebSocketConnection> ws;
     std::deque<std::shared_ptr<Http1Stream>> pending;
     std::string allowedOrigin, altSvc;
+    PooledString remoteIp{BlockMemPool::global()};
     std::atomic<std::size_t> remaining;
     std::uint64_t sequence = 0;
     bool closing = false;
@@ -181,12 +197,13 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
     }
 
     HttpStreamPtr open(const trantor::TcpConnectionPtr& conn, bool keepAlive,
-                       std::string_view origin = {}) {
+                       std::string_view origin = {}, bool isHead = false) {
         auto stream = make_segmented_shared<Http1Stream>();
         stream->context = weak_from_this();
         stream->connection = conn;
         stream->id = ++sequence;
         stream->keepAlive = keepAlive;
+        stream->isHead = isHead;
         stream->origin = origin;
         pending.push_back(stream);
         closing = !keepAlive;
@@ -201,9 +218,15 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
             pending.pop_front();
             remaining.fetch_add(slot->reserved);
             if (!altSvc.empty()) slot->response.addHeader("Alt-Svc", altSvc);
-            writeHttpResponse(conn, std::move(slot->response), slot->keepAlive,
-                              allowedOrigin, slot->origin);
-            if (!slot->keepAlive) break;
+            writeHttpResponse(conn, std::move(slot->response), slot->keepAlive, slot->isHead,
+                              allowedOrigin, slot->origin.view());
+            if (!slot->keepAlive) {
+                while (!pending.empty()) {
+                    pending.front()->cancel();
+                    pending.pop_front();
+                }
+                break;
+            }
         }
     }
 };
@@ -302,7 +325,7 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
     } else {
         recycler.active = false;
         if (!pool.dispatchLazy([&] {
-            return runWorkerRequest(stream, std::move(request), matched);
+            return runWorkerRequest(stream, std::move(request), std::move(matched));
         })) {
             recycler.active = true;
             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
@@ -664,19 +687,20 @@ void Server::start() {
             buf->retrieveAll();
             ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
         };
-        std::vector<ParsedRequest> parsed;
+        if (ctx->remoteIp.empty()) {
+            ctx->remoteIp = conn->peerAddr().toIp();
+        }
         while (!ctx->closing && buf->readableBytes() && !impl_->stopped) {
             if (ctx->pending.size() >= config_.maxPipelineDepth) {
                 fail(Status::ServiceUnavailable);
                 return;
             }
-            parsed.clear();
-            const auto status = ctx->parser.parse(*buf, parsed, 1);
+            ParsedRequest item;
+            const auto status = ctx->parser.parseOne(*buf, item);
             if (status == ParseStatus::BadRequest) return fail(Status::BadRequest);
             if (status == ParseStatus::PayloadTooLarge) return fail(Status::PayloadTooLarge);
-            if (parsed.empty()) return;
-            auto& item = parsed.front();
-            item.request.setRemoteIp(conn->peerAddr().toIp());
+            if (status != ParseStatus::Complete) return;
+            item.request.setRemoteIp(ctx->remoteIp.view());
 
             // Check WebSocket upgrade
             if (item.isWebSocketUpgrade && item.request.method() == Method::Get) {
@@ -700,7 +724,8 @@ void Server::start() {
                 }
             }
 
-            auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"));
+            const bool isHead = item.request.method() == Method::Head;
+            auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"), isHead);
             dispatch(std::move(item.request), std::move(stream));
         }
     });

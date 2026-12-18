@@ -995,21 +995,26 @@ ssize_t TcpConnectionImpl::writeRaw(const char *buffer, size_t length)
 {
     // TODO: Abstract this away to support io_uring (and IOCP?)
 #ifndef _WIN32
-    int nWritten = write(socketPtr_->fd(), buffer, length);
+    ssize_t nWritten = 0;
+    do
+    {
+        nWritten = ::write(socketPtr_->fd(), buffer, length);
+    } while (nWritten < 0 && errno == EINTR);
 #else
-    int nWritten =
-        ::send(socketPtr_->fd(), buffer, static_cast<int>(length), 0);
+    const int toSend = static_cast<int>(
+        std::min<size_t>(length, static_cast<size_t>(std::numeric_limits<int>::max())));
+    ssize_t nWritten = ::send(socketPtr_->fd(), buffer, toSend, 0);
     errno = (nWritten < 0) ? ::WSAGetLastError() : 0;
 #endif
     if (nWritten > 0)
-        bytesSent_ += nWritten;
+        bytesSent_ += static_cast<size_t>(nWritten);
     else if (!isEAGAIN())
         return nWritten;
     if (nWritten < 0)
     {
         nWritten = 0;
     }
-    if (nWritten < static_cast<int>(length))
+    if (static_cast<size_t>(nWritten) < length)
     {
         LOG_TRACE << "nWritten = " << nWritten << " length = " << length;
         if (!ioChannelPtr_->isWriting())

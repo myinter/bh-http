@@ -102,7 +102,8 @@ struct UdpEndpoint::Impl {
     bool started = false;
 
     void handleRead(UdpEndpoint& owner) {
-        for (;;) {
+        constexpr std::size_t kMaxDatagramsPerTurn = 64;
+        for (std::size_t count = 0; count < kMaxDatagramsPerTurn; ++count) {
             UdpPeer peer;
             peer.length = sizeof(peer.storage);
             const auto received = ::recvfrom(
@@ -196,10 +197,11 @@ void UdpEndpoint::stop() {
     if (!impl_ || !impl_->started) return;
     impl_->started = false;
     if (impl_->channel && impl_->loop) {
-        auto* ch = impl_->channel.get();
+        auto ch = std::shared_ptr<trantor::Channel>(impl_->channel.release());
         if (impl_->loop->isInLoopThread()) {
             ch->disableAll();
             ch->remove();
+            impl_->loop->queueInLoop([ch] {});
         } else {
             std::promise<void> done;
             impl_->loop->runInLoop([ch, &done] {
@@ -209,7 +211,6 @@ void UdpEndpoint::stop() {
             });
             done.get_future().wait();
         }
-        impl_->channel.reset();
     }
     if (impl_->fd != kInvalidFd) {
         closeSocket(impl_->fd);

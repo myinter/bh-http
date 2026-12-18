@@ -71,6 +71,7 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
     size_t responseHeaderBytes = 0;
+    bool headersDone = false;
     std::atomic<bool> submitted{false};
 
     Stream(int64_t number, trantor::EventLoop* io, std::weak_ptr<Session> session,
@@ -107,7 +108,7 @@ struct Session : std::enable_shared_from_this<Session> {
     detail::QuicRandom random;
 
     explicit Session(Listener& listener)
-        : server(listener), budget(std::make_shared<Budget>(listener.cfg, listener.resources)),
+        : server(listener), budget(make_segmented_shared<Budget>(listener.cfg, listener.resources)),
           random{*listener.resources} {}
     ~Session() {
         if (http) nghttp3_conn_del(http);
@@ -152,6 +153,7 @@ struct Session : std::enable_shared_from_this<Session> {
         nghttp3_callbacks cb{};
         cb.begin_headers = [](nghttp3_conn*, int64_t id, void* p, void*) {
             auto& s = get(p);
+            if (s.find(id) != nullptr) return 0; // Trailer HEADERS on an existing stream.
             if (s.server.draining || s.streams.size() >= s.server.cfg.maxQuicStreamsPerConnection) {
                 ++s.server.resources->streamRejects;
                 ngtcp2_conn_shutdown_stream(s.quic, 0, id, NGHTTP3_H3_REQUEST_REJECTED);
@@ -170,6 +172,7 @@ struct Session : std::enable_shared_from_this<Session> {
             if (charge > maxHeaders - stream->headerBytes ||
                 !stream->budget->resources->reserve(charge)) return h3Failure;
             stream->headerBytes += charge;
+            if (stream->headersDone) return 0; // Charge trailers against header budget without overwriting request.
             stream->addHeader({reinterpret_cast<char*>(n.base), n.len},
                               {reinterpret_cast<char*>(v.base), v.len});
             return 0;
@@ -177,7 +180,8 @@ struct Session : std::enable_shared_from_this<Session> {
         cb.end_headers = [](nghttp3_conn*, int64_t id, int, void* p, void*) {
             auto& s = get(p);
             auto* stream = s.find(id);
-            if (!stream) return 0;
+            if (!stream || stream->headersDone) return 0;
+            stream->headersDone = true;
             if (!stream->normalize(s.server.cfg.maxBodyBytes, s.ip, s.server.cfg.forceHeaderMap))
                 s.reject(*stream, Status::BadRequest, "Bad Request");
             else if (stream->oversized)
@@ -389,7 +393,8 @@ struct Session : std::enable_shared_from_this<Session> {
     void reply(Stream& stream) {
         if (dead || stream.cancelled() || find(stream.id) != &stream) return;
         auto fields = stream.responseHeaders(server.cfg.allowedOrigin);
-        std::vector<nghttp3_nv> headers;
+        PooledVector<nghttp3_nv> headers(BlockMemPool::threadLocal());
+        headers.reserve(fields.size());
         for (auto& [key, value] : fields) {
             headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(value.data()),
                                key.size(), value.size(), static_cast<uint8_t>(

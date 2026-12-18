@@ -36,11 +36,11 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     std::weak_ptr<trantor::TcpConnection> connection;
     const size_t maxBody;
     const bool forceHeaderMap;
-    const std::string allowedOrigin, altSvc;
+    const std::string allowedOrigin, altSvc, remoteIp;
     DispatchRequest dispatch;
     std::atomic<size_t> available;
     std::atomic<size_t> inputAvailable;
-    std::unordered_map<int32_t, std::shared_ptr<Stream>> streams;
+    PooledHashMap<int32_t, std::shared_ptr<Stream>> streams{BlockMemPool::global()};
     std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> codec{nullptr, nghttp2_session_del};
     bool draining = false, closed = false;
     int32_t lastAccepted = 0;
@@ -48,7 +48,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn)
         : connection(conn), maxBody(cfg.maxBodyBytes), forceHeaderMap(cfg.forceHeaderMap),
           allowedOrigin(cfg.allowedOrigin),
-          altSvc(detail::altSvc(cfg)), dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
+          altSvc(detail::altSvc(cfg)), remoteIp(conn ? conn->peerAddr().toIp() : std::string{}),
+          dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
           inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
 
     Stream* find(int32_t id) {
@@ -74,9 +75,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         if (!s || (s->headerBytes += n + len + 32) > maxHeaders)
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         if (f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0; // never override auth with trailers
-        std::string key(reinterpret_cast<const char*>(name), n);
-        std::string val(reinterpret_cast<const char*>(value), len);
-        s->addHeader(std::move(key), std::move(val));
+        s->addHeader({reinterpret_cast<const char*>(name), n},
+                     {reinterpret_cast<const char*>(value), len});
         return 0;
     }
 
@@ -101,7 +101,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         if (!s || s->dispatched || self.draining) return 0;
         const bool initial = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
         auto conn = self.connection.lock();
-        if (initial && (!conn || !s->normalize(self.maxBody, conn->peerAddr().toIp(), self.forceHeaderMap))) {
+        if (initial && (!conn || !s->normalize(self.maxBody, self.remoteIp, self.forceHeaderMap))) {
             s->dispatched = true;
             s->sendResponse(Response::text(Status::BadRequest, "Bad Request"));
         } else if (s->overloaded) {
@@ -120,9 +120,9 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
 
     static int closeStream(nghttp2_session*, int32_t id, uint32_t error, void* ptr) {
         auto& self = *static_cast<Session*>(ptr);
-        auto node = self.streams.extract(id);
-        if (!node.empty()) {
-            auto& stream = node.mapped();
+        if (auto it = self.streams.find(id); it != self.streams.end()) {
+            auto stream = std::move(it->second);
+            self.streams.erase(it);
             if (error != NGHTTP2_NO_ERROR || !stream->submitted) stream->cancel();
         }
         return 0;
@@ -144,7 +144,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         const auto& r = s.response;
         auto fields = s.responseHeaders(allowedOrigin);
         if (!altSvc.empty()) fields.emplace_back("alt-svc", altSvc);
-        std::vector<nghttp2_nv> headers;
+        PooledVector<nghttp2_nv> headers(BlockMemPool::threadLocal());
+        headers.reserve(fields.size());
         for (auto& [key, val] : fields) {
             headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(val.data()),
                                key.size(), val.size(), static_cast<uint8_t>(

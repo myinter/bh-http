@@ -126,7 +126,28 @@ class EventLoop;
 class Task {
 public:
     struct promise_type {
+        struct alignas(std::max_align_t) FrameHeader {
+            BlockMemPool::ByteBlock storage;
+        };
+
         std::exception_ptr error;
+
+        static void* operator new(std::size_t size) {
+            if (size > std::numeric_limits<std::size_t>::max() - sizeof(FrameHeader)) {
+                throw std::bad_alloc();
+            }
+            auto block = BlockMemPool::global().allocate(sizeof(FrameHeader) + size);
+            auto* header = new (block.data()) FrameHeader{std::move(block)};
+            return header + 1;
+        }
+
+        static void operator delete(void* ptr, std::size_t) noexcept {
+            if (!ptr) return;
+            auto* header = reinterpret_cast<FrameHeader*>(
+                static_cast<unsigned char*>(ptr) - sizeof(FrameHeader));
+            auto block = std::move(header->storage);
+            header->~FrameHeader();
+        }
 
         Task get_return_object() noexcept {
             return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -204,13 +225,11 @@ public:
 
     bool tryDispatch(Task& task) {
         SmartLock::Guard lock(queueLock_);
-        if (!task.valid() || !accepting_ || pending_ >= queue_.size()) {
+        if (!task.valid() || !accepting_ || queue_.empty() || pending_ >= queue_.size()) {
             return false;
         }
-        auto* item = taskItems_.allocate();
-        item->handle = task.release();
         const bool wasEmpty = queued_ == 0;
-        enqueue(item);
+        enqueue(task.release());
         ++pending_;
         pendingAtomic_.store(pending_, std::memory_order_relaxed);
         if (wasEmpty) {
@@ -252,10 +271,9 @@ public:
     void resume(Task::Handle h) {
         if (!h) return;
         SmartLock::Guard lock(queueLock_);
-        auto* item = taskItems_.allocate();
-        item->handle = h;
+        if (queue_.empty() || queued_ >= queue_.size()) return;
         const bool wasEmpty = queued_ == 0;
-        enqueue(item);
+        enqueue(h);
         if (wasEmpty) {
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
@@ -271,25 +289,20 @@ public:
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
         }
         wakeEpoch_.notify_one();
-        if (worker_.joinable()) {
+        if (worker_.joinable() && !onThread()) {
             worker_.join();
         }
     }
 
 private:
-    struct TaskItem : PooledObject<TaskItem> {
-        Task::Handle handle{};
-    };
-
     void requeue(Task::Handle h) {
         SmartLock::Guard lock(queueLock_);
-        auto* item = taskItems_.allocate();
-        item->handle = h;
-        enqueue(item);
+        if (queue_.empty() || queued_ >= queue_.size()) return;
+        enqueue(h);
     }
 
-    void enqueue(TaskItem* item) noexcept {
-        queue_[(head_ + queued_) % queue_.size()] = item;
+    void enqueue(Task::Handle handle) noexcept {
+        queue_[(head_ + queued_) % queue_.size()] = handle;
         ++queued_;
     }
 
@@ -308,9 +321,7 @@ private:
                     wakeEpoch_.wait(observed, std::memory_order_relaxed);
                     continue;
                 }
-                auto* item = std::exchange(queue_[head_], nullptr);
-                h = item->handle;
-                taskItems_.deallocate(item);
+                h = std::exchange(queue_[head_], Task::Handle{});
                 head_ = (head_ + 1) % queue_.size();
                 --queued_;
             }
@@ -340,8 +351,7 @@ private:
     std::atomic<std::uint64_t> wakeEpoch_{0};
     std::atomic<std::size_t> pendingAtomic_{0};
     std::atomic<bool> acceptingAtomic_{true};
-    SegmentedObjectPool<TaskItem> taskItems_;
-    PooledVector<TaskItem*> queue_;
+    PooledVector<Task::Handle> queue_;
     std::size_t head_ = 0;
     std::size_t queued_ = 0;
     bool accepting_ = true;
@@ -350,7 +360,8 @@ private:
     std::thread worker_;
 };
 
-inline Task makeTask(std::function<void()> job) {
+template <typename Fn>
+inline Task makeTask(Fn job) {
     job();
     co_return;
 }

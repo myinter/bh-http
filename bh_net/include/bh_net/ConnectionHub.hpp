@@ -29,48 +29,42 @@ public:
     void registerChannel(const ChannelPtr& channel) {
         if (!channel) return;
         auto& shard = channelShard(channel->id());
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         shard.channels[channel->id()] = channel;
-        shard.lock.writeUnlock();
     }
 
     void unregisterChannel(std::uint64_t connId) {
         auto& shard = channelShard(connId);
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         shard.channels.erase(connId);
-        shard.lock.writeUnlock();
     }
 
     ChannelPtr findChannel(std::uint64_t connId) const {
         auto& shard = channelShard(connId);
-        shard.lock.readLock();
-        ChannelPtr result;
+        ReadGuard guard(shard.lock);
         if (auto it = shard.channels.find(connId); it != shard.channels.end()) {
-            result = it->second.lock();
+            return it->second.lock();
         }
-        shard.lock.readUnlock();
-        return result;
+        return {};
     }
 
     void bindUser(std::uint64_t userId, const ChannelPtr& channel) {
         if (!channel) return;
         auto& shard = userShard(userId);
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         auto& list = shard.users[userId];
         pruneExpired(list);
         for (const auto& existing : list) {
             if (auto ptr = existing.lock(); ptr && ptr->id() == channel->id()) {
-                shard.lock.writeUnlock();
                 return;
             }
         }
         list.push_back(channel);
-        shard.lock.writeUnlock();
     }
 
     void unbindUser(std::uint64_t userId, std::uint64_t connId) {
         auto& shard = userShard(userId);
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         if (auto it = shard.users.find(userId); it != shard.users.end()) {
             auto& list = it->second;
             for (std::size_t i = 0; i < list.size();) {
@@ -84,29 +78,26 @@ public:
             }
             if (list.empty()) shard.users.erase(it);
         }
-        shard.lock.writeUnlock();
     }
 
     void joinRoom(std::string_view roomId, const ChannelPtr& channel) {
         if (!channel || roomId.empty()) return;
         auto& shard = roomShard(roomId);
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         PooledString key(roomId, BlockMemPool::global());
         auto& list = shard.rooms[std::move(key)];
         pruneExpired(list);
         for (const auto& existing : list) {
             if (auto ptr = existing.lock(); ptr && ptr->id() == channel->id()) {
-                shard.lock.writeUnlock();
                 return;
             }
         }
         list.push_back(channel);
-        shard.lock.writeUnlock();
     }
 
     void leaveRoom(std::string_view roomId, std::uint64_t connId) {
         auto& shard = roomShard(roomId);
-        shard.lock.writeLock();
+        WriteGuard guard(shard.lock);
         PooledString key(roomId, BlockMemPool::threadLocal());
         if (auto it = shard.rooms.find(key); it != shard.rooms.end()) {
             auto& list = it->second;
@@ -121,7 +112,6 @@ public:
             }
             if (list.empty()) shard.rooms.erase(it);
         }
-        shard.lock.writeUnlock();
     }
 
     // Zero-copy shared-buffer send to all connections of a user.
@@ -131,7 +121,7 @@ public:
         PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
         {
             auto& shard = userShard(userId);
-            shard.lock.readLock();
+            ReadGuard guard(shard.lock);
             if (auto it = shard.users.find(userId); it != shard.users.end()) {
                 targets.reserve(it->second.size());
                 for (const auto& weak : it->second) {
@@ -140,7 +130,6 @@ public:
                     }
                 }
             }
-            shard.lock.readUnlock();
         }
         for (const auto& target : targets) {
             target->send(payload, binary);
@@ -156,7 +145,7 @@ public:
         PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
         {
             auto& shard = roomShard(roomId);
-            shard.lock.readLock();
+            ReadGuard guard(shard.lock);
             PooledString key(roomId, BlockMemPool::threadLocal());
             if (auto it = shard.rooms.find(key); it != shard.rooms.end()) {
                 targets.reserve(it->second.size());
@@ -166,7 +155,6 @@ public:
                     }
                 }
             }
-            shard.lock.readUnlock();
         }
         for (const auto& target : targets) {
             target->send(payload, binary);
@@ -179,6 +167,22 @@ public:
     }
 
 private:
+    struct ReadGuard {
+        explicit ReadGuard(RWSmartLock& lock) : lock_(lock) { lock_.readLock(); }
+        ~ReadGuard() { lock_.readUnlock(); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+        RWSmartLock& lock_;
+    };
+
+    struct WriteGuard {
+        explicit WriteGuard(RWSmartLock& lock) : lock_(lock) { lock_.writeLock(); }
+        ~WriteGuard() { lock_.writeUnlock(); }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+        RWSmartLock& lock_;
+    };
+
     using WeakList = PooledVector<ChannelWeakPtr>;
 
     static void pruneExpired(WeakList& list) {
@@ -192,17 +196,17 @@ private:
         }
     }
 
-    struct ChannelShard {
+    struct alignas(64) ChannelShard {
         mutable RWSmartLock lock;
         PooledHashMap<std::uint64_t, ChannelWeakPtr> channels{BlockMemPool::global()};
     };
 
-    struct UserShard {
+    struct alignas(64) UserShard {
         mutable RWSmartLock lock;
         PooledHashMap<std::uint64_t, WeakList> users{BlockMemPool::global()};
     };
 
-    struct RoomShard {
+    struct alignas(64) RoomShard {
         mutable RWSmartLock lock;
         PooledHashMap<PooledString, WeakList, std::hash<std::string_view>> rooms{BlockMemPool::global()};
     };

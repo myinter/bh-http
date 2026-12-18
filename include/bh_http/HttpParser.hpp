@@ -34,6 +34,9 @@ public:
     // Parses as many complete requests as are currently buffered in `buffer`.
     ParseStatus parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests = SIZE_MAX);
 
+    // Parses at most one complete request into `out` without allocating a vector.
+    ParseStatus parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out);
+
     void reset();
     void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
 
@@ -54,6 +57,8 @@ private:
     std::size_t headerBytes_ = 0;
     std::size_t contentLength_ = 0;
     std::size_t chunkRemaining_ = 0;
+    bool hasContentLength_ = false;
+    bool hasTransferEncoding_ = false;
     bool chunked_ = false;
     bool http11_ = true;
     bool connectionClose_ = false;

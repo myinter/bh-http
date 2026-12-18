@@ -82,6 +82,15 @@ PooledString urlDecode(std::string_view s) {
 }
 
 void parseQueryString(Request& req, std::string_view query) {
+    auto decodeIfNeeded = [](std::string_view raw, PooledString& scratch) -> std::string_view {
+        if (raw.find_first_of("%+") == std::string_view::npos) {
+            return raw;
+        }
+        scratch = urlDecode(raw);
+        return scratch.view();
+    };
+    PooledString keyBuf(BlockMemPool::threadLocal());
+    PooledString valBuf(BlockMemPool::threadLocal());
     std::size_t pos = 0;
     while (pos < query.size()) {
         const std::size_t amp = query.find('&', pos);
@@ -91,12 +100,10 @@ void parseQueryString(Request& req, std::string_view query) {
         if (!pair.empty()) {
             const std::size_t eq = pair.find('=');
             if (eq == std::string_view::npos) {
-                const auto key = urlDecode(pair);
-                req.setQueryParam(key.view(), "");
+                req.setQueryParam(decodeIfNeeded(pair, keyBuf), "");
             } else {
-                const auto key = urlDecode(pair.substr(0, eq));
-                const auto val = urlDecode(pair.substr(eq + 1));
-                req.setQueryParam(key.view(), val.view());
+                req.setQueryParam(decodeIfNeeded(pair.substr(0, eq), keyBuf),
+                                  decodeIfNeeded(pair.substr(eq + 1), valBuf));
             }
         }
         if (amp == std::string_view::npos) break;
@@ -118,6 +125,8 @@ void HttpParser::reset() {
     headerBytes_ = 0;
     contentLength_ = 0;
     chunkRemaining_ = 0;
+    hasContentLength_ = false;
+    hasTransferEncoding_ = false;
     chunked_ = false;
     http11_ = true;
     connectionClose_ = false;
@@ -126,15 +135,13 @@ void HttpParser::reset() {
     current_ = Request{};
 }
 
-ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests) {
+ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out) {
     for (;;) {
-        if (out.size() >= maxRequests) return ParseStatus::Complete;
         if (state_ == State::ExpectRequestLine) {
             const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 return buffer.readableBytes() > maxHeaderBytes_ ? ParseStatus::BadRequest
-                                                                : (out.empty() ? ParseStatus::NeedMore
-                                                                               : ParseStatus::Complete);
+                                                                : ParseStatus::NeedMore;
             }
             const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
             headerBytes_ += lineLen + 2;
@@ -143,13 +150,18 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
             const std::string_view line(buffer.peek(), lineLen);
             const std::size_t sp1 = line.find(' ');
             const std::size_t sp2 = sp1 == std::string_view::npos ? sp1 : line.find(' ', sp1 + 1);
-            if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+            if (sp1 == std::string_view::npos || sp2 == std::string_view::npos || sp1 == 0 || sp2 == sp1 + 1) {
                 return ParseStatus::BadRequest;
             }
             const auto methodStr = line.substr(0, sp1);
             const auto targetStr = line.substr(sp1 + 1, sp2 - sp1 - 1);
             const auto versionStr = line.substr(sp2 + 1);
             if (versionStr != "HTTP/1.1" && versionStr != "HTTP/1.0") {
+                return ParseStatus::BadRequest;
+            }
+            if (line.find('\0') != std::string_view::npos ||
+                line.find('\r') != std::string_view::npos ||
+                line.find('\n') != std::string_view::npos) {
                 return ParseStatus::BadRequest;
             }
 
@@ -168,7 +180,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
             if (!crlf) {
                 return buffer.readableBytes() + headerBytes_ > maxHeaderBytes_
                            ? ParseStatus::BadRequest
-                           : (out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete);
+                           : ParseStatus::NeedMore;
             }
             const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
             headerBytes_ += lineLen + 2;
@@ -176,6 +188,9 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
 
             if (lineLen == 0) {
                 buffer.retrieve(2);
+                if (hasTransferEncoding_ && hasContentLength_) {
+                    return ParseStatus::BadRequest;
+                }
                 if (chunked_) {
                     state_ = State::ExpectChunkSize;
                     continue;
@@ -187,18 +202,27 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
                 }
                 const bool keepAlive =
                     http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-                out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+                out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
                 reset();
-                continue;
+                return ParseStatus::Complete;
             }
 
             const std::string_view line(buffer.peek(), lineLen);
+            if (line.find('\0') != std::string_view::npos ||
+                line.find('\r') != std::string_view::npos ||
+                line.find('\n') != std::string_view::npos) {
+                return ParseStatus::BadRequest;
+            }
             const char* colonPtr = simd::findByte(line.data(), line.size(), ':');
             if (!colonPtr || colonPtr == line.data()) {
                 return ParseStatus::BadRequest;
             }
             const std::size_t colon = static_cast<std::size_t>(colonPtr - line.data());
-            const std::string_view rawName = trimSpaces(line.substr(0, colon));
+            const std::string_view rawName = line.substr(0, colon);
+            // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
+            if (rawName.find_first_of(" \t") != std::string_view::npos) {
+                return ParseStatus::BadRequest;
+            }
             char lowerStack[64];
             PooledString lowerHeap(BlockMemPool::threadLocal());
             std::string_view name;
@@ -210,7 +234,19 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
                 name = lowerHeap.view();
             }
             const std::string_view value = trimSpaces(line.substr(colon + 1));
-            current_.setHeader(name, value);
+            if (name == "cookie") {
+                const auto existing = current_.header("cookie");
+                if (!existing.empty()) {
+                    PooledString joined(existing, BlockMemPool::threadLocal());
+                    joined.append("; ");
+                    joined.append(value);
+                    current_.setHeader(name, joined.view());
+                } else {
+                    current_.setHeader(name, value);
+                }
+            } else {
+                current_.setHeader(name, value);
+            }
 
             if (name == "content-length") {
                 std::size_t parsedLen = 0;
@@ -219,10 +255,18 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
                 if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
                     return ParseStatus::BadRequest;
                 }
+                if (hasContentLength_ && contentLength_ != parsedLen) {
+                    return ParseStatus::BadRequest;
+                }
+                hasContentLength_ = true;
                 contentLength_ = parsedLen;
             } else if (name == "transfer-encoding") {
-                if (containsIgnoreCase(value, "chunked")) {
+                hasTransferEncoding_ = true;
+                const auto lowerTe = toLowerAscii(value);
+                if (lowerTe.view() == "chunked") {
                     chunked_ = true;
+                } else {
+                    return ParseStatus::BadRequest;
                 }
             } else if (name == "connection") {
                 if (containsIgnoreCase(value, "close")) connectionClose_ = true;
@@ -237,25 +281,26 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
 
         if (state_ == State::ExpectBody) {
             if (buffer.readableBytes() < contentLength_) {
-                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+                return ParseStatus::NeedMore;
             }
             current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
             buffer.retrieve(contentLength_);
             const bool keepAlive =
                 http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-            out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+            out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
             reset();
-            continue;
+            return ParseStatus::Complete;
         }
 
         if (state_ == State::ExpectChunkSize) {
             const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
-                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+                return ParseStatus::NeedMore;
             }
             const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
-            if (lineLen > maxHeaderBytes_) return ParseStatus::BadRequest;
+            headerBytes_ += lineLen + 2;
+            if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
             std::string_view line(buffer.peek(), lineLen);
             if (const auto semi = line.find(';'); semi != std::string_view::npos) {
                 line = line.substr(0, semi);
@@ -281,7 +326,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
 
         if (state_ == State::ExpectChunkData) {
             if (buffer.readableBytes() < chunkRemaining_) {
-                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+                return ParseStatus::NeedMore;
             }
             current_.mutableBody().append(std::string_view(buffer.peek(), chunkRemaining_));
             buffer.retrieve(chunkRemaining_);
@@ -292,7 +337,7 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
 
         if (state_ == State::ExpectChunkCrlf) {
             if (buffer.readableBytes() < 2) {
-                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+                return ParseStatus::NeedMore;
             }
             if (buffer.peek()[0] != '\r' || buffer.peek()[1] != '\n') {
                 return ParseStatus::BadRequest;
@@ -306,22 +351,38 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
             const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
             if (!crlf) {
                 if (buffer.readableBytes() > maxHeaderBytes_) return ParseStatus::BadRequest;
-                return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+                return ParseStatus::NeedMore;
             }
             const std::size_t lineLen = static_cast<std::size_t>(crlf - buffer.peek());
-            if (lineLen > maxHeaderBytes_) return ParseStatus::BadRequest;
             headerBytes_ += lineLen + 2;
             if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
             buffer.retrieve(lineLen + 2);
             if (lineLen == 0) {
                 const bool keepAlive =
                     http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-                out.push_back(ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_});
+                out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
                 reset();
+                return ParseStatus::Complete;
             }
             continue;
         }
     }
+}
+
+ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests) {
+    while (out.size() < maxRequests) {
+        ParsedRequest item;
+        const auto status = parseOne(buffer, item);
+        if (status == ParseStatus::Complete) {
+            out.push_back(std::move(item));
+            continue;
+        }
+        if (status == ParseStatus::NeedMore) {
+            return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+        }
+        return status;
+    }
+    return ParseStatus::Complete;
 }
 
 }  // namespace bh_http
