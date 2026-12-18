@@ -23,6 +23,7 @@ struct RouteEntry {
     Method method = Method::Other;
     Dispatch dispatch = Dispatch::Worker;
     Handler handler;
+    AsyncHandler asyncHandler;
     std::vector<Middleware> middlewares;
 };
 
@@ -187,12 +188,61 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
         if (existing.method == method) {
             existing.dispatch = dispatch;
             existing.handler = std::move(handler);
+            existing.asyncHandler = nullptr;
             existing.middlewares = std::move(groupMiddlewares);
             return;
         }
     }
     node->handlers.push_back(RouteEntry{
-        method, dispatch, std::move(handler), std::move(groupMiddlewares)});
+        method, dispatch, std::move(handler), nullptr, std::move(groupMiddlewares)});
+}
+
+void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
+                           std::vector<Middleware> groupMiddlewares) {
+    const auto segments = splitPath(pattern);
+    Node* node = root_.get();
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto seg = segments[i];
+        if (seg == "*") {
+            if (!node->wildcardChild) node->wildcardChild = std::make_unique<Node>();
+            node = node->wildcardChild.get();
+            break;
+        }
+        const std::size_t dotParam = seg.find(".:");
+        if (seg.starts_with(':') && dotParam != std::string_view::npos && dotParam > 1 &&
+            dotParam + 2 < seg.size()) {
+            if (!node->dotChild) {
+                node->dotChild = std::make_unique<Node>();
+                node->dotLeftName = std::string(seg.substr(1, dotParam - 1));
+                node->dotRightName = std::string(seg.substr(dotParam + 2));
+            }
+            node = node->dotChild.get();
+            continue;
+        }
+        if (seg.starts_with(':') && seg.size() > 1) {
+            if (!node->paramChild) {
+                node->paramChild = std::make_unique<Node>();
+                node->paramName = std::string(seg.substr(1));
+            }
+            node = node->paramChild.get();
+            continue;
+        }
+        auto& child = node->staticChildren[std::string(seg)];
+        if (!child) child = std::make_unique<Node>();
+        node = child.get();
+    }
+
+    for (auto& existing : node->handlers) {
+        if (existing.method == method) {
+            existing.dispatch = Dispatch::Worker;
+            existing.handler = nullptr;
+            existing.asyncHandler = std::move(handler);
+            existing.middlewares = std::move(groupMiddlewares);
+            return;
+        }
+    }
+    node->handlers.push_back(RouteEntry{
+        method, Dispatch::Worker, nullptr, std::move(handler), std::move(groupMiddlewares)});
 }
 
 RouteMatch Router::match(Method method, std::string_view path, PathParams& params) const {
@@ -207,6 +257,7 @@ RouteMatch Router::match(Method method, std::string_view path, PathParams& param
             result.found = true;
             result.dispatch = entry.dispatch;
             result.handler = entry.handler;
+            result.asyncHandler = entry.asyncHandler;
             result.middlewares.reserve(globalMiddlewares_.size() + entry.middlewares.size());
             for (const auto& mw : globalMiddlewares_) result.middlewares.push_back(mw);
             for (const auto& mw : entry.middlewares) result.middlewares.push_back(mw);

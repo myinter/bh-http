@@ -1,15 +1,20 @@
 #pragma once
 
 #include "bh_net/Runtime.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace bh_net {
 
@@ -127,5 +132,106 @@ private:
     StatePtr state_;
     std::function<void(StatePtr)> starter_;
 };
+
+// Lightweight thread pool for offloading blocking I/O (SQLite, disk files, PBKDF2)
+// so coroutine EventLoop worker threads yield immediately via co_await.
+class BlockingPool {
+public:
+    explicit BlockingPool(unsigned threads = 4) {
+        const unsigned count = threads > 0 ? threads : 1u;
+        workers_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            workers_.emplace_back([this] { run(); });
+        }
+    }
+
+    ~BlockingPool() { stop(); }
+    BlockingPool(const BlockingPool&) = delete;
+    BlockingPool& operator=(const BlockingPool&) = delete;
+
+    template <typename Fn>
+    bool enqueue(Fn&& fn) {
+        {
+            SmartLock::Guard guard(lock_);
+            if (stopping_) return false;
+            queue_.emplace_back(std::forward<Fn>(fn));
+            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+        }
+        wakeEpoch_.notify_one();
+        return true;
+    }
+
+    void stop() noexcept {
+        {
+            SmartLock::Guard guard(lock_);
+            if (stopping_) return;
+            stopping_ = true;
+            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+        }
+        wakeEpoch_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+private:
+    void run() noexcept {
+        for (;;) {
+            std::function<void()> job;
+            {
+                SmartLock::Guard guard(lock_);
+                if (queue_.empty()) {
+                    if (stopping_) return;
+                    const auto observed = wakeEpoch_.load(std::memory_order_relaxed);
+                    guard.unlock();
+                    wakeEpoch_.wait(observed, std::memory_order_relaxed);
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            if (job) {
+                try {
+                    job();
+                } catch (...) {
+                }
+            }
+        }
+    }
+
+    SmartLock lock_;
+    std::atomic<std::uint64_t> wakeEpoch_{0};
+    std::deque<std::function<void()>> queue_;
+    bool stopping_ = false;
+    std::vector<std::thread> workers_;
+};
+
+// Offload a blocking callable onto a BlockingPool (or any pool with enqueue()),
+// suspending the calling coroutine so its EventLoop thread immediately runs other coroutines.
+template <typename Pool, typename Fn>
+auto offload(Pool& pool, Fn&& fn) {
+    using R = std::invoke_result_t<std::decay_t<Fn>>;
+    auto state = make_segmented_shared<ClientOpState<R>>();
+    auto task = std::forward<Fn>(fn);
+    return ClientAwaitable<R>(
+        state,
+        [&pool, task = std::move(task)](std::shared_ptr<ClientOpState<R>> st) mutable {
+            const bool accepted = pool.enqueue([st, task = std::move(task)]() mutable {
+                try {
+                    if constexpr (std::is_void_v<R>) {
+                        task();
+                        st->tryComplete(ClientResult<void>::ok());
+                    } else {
+                        st->tryComplete(ClientResult<R>::ok(task()));
+                    }
+                } catch (...) {
+                    st->tryComplete(ClientResult<R>::fail(ClientError::ProtocolError));
+                }
+            });
+            if (!accepted) {
+                st->tryComplete(ClientResult<R>::fail(ClientError::Overloaded));
+            }
+        });
+}
 
 }  // namespace bh_net

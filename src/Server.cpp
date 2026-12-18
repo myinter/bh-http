@@ -12,7 +12,9 @@
 #include <thread>
 #include "bh_http/Server.hpp"
 #include "bh_http/HttpParser.hpp"
+#include "bh_net/ClientTypes.hpp"
 #include "SimdScan.hpp"
+#include <fstream>
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
@@ -289,18 +291,54 @@ struct RequestRecycler {
     }
 };
 
+bh_net::BlockingPool& fileIoPool() {
+    static bh_net::BlockingPool pool(2);
+    return pool;
+}
+
 // All parameters are taken by value so C++20 stores them inside the coroutine frame
 // rather than dangling on a temporary lambda closure.
-bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteMatch matched) {
+bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteMatch matched,
+                              std::size_t maxQueuedResponseBytes, std::size_t maxQuicMemoryBytes) {
     RequestRecycler recycler{request};
-    stream->sendResponse(executeRoute(matched, request));
+    auto res = executeRoute(matched, request);
+    const std::size_t maxFileBudget = stream->protocol() == HttpProtocol::Http3
+        ? std::min(maxQueuedResponseBytes, maxQuicMemoryBytes)
+        : maxQueuedResponseBytes;
+    if (!res.filePath().empty() && res.fileSize() > 0 &&
+        res.fileSize() <= maxFileBudget &&
+        stream->protocol() != HttpProtocol::Http1) {
+        PooledString path(res.filePath(), BlockMemPool::global());
+        const auto offset = res.fileOffset();
+        const auto size = res.fileSize();
+        auto loaded = co_await bh_net::offload(fileIoPool(), [path = std::move(path), offset, size]() -> PooledString {
+            std::ifstream file(path.c_str(), std::ios::binary);
+            if (!file) return PooledString(BlockMemPool::global());
+            file.seekg(static_cast<std::streamoff>(offset));
+            PooledString content(BlockMemPool::global());
+            content.resize(size);
+            if (!file.read(content.data(), static_cast<std::streamsize>(size))) {
+                content.clear();
+            }
+            return content;
+        });
+        if (!loaded || loaded.value.size() != size) {
+            stream->sendResponse(Response::text(Status::InternalServerError, "Failed to read file"));
+            co_return;
+        }
+        res.sendFile({}, 0, 0);
+        res.setPooledBody(std::move(loaded.value));
+    }
+    stream->sendResponse(std::move(res));
     co_return;
 }
 
 // Protocol adapters deliver a normalized Request and their own stream.
 // Scheduling and application routing never depend on TCP or H1 ordering.
 void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
-                     std::string_view allowedOrigin, Request&& request, HttpStreamPtr stream) {
+                     std::string_view allowedOrigin, std::size_t maxQueuedResponseBytes,
+                     std::size_t maxQuicMemoryBytes,
+                     Request&& request, HttpStreamPtr stream) {
     RequestRecycler recycler{request};
     // CORS preflight fast path
     if (request.method() == Method::Options && !allowedOrigin.empty()) {
@@ -320,12 +358,21 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
         return;
     }
     request.params() = params;
-    if (matched.dispatch == Dispatch::Inline) {
+    if (matched.asyncHandler) {
+        recycler.active = false;
+        if (!pool.dispatchLazy([&] {
+            return matched.asyncHandler(std::move(request), stream);
+        })) {
+            recycler.active = true;
+            stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+        }
+    } else if (matched.dispatch == Dispatch::Inline) {
         stream->sendResponse(executeRoute(matched, request));
     } else {
         recycler.active = false;
         if (!pool.dispatchLazy([&] {
-            return runWorkerRequest(stream, std::move(request), std::move(matched));
+            return runWorkerRequest(stream, std::move(request), std::move(matched),
+                                    maxQueuedResponseBytes, maxQuicMemoryBytes);
         })) {
             recycler.active = true;
             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
@@ -620,6 +667,7 @@ void Server::start() {
             return;
         }
         dispatchRequest(router_, impl_->poolFor(ThreadRole::HttpWorker), config_.allowedOrigin,
+                        config_.maxQueuedResponseBytes, config_.maxQuicMemoryBytes,
                         std::move(req), std::move(stream));
     };
 #ifdef BH_HTTP_ENABLE_H3

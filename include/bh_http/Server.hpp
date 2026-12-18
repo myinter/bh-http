@@ -102,6 +102,18 @@ public:
     void options(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Inline) {
         router_.options(pattern, std::move(handler), dispatch);
     }
+    void getAsync(std::string_view pattern, AsyncHandler handler) {
+        router_.getAsync(pattern, std::move(handler));
+    }
+    void postAsync(std::string_view pattern, AsyncHandler handler) {
+        router_.postAsync(pattern, std::move(handler));
+    }
+    void putAsync(std::string_view pattern, AsyncHandler handler) {
+        router_.putAsync(pattern, std::move(handler));
+    }
+    void deleteAsync(std::string_view pattern, AsyncHandler handler) {
+        router_.deleteAsync(pattern, std::move(handler));
+    }
     RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {}) {
         return router_.group(std::move(prefix), std::move(middlewares));
     }

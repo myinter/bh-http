@@ -1,6 +1,8 @@
 #pragma once
 
+#include "HttpStream.hpp"
 #include "HttpTypes.hpp"
+#include "bh_net/Runtime.hpp"
 
 #include <functional>
 #include <memory>
@@ -11,6 +13,7 @@
 namespace bh_http {
 
 using Handler = std::function<Response(const Request&)>;
+using AsyncHandler = std::function<bh_net::Task(Request, HttpStreamPtr)>;
 using Next = std::function<Response(Request&)>;
 using Middleware = std::function<Response(Request&, Next)>;
 
@@ -19,6 +22,7 @@ struct RouteMatch {
     bool methodNotAllowed = false;
     Dispatch dispatch = Dispatch::Worker;
     Handler handler;
+    AsyncHandler asyncHandler;
     std::vector<Middleware> middlewares;
 };
 
@@ -40,6 +44,9 @@ public:
                   Dispatch dispatch = Dispatch::Worker,
                   std::vector<Middleware> groupMiddlewares = {});
 
+    void addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
+                       std::vector<Middleware> groupMiddlewares = {});
+
     void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
         addRoute(Method::Get, pattern, std::move(handler), dispatch);
     }
@@ -54,6 +61,19 @@ public:
     }
     void options(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Inline) {
         addRoute(Method::Options, pattern, std::move(handler), dispatch);
+    }
+
+    void getAsync(std::string_view pattern, AsyncHandler handler) {
+        addAsyncRoute(Method::Get, pattern, std::move(handler));
+    }
+    void postAsync(std::string_view pattern, AsyncHandler handler) {
+        addAsyncRoute(Method::Post, pattern, std::move(handler));
+    }
+    void putAsync(std::string_view pattern, AsyncHandler handler) {
+        addAsyncRoute(Method::Put, pattern, std::move(handler));
+    }
+    void deleteAsync(std::string_view pattern, AsyncHandler handler) {
+        addAsyncRoute(Method::Delete, pattern, std::move(handler));
     }
 
     RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {});
