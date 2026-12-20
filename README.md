@@ -7,11 +7,9 @@ A lightweight C++20 server framework. The same routes handle HTTP/1.1, HTTP/2 an
 - **多种连接共用一个服务。** 同一个 `Server` 可注册 HTTP、WebSocket、TCP 和 UDP，支持 JSON 消息。
 
   **One server for multiple transports.** Register HTTP, WebSocket, TCP and UDP handlers on one `Server` with JSON support.
-
 - **控制并发和内存。** 分别配置 I/O 线程和工作线程，限制请求体大小和每条连接的待发送数据量。
 
   **Control concurrency and memory.** Size I/O and worker pools separately and cap request bodies and queued bytes per connection.
-
 - **只链接一个目标。** bh-net 和定制 trantor 编入 `bh::http`。[端口清单](ports/bh-http/vcpkg.json) 已声明 [BHCppHPToolKit](https://github.com/myinter/BHCppHPToolKit)，vcpkg 自动安装。
 
   **Link one target.** `bh::http` includes bh-net and a patched trantor. The [port manifest](ports/bh-http/vcpkg.json) pulls in BHCppHPToolKit automatically.
@@ -339,11 +337,11 @@ add_executable(demo main.cpp)
 target_link_libraries(demo PRIVATE bh::http)
 ```
 
-| CMake 选项 / Option | 默认值 / Default | 说明 / Description |
-| :--- | :---: | :--- |
-| `BH_HTTP_ENABLE_JSON` | `ON` | 启用 `yyjson` JSON 编解码 / Enable `yyjson` JSON support |
-| `BH_HTTP_ENABLE_H2` | `OFF` | 启用 HTTP/2（需 `libnghttp2 >= 1.61`）/ Enable HTTP/2 via `nghttp2` |
-| `BH_HTTP_ENABLE_H3` | `OFF` | 启用 HTTP/3 QUIC（需 OpenSSL 3.5+、`ngtcp2`、`nghttp3`）/ Enable HTTP/3 via QUIC |
+| CMake 选项 / Option     | 默认值 / Default | 说明 / Description                                                                   |
+| :---------------------- | :--------------: | :----------------------------------------------------------------------------------- |
+| `BH_HTTP_ENABLE_JSON` |      `ON`      | 启用 `yyjson` JSON 编解码 / Enable `yyjson` JSON support                         |
+| `BH_HTTP_ENABLE_H2`   |     `OFF`     | 启用 HTTP/2（需 `libnghttp2 >= 1.61`）/ Enable HTTP/2 via `nghttp2`              |
+| `BH_HTTP_ENABLE_H3`   |     `OFF`     | 启用 HTTP/3 QUIC（需 OpenSSL 3.5+、`ngtcp2`、`nghttp3`）/ Enable HTTP/3 via QUIC |
 
 ---
 
@@ -390,12 +388,12 @@ server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispat
 
 `bh-http` and `bh-net` include a full suite of non-blocking C++20 coroutine clients (`co_await`). Issuing outbound requests from a `CoroutinePool` suspends the coroutine without blocking worker threads and resumes it automatically on completion or timeout.
 
-| 客户端 / Client | 支持协议与特性 / Protocols & Features | 连接复用 / Connection Reuse |
-| --- | --- | --- |
-| **`bh_http::HttpClient`** | HTTP/1.1、HTTP/2（TLS ALPN）、HTTP/3（QUIC）、TLS 证书校验、`Auto` 失败自动降级 | H1 Keep-Alive 空闲池 · H2 多路复用会话池 · H3 QUIC 多路复用会话池 |
-| **`bh_http::WebSocketClient`** | RFC 6455 `ws://` / `wss://`、分片重组、`Ping/Pong`、SIMD `xorMask4` 发包掩码 | 长连接全双工复用（`co_await recv()` / `onMessage()`） |
-| **`bh_net::TcpClient`** | 复用 `ICodec`（默认 4 字节长度前缀 `LengthFieldCodec`）、TLS、推流与请求-响应 | 单连接长连复用 |
-| **`bh_net::UdpClient`** | 非阻塞 UDP socket + `trantor::Channel`、`send()` 与 `co_await request()` | 复用本地 UDP socket |
+| 客户端 / Client                        | 支持协议与特性 / Protocols & Features                                                | 连接复用 / Connection Reuse                                         |
+| -------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| **`bh_http::HttpClient`**      | HTTP/1.1、HTTP/2（TLS ALPN）、HTTP/3（QUIC）、TLS 证书校验、`Auto` 失败自动降级    | H1 Keep-Alive 空闲池 · H2 多路复用会话池 · H3 QUIC 多路复用会话池 |
+| **`bh_http::WebSocketClient`** | RFC 6455 `ws://` / `wss://`、分片重组、`Ping/Pong`、SIMD `xorMask4` 发包掩码 | 长连接全双工复用（`co_await recv()` / `onMessage()`）           |
+| **`bh_net::TcpClient`**        | 复用 `ICodec`（默认 4 字节长度前缀 `LengthFieldCodec`）、TLS、推流与请求-响应    | 单连接长连复用                                                      |
+| **`bh_net::UdpClient`**        | 非阻塞 UDP socket + `trantor::Channel`、`send()` 与 `co_await request()`       | 复用本地 UDP socket                                                 |
 
 ### 1. 异步 HTTP/1.1 · HTTP/2 · HTTP/3 客户端（`bh_http::HttpClient`）
 
@@ -522,19 +520,15 @@ End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical 
 
 - **参考环境 / Environment**：Intel Xeon 6（4 P-cores, Granite Rapids）· Alibaba Linux 4 · GCC 14 (`Release -O3`) · `rustc` stable (`--release`, `lto="thin"`)
 
-| 框架与模式 / Framework & Mode | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
-| :--- | :---: | :---: | :---: |
-| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T） | **122,438 req/s** | **28.1 µs** | **79.4 µs** |
-| **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T） | **101,877 req/s** | **32.2 µs** | **115.0 µs** |
-| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Worker`，2 I/O + 2 Worker） | **78,652 req/s** | **44.5 µs** | **124.9 µs** |
-| **Rust Axum**（Tokio 4 线程 / Tokio 4T） | 71,224 req/s | 46.1 µs | 98.3 µs |
-| **Rust Axum**（Tokio 2 线程 / Tokio 2T） | 67,627 req/s | 49.2 µs | 102.6 µs |
-| **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T） | 56,943 req/s | 48.7 µs | 111.2 µs |
-| **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T） | 49,894 req/s | 53.8 µs | 162.7 µs |
-
-> **2026-12-20 极限基线更新（Apple M1 / Clang 21 / `Release -O3`）**：以上 3 条 `bh-http` 数据来自 `Flat Query Arena` + `PooledList` 节点 `SegmentedObjectPool` 化 + `sendResponse` 16B 内联捕获后的稳态实测（`HttpParser [B]` 峰值达 **728,783 req/s / 1,372.2 ns**，`Dispatch::Inline` 峰值曾达 **127,308 req/s / P50 24.9 µs**；3 轮均值与完整对比见仓库 [docs/performance.md](../../../docs/performance.md) 第 8 节）。Hical 与 Rust Axum 行仍保留原 Xeon 6 参考值，待同机重测后更新。
-
----
+| 框架与模式 / Framework & Mode                                                                         | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
+| :---------------------------------------------------------------------------------------------------- | :-----------------------: | :--------------------: | :--------------------: |
+| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T） |  **122,438 req/s**  |   **28.1 µs**   |   **79.4 µs**   |
+| **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T）   |  **101,877 req/s**  |   **32.2 µs**   |  **115.0 µs**  |
+| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Worker`，2 I/O + 2 Worker）             |  **78,652 req/s**  |   **44.5 µs**   |  **124.9 µs**  |
+| **Rust Axum**（Tokio 4 线程 / Tokio 4T）                                                        |       71,224 req/s       |        46.1 µs        |        98.3 µs        |
+| **Rust Axum**（Tokio 2 线程 / Tokio 2T）                                                        |       67,627 req/s       |        49.2 µs        |       102.6 µs       |
+| **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T）                           |       56,943 req/s       |        48.7 µs        |       111.2 µs       |
+| **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T）                                 |       49,894 req/s       |        53.8 µs        |       162.7 µs       |
 
 ## Tips：生产构建优化（LTO & PGO）
 
