@@ -102,7 +102,7 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
     newPtr->setCloseCallback([this](const TcpConnectionPtr &closeConnPtr) {
         connectionClosed(closeConnPtr);
     });
-    connSet_.insert(newPtr);
+    connSet_.try_emplace(newPtr, uint8_t{1});
     newPtr->connectEstablished();
 }
 
@@ -132,7 +132,13 @@ std::vector<TcpConnectionPtr> TcpServer::stopAccepting()
 {
     loop_->assertInLoopThread();
     acceptorPtr_.reset();
-    return {connSet_.begin(), connSet_.end()};
+    std::vector<TcpConnectionPtr> out;
+    out.reserve(connSet_.size());
+    for (const auto &kv : connSet_)
+    {
+        out.push_back(kv.first);
+    }
+    return out;
 }
 
 void TcpServer::stop()
@@ -146,7 +152,7 @@ void TcpServer::stop()
         connPtrs.reserve(connSet_.size());
         for (auto &conn : connSet_)
         {
-            connPtrs.push_back(conn);
+            connPtrs.push_back(conn.first);
         }
         for (auto &connection : connPtrs)
         {
@@ -162,7 +168,7 @@ void TcpServer::stop()
             connPtrs.reserve(connSet_.size());
             for (auto &conn : connSet_)
             {
-                connPtrs.push_back(conn);
+                connPtrs.push_back(conn.first);
             }
             for (auto &connection : connPtrs)
             {

@@ -15,6 +15,7 @@
 #include "Connector.h"
 #include "Channel.h"
 #include "Socket.h"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 using namespace trantor;
 
@@ -149,7 +150,7 @@ void Connector::connecting(int sockfd)
 {
     status_ = Status::Connecting;
     assert(!channelPtr_);
-    channelPtr_.reset(new Channel(loop_, sockfd));
+    channelPtr_ = make_segmented_shared<Channel>(loop_, sockfd);
     channelPtr_->setWriteCallback(
         std::bind(&Connector::handleWrite, shared_from_this()));
     channelPtr_->setErrorCallback(

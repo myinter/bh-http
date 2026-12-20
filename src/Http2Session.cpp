@@ -36,7 +36,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     std::weak_ptr<trantor::TcpConnection> connection;
     const size_t maxBody;
     const bool forceHeaderMap;
-    const std::string allowedOrigin, altSvc, remoteIp;
+    const PooledString allowedOrigin, altSvc, remoteIp;
     DispatchRequest dispatch;
     std::atomic<size_t> available;
     std::atomic<size_t> inputAvailable;
@@ -47,8 +47,9 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
 
     Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn)
         : connection(conn), maxBody(cfg.maxBodyBytes), forceHeaderMap(cfg.forceHeaderMap),
-          allowedOrigin(cfg.allowedOrigin),
-          altSvc(detail::altSvc(cfg)), remoteIp(conn ? conn->peerAddr().toIp() : std::string{}),
+          allowedOrigin(cfg.allowedOrigin, BlockMemPool::global()),
+          altSvc(detail::altSvc(cfg), BlockMemPool::global()),
+          remoteIp(conn ? conn->peerAddr().toIp() : std::string{}, BlockMemPool::global()),
           dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
           inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
 

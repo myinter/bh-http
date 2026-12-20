@@ -69,7 +69,7 @@ private:
     std::size_t maxMessageBytes_;
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
-    std::string fragmentBuffer_;
+    PooledString fragmentBuffer_{BlockMemPool::global()};
 };
 
 }  // namespace bh_http

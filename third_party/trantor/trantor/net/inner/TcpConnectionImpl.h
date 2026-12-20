@@ -237,8 +237,8 @@ class TcpConnectionImpl : public TcpConnection,
         Disconnecting
     };
     EventLoop *loop_;
-    std::unique_ptr<Channel> ioChannelPtr_;
-    std::unique_ptr<Socket> socketPtr_;
+    SegmentedUniquePtr<Channel> ioChannelPtr_;
+    SegmentedUniquePtr<Socket> socketPtr_;
     // 连接读缓冲初始保留 16 KiB，与 MsgBuffer::readFd 的最小可读空间一致，
     // 常规 HTTP 请求可在一次 readv 中读完，并在请求结束后保留这块容量复用。
     MsgBuffer readBuffer_{16 * 1024};

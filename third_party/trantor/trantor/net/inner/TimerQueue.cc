@@ -83,12 +83,13 @@ void TimerQueue::handleRead()
     const auto now = std::chrono::steady_clock::now();
     readTimerfd(timerfd_, now);
 
-    std::vector<TimerPtr> expired = getExpired(now);
+    expiredScratch_.clear();
+    getExpired(now, expiredScratch_);
 
     callingExpiredTimers_ = true;
     // cancelingTimers_.clear();
     // safe to callback outside critical section
-    for (auto const &timerPtr : expired)
+    for (auto const &timerPtr : expiredScratch_)
     {
         if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
         {
@@ -97,7 +98,8 @@ void TimerQueue::handleRead()
     }
     callingExpiredTimers_ = false;
 
-    reset(expired, now);
+    reset(expiredScratch_, now);
+    expiredScratch_.clear();
 }
 #else
 static int64_t howMuchTimeFromNow(const TimePoint &when)
@@ -116,12 +118,13 @@ void TimerQueue::processTimers()
     loop_->assertInLoopThread();
     const auto now = std::chrono::steady_clock::now();
 
-    std::vector<TimerPtr> expired = getExpired(now);
+    expiredScratch_.clear();
+    getExpired(now, expiredScratch_);
 
     callingExpiredTimers_ = true;
     // cancelingTimers_.clear();
     // safe to callback outside critical section
-    for (auto const &timerPtr : expired)
+    for (auto const &timerPtr : expiredScratch_)
     {
         if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
         {
@@ -130,7 +133,8 @@ void TimerQueue::processTimers()
     }
     callingExpiredTimers_ = false;
 
-    reset(expired, now);
+    reset(expiredScratch_, now);
+    expiredScratch_.clear();
 }
 #endif
 ///////////////////////////////////////
@@ -138,7 +142,7 @@ TimerQueue::TimerQueue(EventLoop *loop)
     : loop_(loop),
 #ifdef __linux__
       timerfd_(createTimerfd()),
-      timerfdChannelPtr_(new Channel(loop, timerfd_)),
+      timerfdChannelPtr_(make_segmented_shared<Channel>(loop, timerfd_)),
 #endif
       timers_(),
       callingExpiredTimers_(false)
@@ -207,7 +211,7 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
 void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 {
     loop_->assertInLoopThread();
-    timerIdSet_.insert(timer->id());
+    timerIdSet_.try_emplace(timer->id(), uint8_t{1});
     if (insert(timer))
     {
 // the earliest timer changed
@@ -250,9 +254,9 @@ int64_t TimerQueue::getTimeout() const
 }
 #endif
 
-std::vector<TimerPtr> TimerQueue::getExpired(const TimePoint &now)
+void TimerQueue::getExpired(const TimePoint &now,
+                            PooledVector<TimerPtr> &expired)
 {
-    std::vector<TimerPtr> expired;
     while (!timers_.empty())
     {
         if (timers_.top()->when() < now)
@@ -263,9 +267,8 @@ std::vector<TimerPtr> TimerQueue::getExpired(const TimePoint &now)
         else
             break;
     }
-    return expired;
 }
-void TimerQueue::reset(const std::vector<TimerPtr> &expired,
+void TimerQueue::reset(const PooledVector<TimerPtr> &expired,
                        const TimePoint &now)
 {
     loop_->assertInLoopThread();

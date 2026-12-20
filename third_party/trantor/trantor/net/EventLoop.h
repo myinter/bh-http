@@ -19,6 +19,7 @@
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/Date.h>
 #include <trantor/utils/LockFreeQueue.h>
+#include <trantor/utils/PooledFunc.h>
 #include <trantor/exports.h>
 #include <thread>
 #include <memory>
@@ -35,7 +36,7 @@ class Poller;
 class TimerQueue;
 class Channel;
 using ChannelList = std::vector<Channel *>;
-using Func = std::function<void()>;
+using Func = PooledFunc;
 using TimerId = uint64_t;
 enum
 {

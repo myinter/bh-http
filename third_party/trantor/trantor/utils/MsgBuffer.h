@@ -15,7 +15,7 @@
 #pragma once
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/exports.h>
-#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <vector>
 #include <string>
 #include <algorithm>
 #include <stdio.h>
@@ -359,7 +359,7 @@ class TRANTOR_EXPORT MsgBuffer
   private:
     size_t head_;
     size_t initCap_;
-    PooledVector<char> buffer_;
+    std::vector<char> buffer_;
     size_t tail_;
     const char *begin() const
     {

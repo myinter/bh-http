@@ -1,6 +1,7 @@
 #include "bh_net/UdpEndpoint.hpp"
 
 #include <trantor/net/Channel.h>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <cstring>
 #include <future>
@@ -98,7 +99,7 @@ struct UdpEndpoint::Impl {
     UdpHandlers handlers;
     std::vector<char> recvBuf;
     SocketFd fd = kInvalidFd;
-    std::unique_ptr<trantor::Channel> channel;
+    std::shared_ptr<trantor::Channel> channel;
     bool started = false;
 
     void handleRead(UdpEndpoint& owner) {
@@ -188,7 +189,7 @@ void UdpEndpoint::start() {
 
     impl_->fd = sock;
     impl_->started = true;
-    impl_->channel = std::make_unique<trantor::Channel>(impl_->loop, static_cast<int>(sock));
+    impl_->channel = make_segmented_shared<trantor::Channel>(impl_->loop, static_cast<int>(sock));
     impl_->channel->setReadCallback([this] { impl_->handleRead(*this); });
     impl_->loop->runInLoop([ch = impl_->channel.get()] { ch->enableReading(); });
 }
@@ -197,7 +198,7 @@ void UdpEndpoint::stop() {
     if (!impl_ || !impl_->started) return;
     impl_->started = false;
     if (impl_->channel && impl_->loop) {
-        auto ch = std::shared_ptr<trantor::Channel>(impl_->channel.release());
+        auto ch = std::move(impl_->channel);
         if (impl_->loop->isInLoopThread()) {
             ch->disableAll();
             ch->remove();

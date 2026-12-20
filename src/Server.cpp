@@ -16,6 +16,8 @@
 #include "SimdScan.hpp"
 #include <fstream>
 
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledList.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 
@@ -185,15 +187,30 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
     std::shared_ptr<Http2Session> h2;
 #endif
     std::shared_ptr<WebSocketConnection> ws;
-    std::deque<std::shared_ptr<Http1Stream>> pending;
-    std::string allowedOrigin, altSvc;
+    std::vector<std::shared_ptr<Http1Stream>> pending;
+    std::size_t pendingHead = 0;
+    PooledString allowedOrigin{BlockMemPool::global()};
+    PooledString altSvc{BlockMemPool::global()};
+
+    bool pendingEmpty() const noexcept { return pendingHead >= pending.size(); }
+    void popPending() noexcept {
+        if (pendingHead < pending.size()) {
+            pending[pendingHead++].reset();
+            if (pendingHead == pending.size()) {
+                pending.clear();
+                pendingHead = 0;
+            }
+        }
+    }
     PooledString remoteIp{BlockMemPool::global()};
     std::atomic<std::size_t> remaining;
     std::uint64_t sequence = 0;
     bool closing = false;
 
     explicit ConnectionContext(const ServerConfig& cfg)
-        : parser(cfg.maxBodyBytes), allowedOrigin(cfg.allowedOrigin), altSvc(detail::altSvc(cfg)),
+        : parser(cfg.maxBodyBytes),
+          allowedOrigin(cfg.allowedOrigin, BlockMemPool::global()),
+          altSvc(detail::altSvc(cfg), BlockMemPool::global()),
           remaining(cfg.maxQueuedResponseBytes) {
         parser.setForceHeaderMap(cfg.forceHeaderMap);
     }
@@ -214,18 +231,18 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
 
     void flushReady(const trantor::TcpConnectionPtr& conn) {
         // Only one response at a time may occupy the transport write queue.
-        while (!pending.empty() && pending.front()->ready && conn->connected() &&
+        while (!pendingEmpty() && pending[pendingHead]->ready && conn->connected() &&
                !conn->outputPending()) {
-            auto slot = std::move(pending.front());
-            pending.pop_front();
+            auto slot = std::move(pending[pendingHead]);
+            popPending();
             remaining.fetch_add(slot->reserved);
-            if (!altSvc.empty()) slot->response.addHeader("Alt-Svc", altSvc);
+            if (!altSvc.empty()) slot->response.addHeader("Alt-Svc", altSvc.view());
             writeHttpResponse(conn, std::move(slot->response), slot->keepAlive, slot->isHead,
-                              allowedOrigin, slot->origin.view());
+                              allowedOrigin.view(), slot->origin.view());
             if (!slot->keepAlive) {
-                while (!pending.empty()) {
-                    pending.front()->cancel();
-                    pending.pop_front();
+                while (!pendingEmpty()) {
+                    pending[pendingHead]->cancel();
+                    popPending();
                 }
                 break;
             }
@@ -251,8 +268,11 @@ StreamResult Http1Stream::sendResponse(Response&& value) {
     } while (!ctx->remaining.compare_exchange_weak(available, available - bytes));
     reserved = bytes;
     response = std::move(value);
-    conn->getLoop()->runInLoop([self = shared_from_this(), conn, ctx] {
+    conn->getLoop()->runInLoop([self = shared_from_this()] {
         if (self->cancelled()) return;
+        auto conn = self->connection.lock();
+        auto ctx = self->context.lock();
+        if (!conn || !ctx) return;
         self->ready = true;
         ctx->flushReady(conn);
     });
@@ -261,16 +281,18 @@ StreamResult Http1Stream::sendResponse(Response&& value) {
 
 Response executeRoute(const RouteMatch& matched, Request& req) {
     try {
-        std::function<Response(std::size_t, Request&)> invoke =
-            [&](std::size_t idx, Request& r) -> Response {
-            if (idx >= matched.middlewares.size()) {
-                return matched.handler(r);
+        struct Chain {
+            const RouteMatch& matched;
+            std::size_t idx = 0;
+            Response operator()(Request& r) {
+                if (idx >= matched.middlewares.size()) {
+                    return matched.handler(r);
+                }
+                const auto& mw = matched.middlewares[idx++];
+                return mw(r, [this](Request& nextReq) { return (*this)(nextReq); });
             }
-            return matched.middlewares[idx](r, [&](Request& nextReq) {
-                return invoke(idx + 1, nextReq);
-            });
-        };
-        return invoke(0, req);
+        } chain{matched, 0};
+        return chain(req);
     } catch (const std::exception& e) {
         std::cerr << "bh_http handler: " << e.what() << '\n';
         return Response::text(Status::InternalServerError, "Internal server error");
@@ -382,10 +404,32 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
 
 template<class F>
 auto onLoop(trantor::EventLoop* loop, F fn) {
-    auto task = std::make_shared<std::packaged_task<decltype(fn())()>>(std::move(fn));
-    auto result = task->get_future();
-    loop->queueInLoop([task] { (*task)(); });
-    return result.get();
+    using R = decltype(fn());
+    struct State {
+        std::atomic<bool> done{false};
+        std::exception_ptr error;
+        std::conditional_t<std::is_void_v<R>, char, std::optional<R>> value{};
+    } state;
+    loop->queueInLoop([&state, f = std::move(fn)]() mutable {
+        try {
+            if constexpr (std::is_void_v<R>) {
+                f();
+            } else {
+                state.value.emplace(f());
+            }
+        } catch (...) {
+            state.error = std::current_exception();
+        }
+        state.done.store(true, std::memory_order_release);
+        state.done.notify_one();
+    });
+    while (!state.done.load(std::memory_order_acquire)) {
+        state.done.wait(false, std::memory_order_acquire);
+    }
+    if (state.error) std::rethrow_exception(state.error);
+    if constexpr (!std::is_void_v<R>) {
+        return std::move(*state.value);
+    }
 }
 
 }  // namespace
@@ -420,7 +464,9 @@ struct Server::Impl {
     std::shared_ptr<detail::QuicResources> quicResources;
     std::unique_ptr<Http3Server> h3;
 #endif
-    std::unordered_map<std::string, WebSocketHandlers> wsRoutes;
+    PooledList<PooledString> wsRouteKeys{BlockMemPool::global()};
+    PooledHashMap<std::string_view, WebSocketHandlers> wsRoutes{
+        BlockMemPool::global()};
     std::vector<std::unique_ptr<bh_net::TcpEndpoint>> tcpEndpoints;
     std::vector<std::unique_ptr<bh_net::UdpEndpoint>> udpEndpoints;
     std::vector<std::function<void()>> shutdownCallbacks;
@@ -475,7 +521,12 @@ void Server::ws(std::string path, WebSocketHandlers handlers, Dispatch dispatch)
             }
         };
     }
-    impl_->wsRoutes[std::move(path)] = std::move(handlers);
+    if (auto existing = impl_->wsRoutes.find(path); existing != impl_->wsRoutes.end()) {
+        existing->second = std::move(handlers);
+    } else {
+        impl_->wsRouteKeys.push_back(PooledString(path, BlockMemPool::global()));
+        impl_->wsRoutes.try_emplace(impl_->wsRouteKeys.back().view(), std::move(handlers));
+    }
 }
 
 std::uint16_t Server::listenTcp(std::string host,
@@ -693,7 +744,11 @@ void Server::start() {
 #ifdef BH_HTTP_ENABLE_H2
                 if (ctx->h2) ctx->h2->disconnect();
 #endif
-                for (auto& stream : ctx->pending) stream->cancel();
+                for (std::size_t i = ctx->pendingHead; i < ctx->pending.size(); ++i) {
+                    ctx->pending[i]->cancel();
+                }
+                ctx->pending.clear();
+                ctx->pendingHead = 0;
                 if (ctx->ws) ctx->ws->onDisconnected();
             }
             conn->clearContext();
@@ -739,7 +794,7 @@ void Server::start() {
             ctx->remoteIp = conn->peerAddr().toIp();
         }
         while (!ctx->closing && buf->readableBytes() && !impl_->stopped) {
-            if (ctx->pending.size() >= config_.maxPipelineDepth) {
+            if (ctx->pending.size() - ctx->pendingHead >= config_.maxPipelineDepth) {
                 fail(Status::ServiceUnavailable);
                 return;
             }
@@ -752,10 +807,10 @@ void Server::start() {
 
             // Check WebSocket upgrade
             if (item.isWebSocketUpgrade && item.request.method() == Method::Get) {
-                const auto wsIt = impl_->wsRoutes.find(std::string(item.request.path()));
+                const auto wsIt = impl_->wsRoutes.find(item.request.path());
                 if (wsIt != impl_->wsRoutes.end()) {
                     const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request);
-                    if (handshake.empty() || !ctx->pending.empty() || conn->outputPending())
+                    if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
                         return fail(Status::BadRequest);
                     conn->send(handshake);
                     auto wsConn = make_segmented_shared<WebSocketConnection>(
@@ -851,7 +906,7 @@ void Server::drain() {
                     }
 #endif
                     if (ctx) ctx->flushReady(conn);
-                    if (conn->outputPending() || (ctx && !ctx->pending.empty())) busy = true;
+                    if (conn->outputPending() || (ctx && !ctx->pendingEmpty())) busy = true;
                     else conn->shutdown();
                 });
             }

@@ -137,14 +137,14 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
             } else {
                 fragmented_ = true;
                 fragmentedBinary_ = (opcode == 0x2);
-                fragmentBuffer_.assign(unmasked.data(), unmasked.size());
+                fragmentBuffer_.assign(std::string_view(unmasked.data(), unmasked.size()));
             }
             continue;
         }
         if (opcode == 0x0) {
             if (!fragmented_) return false;
             if (fragmentBuffer_.size() + unmasked.size() > maxMessageBytes_) return false;
-            fragmentBuffer_.append(unmasked.data(), unmasked.size());
+            fragmentBuffer_.append(std::string_view(unmasked.data(), unmasked.size()));
             if (fin) {
                 fragmented_ = false;
                 auto complete = std::move(fragmentBuffer_);

@@ -21,7 +21,7 @@
     (defined(__APPLE__) && defined(__MACH__))
 #define USE_KQUEUE
 #include <memory>
-#include <unordered_map>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <vector>
 using EventList = std::vector<struct kevent>;
 #endif
@@ -44,8 +44,8 @@ class KQueue : public Poller
     static const int kInitEventListSize = 16;
     int kqfd_;
     EventList events_;
-    using ChannelMap = std::unordered_map<int, std::pair<int, Channel *>>;
-    ChannelMap channels_;
+    using ChannelMap = PooledHashMap<int, std::pair<int, Channel *>>;
+    ChannelMap channels_{BlockMemPool::global()};
 
     void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
     void update(Channel *channel);

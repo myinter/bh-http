@@ -42,7 +42,7 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
     UdpPeer peer;
     std::size_t maxDatagramBytes = 65507;
     SocketFd fd = kInvalidFd;
-    std::unique_ptr<trantor::Channel> channel;
+    SegmentedUniquePtr<trantor::Channel> channel;
     std::vector<char> recvBuf;
     std::atomic<bool> closed{false};
 
@@ -60,7 +60,7 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
         if (fd == kInvalidFd) return false;
         setNonBlocking(fd);
 
-        channel = std::make_unique<trantor::Channel>(loop, static_cast<int>(fd));
+        channel = make_segmented_unique<trantor::Channel>(loop, static_cast<int>(fd));
         std::weak_ptr<Impl> weak = shared_from_this();
         channel->setReadCallback([weak]() {
             auto self = weak.lock();
@@ -113,7 +113,7 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
 };
 
 UdpClient::UdpClient(trantor::EventLoop* loop, std::string host, std::uint16_t port, std::size_t maxDatagramBytes)
-    : impl_(std::make_shared<Impl>(loop, host, port, maxDatagramBytes)) {}
+    : impl_(make_segmented_shared<Impl>(loop, host, port, maxDatagramBytes)) {}
 
 UdpClient::~UdpClient() { close(); }
 
@@ -127,7 +127,7 @@ bool UdpClient::send(std::string_view datagram) {
 
 ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                                                  std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<ClientOpState<PooledString>>();
+    auto state = make_segmented_shared<ClientOpState<PooledString>>();
     auto self = impl_;
     PooledString copy(datagram, BlockMemPool::global());
     return ClientAwaitable<PooledString>(

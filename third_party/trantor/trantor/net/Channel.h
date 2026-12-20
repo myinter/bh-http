@@ -16,6 +16,7 @@
 
 #include <trantor/utils/Logger.h>
 #include <trantor/utils/NonCopyable.h>
+#include <trantor/utils/PooledFunc.h>
 #include <trantor/exports.h>
 #include <functional>
 #include <assert.h>
@@ -32,7 +33,7 @@ class EventLoop;
 class TRANTOR_EXPORT Channel : NonCopyable
 {
   public:
-    using EventCallback = std::function<void()>;
+    using EventCallback = PooledFunc;
     /**
      * @brief Construct a new Channel instance.
      *

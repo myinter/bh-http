@@ -17,6 +17,8 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/utils/Logger.h>
 #include <trantor/exports.h>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <map>
 #include <deque>
 #include <vector>
@@ -33,7 +35,7 @@ namespace trantor
 {
 using EntryPtr = std::shared_ptr<void>;
 
-using EntryBucket = std::unordered_set<EntryPtr>;
+using EntryBucket = PooledHashMap<EntryPtr, uint8_t>;
 using BucketQueue = std::deque<EntryBucket>;
 
 /**

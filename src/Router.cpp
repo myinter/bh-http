@@ -276,16 +276,18 @@ Response Router::dispatchLocal(Request& request) const {
                    : Response::text(Status::NotFound, "Not Found");
     }
 
-    std::function<Response(std::size_t, Request&)> invoke =
-        [&](std::size_t idx, Request& req) -> Response {
-        if (idx >= matched.middlewares.size()) {
-            return matched.handler(req);
+    struct Chain {
+        const RouteMatch& matched;
+        std::size_t idx = 0;
+        Response operator()(Request& req) {
+            if (idx >= matched.middlewares.size()) {
+                return matched.handler(req);
+            }
+            const auto& mw = matched.middlewares[idx++];
+            return mw(req, [this](Request& nextReq) { return (*this)(nextReq); });
         }
-        return matched.middlewares[idx](req, [&](Request& nextReq) {
-            return invoke(idx + 1, nextReq);
-        });
-    };
-    return invoke(0, request);
+    } chain{matched, 0};
+    return chain(request);
 }
 
 }  // namespace bh_http

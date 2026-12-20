@@ -27,12 +27,12 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
     Impl(trantor::EventLoop* l, TcpClientConfig cfg, std::shared_ptr<ICodec> c)
         : loop(l),
           config(std::move(cfg)),
-          codec(c ? std::move(c) : std::make_shared<LengthFieldCodec>(config.maxMessageBytes)) {}
+          codec(c ? std::move(c) : make_segmented_shared<LengthFieldCodec>(config.maxMessageBytes)) {}
 
     void ensureClientOnLoop() {
         if (client || closed.load(std::memory_order_relaxed)) return;
         trantor::InetAddress addr(config.host, config.port);
-        client = std::make_shared<trantor::TcpClient>(loop, addr, "bh_net_tcp_client");
+        client = make_segmented_shared<trantor::TcpClient>(loop, addr, "bh_net_tcp_client");
         if (config.useTls) {
             auto tls = trantor::TLSPolicy::defaultClientPolicy();
             tls->setHostname(config.host);
@@ -113,12 +113,12 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
 };
 
 TcpClient::TcpClient(trantor::EventLoop* loop, TcpClientConfig config, std::shared_ptr<ICodec> codec)
-    : impl_(std::make_shared<Impl>(loop, std::move(config), std::move(codec))) {}
+    : impl_(make_segmented_shared<Impl>(loop, std::move(config), std::move(codec))) {}
 
 TcpClient::~TcpClient() { close(); }
 
 ClientAwaitable<void> TcpClient::connect() {
-    auto state = std::make_shared<ClientOpState<void>>();
+    auto state = make_segmented_shared<ClientOpState<void>>();
     if (impl_->connected.load(std::memory_order_acquire)) {
         state->tryComplete(ClientResult<void>::ok());
         return ClientAwaitable<void>(std::move(state));
@@ -151,7 +151,7 @@ ClientAwaitable<void> TcpClient::connect() {
 
 ClientAwaitable<PooledString> TcpClient::request(std::string_view payload,
                                                  std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<ClientOpState<PooledString>>();
+    auto state = make_segmented_shared<ClientOpState<PooledString>>();
     auto self = impl_;
     PooledString copy(payload, BlockMemPool::global());
     return ClientAwaitable<PooledString>(

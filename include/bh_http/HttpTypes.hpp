@@ -132,6 +132,8 @@ public:
     // 超出条目数或总字节数门槛时自动升级回退到 PooledHashMap。
     static constexpr std::size_t kFlatHeaderMaxCount = 32;
     static constexpr std::size_t kFlatHeaderMaxBytes = 4096;
+    static constexpr std::size_t kFlatQueryMaxCount = 16;
+    static constexpr std::size_t kFlatQueryMaxBytes = 1024;
 
     Request(Method method = Method::Get, std::string_view target = "/")
         : method_(method), target_(target, BlockMemPool::global()) {}
@@ -243,8 +245,17 @@ public:
         borrowedBody_.reset();
         remoteIp_.clear();
         flatHeaderCount_ = 0;
+        flatQueryCount_ = 0;
         params_.clear();
-        if (!query_.empty()) query_.clear();
+        if (usingQueryMap_) {
+            query_.clear();
+            usingQueryMap_ = false;
+        }
+        if (queryArena_.capacity() > kFlatQueryMaxBytes) {
+            queryArena_ = PooledString(BlockMemPool::global());
+        } else {
+            queryArena_.clear();
+        }
 
         if (headerArena_.capacity() > kFlatHeaderMaxBytes) {
             headerArena_ = PooledString(BlockMemPool::global());
@@ -270,14 +281,96 @@ public:
     }
 
     void setQueryParam(std::string_view name, std::string_view value) {
-        query_[PooledString(name, BlockMemPool::global())] =
-            PooledString(value, BlockMemPool::global());
+        if (usingQueryMap_) {
+            query_[PooledString(name, BlockMemPool::global())] =
+                PooledString(value, BlockMemPool::global());
+            return;
+        }
+        const auto arena = queryArena_.view();
+        const char* base = arena.data();
+        const auto aliases = [&](std::string_view s) {
+            const std::less<const char*> before;
+            return !s.empty() && !before(s.data(), base) && before(s.data(), base + arena.size());
+        };
+        if (!arena.empty() && (aliases(name) || aliases(value))) {
+            const PooledString nameCopy(name, BlockMemPool::threadLocal());
+            const PooledString valueCopy(value, BlockMemPool::threadLocal());
+            return setQueryParam(nameCopy.view(), valueCopy.view());
+        }
+        for (std::size_t i = 0; i < flatQueryCount_; ++i) {
+            auto& s = flatQueries_[i];
+            if (s.nameLen == name.size() &&
+                (s.nameLen == 0 || std::memcmp(base + s.nameOff, name.data(), s.nameLen) == 0)) {
+                if (queryArena_.size() + value.size() > kFlatQueryMaxBytes) {
+                    promoteQueriesToMap();
+                    query_[PooledString(name, BlockMemPool::global())] =
+                        PooledString(value, BlockMemPool::global());
+                    return;
+                }
+                const auto valOff = static_cast<std::uint32_t>(queryArena_.size());
+                queryArena_.append(value);
+                s.valOff = valOff;
+                s.valLen = static_cast<std::uint32_t>(value.size());
+                return;
+            }
+        }
+        if (flatQueryCount_ >= kFlatQueryMaxCount ||
+            queryArena_.size() + name.size() + value.size() > kFlatQueryMaxBytes) {
+            promoteQueriesToMap();
+            query_[PooledString(name, BlockMemPool::global())] =
+                PooledString(value, BlockMemPool::global());
+            return;
+        }
+        if (flatQueryCount_ == 0 && queryArena_.capacity() < 128) {
+            queryArena_.reserve(128);
+        }
+        const auto nameOff = static_cast<std::uint32_t>(queryArena_.size());
+        queryArena_.append(name);
+        const auto valOff = static_cast<std::uint32_t>(queryArena_.size());
+        queryArena_.append(value);
+        flatQueries_[flatQueryCount_++] = HeaderSlice{
+            nameOff,
+            static_cast<std::uint32_t>(name.size()),
+            valOff,
+            static_cast<std::uint32_t>(value.size()),
+        };
     }
 
     std::string_view queryParam(std::string_view name, std::string_view fallback = {}) const {
+        if (!usingQueryMap_) {
+            const char* base = queryArena_.data();
+            for (std::size_t i = 0; i < flatQueryCount_; ++i) {
+                const auto& s = flatQueries_[i];
+                if (s.nameLen == name.size() &&
+                    (s.nameLen == 0 || std::memcmp(base + s.nameOff, name.data(), s.nameLen) == 0)) {
+                    return std::string_view(base + s.valOff, s.valLen);
+                }
+            }
+            return fallback;
+        }
         PooledString key(name, BlockMemPool::threadLocal());
         const auto it = query_.find(key);
         return it == query_.end() ? fallback : it->second.view();
+    }
+
+    std::size_t queryCount() const noexcept {
+        return usingQueryMap_ ? query_.size() : flatQueryCount_;
+    }
+
+    template <typename Fn>
+    void forEachQueryParam(Fn&& fn) const {
+        if (!usingQueryMap_) {
+            const char* base = queryArena_.data();
+            for (std::size_t i = 0; i < flatQueryCount_; ++i) {
+                const auto& s = flatQueries_[i];
+                fn(std::string_view(base + s.nameOff, s.nameLen),
+                   std::string_view(base + s.valOff, s.valLen));
+            }
+            return;
+        }
+        for (const auto& [k, v] : query_) {
+            fn(k.view(), v.view());
+        }
     }
 
     const PooledHashMap<PooledString, PooledString, std::hash<std::string_view>>&
@@ -318,6 +411,21 @@ private:
         usingHeaderMap_ = true;
     }
 
+    void promoteQueriesToMap() {
+        if (usingQueryMap_) return;
+        const char* base = queryArena_.data();
+        for (std::size_t i = 0; i < flatQueryCount_; ++i) {
+            const auto& s = flatQueries_[i];
+            query_[PooledString(std::string_view(base + s.nameOff, s.nameLen),
+                                BlockMemPool::global())] =
+                PooledString(std::string_view(base + s.valOff, s.valLen),
+                             BlockMemPool::global());
+        }
+        flatQueryCount_ = 0;
+        queryArena_.clear();
+        usingQueryMap_ = true;
+    }
+
     Method method_;
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
@@ -327,6 +435,10 @@ private:
     std::array<HeaderSlice, kFlatHeaderMaxCount> flatHeaders_{};
     std::size_t flatHeaderCount_ = 0;
     bool usingHeaderMap_ = false;
+    PooledString queryArena_{BlockMemPool::global()};
+    std::array<HeaderSlice, kFlatQueryMaxCount> flatQueries_{};
+    std::size_t flatQueryCount_ = 0;
+    bool usingQueryMap_ = false;
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> headers_{
         BlockMemPool::global()};
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{

@@ -85,8 +85,8 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      TLSPolicyPtr policy,
                                      SSLContextPtr ctx)
     : loop_(loop),
-      ioChannelPtr_(new Channel(loop, socketfd)),
-      socketPtr_(new Socket(socketfd)),
+      ioChannelPtr_(make_segmented_unique<Channel>(loop, socketfd)),
+      socketPtr_(make_segmented_unique<Socket>(socketfd)),
       peerAddr_(peerAddr)
 {
     LOG_TRACE << "new connection:" << peerAddr.toIpPort();

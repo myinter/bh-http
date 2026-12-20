@@ -39,7 +39,10 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
     wheels_.resize(wheelsNum_);
     for (size_t i = 0; i < wheelsNum_; ++i)
     {
-        wheels_[i].resize(bucketsNumPerWheel_);
+        for (size_t j = 0; j < bucketsNumPerWheel_; ++j)
+        {
+            wheels_[i].emplace_back(BlockMemPool::global());
+        }
     }
     timerId_ = loop_->runEvery(ticksInterval_, [this]() {
         ++ticksCounter_;
@@ -49,14 +52,9 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
         {
             if ((t % pow) == 0)
             {
-                EntryBucket tmp;
-                {
-                    // use tmp val to make this critical area as short as
-                    // possible.
-                    wheels_[i].front().swap(tmp);
-                    wheels_[i].pop_front();
-                    wheels_[i].push_back(EntryBucket());
-                }
+                EntryBucket tmp = std::move(wheels_[i].front());
+                wheels_[i].pop_front();
+                wheels_[i].emplace_back(BlockMemPool::global());
             }
             pow = pow * bucketsNumPerWheel_;
         }
@@ -101,7 +99,7 @@ void TimingWheel::insertEntryInloop(size_t delay, EntryPtr entryPtr)
     {
         if (delay <= bucketsNumPerWheel_)
         {
-            wheels_[i][delay - 1].insert(entryPtr);
+            wheels_[i][delay - 1].try_emplace(entryPtr, uint8_t{1});
             break;
         }
         if (i < (wheelsNum_ - 1))
@@ -112,14 +110,15 @@ void TimingWheel::insertEntryInloop(size_t delay, EntryPtr entryPtr)
                     {
                         wheels_[i][(delay + (t % bucketsNumPerWheel_) - 1) %
                                    bucketsNumPerWheel_]
-                            .insert(entryPtr);
+                            .try_emplace(entryPtr, uint8_t{1});
                     }
                 });
         }
         else
         {
             // delay is too long to put entry at valid position in wheels;
-            wheels_[i][bucketsNumPerWheel_ - 1].insert(entryPtr);
+            wheels_[i][bucketsNumPerWheel_ - 1].try_emplace(entryPtr,
+                                                                 uint8_t{1});
         }
         delay = (delay + (t % bucketsNumPerWheel_) - 1) / bucketsNumPerWheel_;
         t = t / bucketsNumPerWheel_;

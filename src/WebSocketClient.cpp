@@ -241,13 +241,13 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 };
 
 WebSocketClient::WebSocketClient(trantor::EventLoop* loop, WebSocketClientConfig config)
-    : impl_(std::make_shared<Impl>(loop, config)) {}
+    : impl_(make_segmented_shared<Impl>(loop, config)) {}
 
 WebSocketClient::~WebSocketClient() { close(); }
 
 bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                                                        std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<bh_net::ClientOpState<void>>();
+    auto state = make_segmented_shared<bh_net::ClientOpState<void>>();
     ParsedWsUrl parsed;
     if (!parseWsUrl(url, parsed)) {
         state->tryComplete(bh_net::ClientResult<void>::fail(bh_net::ClientError::InvalidArgument));
@@ -268,7 +268,7 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                     self->connectState = st;
                 }
                 trantor::InetAddress addr(parsed.host, parsed.port);
-                self->client = std::make_shared<trantor::TcpClient>(self->loop, addr, "bh_ws_client");
+                self->client = make_segmented_shared<trantor::TcpClient>(self->loop, addr, "bh_ws_client");
                 if (parsed.wss) {
                     auto tls = trantor::TLSPolicy::defaultClientPolicy();
                     tls->setHostname(parsed.host);
@@ -368,7 +368,7 @@ bool WebSocketClient::sendPing(std::string_view payload) {
 }
 
 bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<bh_net::ClientOpState<WebSocketMessage>>();
+    auto state = make_segmented_shared<bh_net::ClientOpState<WebSocketMessage>>();
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         if (!impl_->pendingMessages.empty()) {

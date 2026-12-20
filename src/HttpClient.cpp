@@ -605,14 +605,14 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         loop->runInLoop([self, loop, url = std::move(url), key, wire = std::move(wire), isHead,
                          effectiveTimeout, state, reqMethod, reqContentType, reqAuth, reqAccept,
                          reqBodyCopy = std::move(reqBodyCopy)]() mutable {
-            auto pc = std::make_shared<PooledConn>();
+            auto pc = make_segmented_shared<PooledConn>();
             pc->loop = loop;
             pc->key = key;
             pc->activeState = state;
             pc->parser.reset(isHead, self->config.maxResponseBodyBytes);
 
             trantor::InetAddress addr(url.host, url.port);
-            pc->client = std::make_shared<trantor::TcpClient>(loop, addr, "bh_http_client");
+            pc->client = make_segmented_shared<trantor::TcpClient>(loop, addr, "bh_http_client");
             if (url.https) {
                 auto tls = trantor::TLSPolicy::defaultClientPolicy();
                 tls->setHostname(url.host);
@@ -816,13 +816,13 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
 };
 
 HttpClient::HttpClient(trantor::EventLoop* loop, HttpClientConfig config)
-    : impl_(std::make_shared<Impl>()) {
+    : impl_(make_segmented_shared<Impl>()) {
     impl_->singleLoop = loop;
     impl_->config = config;
 }
 
 HttpClient::HttpClient(trantor::EventLoopThreadPool* ioPool, HttpClientConfig config)
-    : impl_(std::make_shared<Impl>()) {
+    : impl_(make_segmented_shared<Impl>()) {
     impl_->ioPool = ioPool;
     impl_->config = config;
 }
@@ -832,7 +832,7 @@ HttpClient::~HttpClient() { close(); }
 bh_net::ClientAwaitable<Response> HttpClient::send(std::string_view url,
                                                    Request req,
                                                    std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<bh_net::ClientOpState<Response>>();
+    auto state = make_segmented_shared<bh_net::ClientOpState<Response>>();
     ParsedUrl parsed;
     if (!parseUrl(url, parsed)) {
         state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::InvalidArgument));

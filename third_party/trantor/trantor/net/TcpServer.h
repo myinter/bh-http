@@ -13,6 +13,7 @@
  */
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/exports.h>
 #include <trantor/net/EventLoopThreadPool.h>
@@ -279,7 +280,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     EventLoop *loop_;
     std::unique_ptr<Acceptor> acceptorPtr_;
     std::string serverName_;
-    std::set<TcpConnectionPtr> connSet_;
+    PooledHashMap<TcpConnectionPtr, uint8_t> connSet_{BlockMemPool::global()};
 
     RecvMessageCallback recvMessageCallback_;
     ConnectionCallback connectionCallback_;

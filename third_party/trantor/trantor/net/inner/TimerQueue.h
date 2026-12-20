@@ -20,7 +20,8 @@
 #include <queue>
 #include <memory>
 #include <atomic>
-#include <unordered_set>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 namespace trantor
 {
 // class Timer;
@@ -66,11 +67,11 @@ class TimerQueue : NonCopyable
 
     bool callingExpiredTimers_;
     bool insert(const TimerPtr &timePtr);
-    std::vector<TimerPtr> getExpired();
-    void reset(const std::vector<TimerPtr> &expired, const TimePoint &now);
-    std::vector<TimerPtr> getExpired(const TimePoint &now);
+    void getExpired(const TimePoint &now, PooledVector<TimerPtr> &expired);
+    void reset(const PooledVector<TimerPtr> &expired, const TimePoint &now);
 
   private:
-    std::unordered_set<uint64_t> timerIdSet_;
+    PooledHashMap<uint64_t, uint8_t> timerIdSet_{BlockMemPool::global()};
+    PooledVector<TimerPtr> expiredScratch_{BlockMemPool::global()};
 };
 }  // namespace trantor
