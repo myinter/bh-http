@@ -524,13 +524,15 @@ End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical 
 
 | 框架与模式 / Framework & Mode | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
 | :--- | :---: | :---: | :---: |
-| **`bh-http`**（扁平 Arena Header + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T） | **118,547 req/s** | **29.6 µs** | **77.2 µs** |
-| **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T） | **80,327 req/s** | **39.3 µs** | **155.2 µs** |
-| **`bh-http`**（扁平 Arena Header + `Dispatch::Worker`，2 I/O + 2 Worker） | **79,700 req/s** | **45.2 µs** | **108.8 µs** |
+| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T） | **122,438 req/s** | **28.1 µs** | **79.4 µs** |
+| **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T） | **101,877 req/s** | **32.2 µs** | **115.0 µs** |
+| **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Worker`，2 I/O + 2 Worker） | **78,652 req/s** | **44.5 µs** | **124.9 µs** |
 | **Rust Axum**（Tokio 4 线程 / Tokio 4T） | 71,224 req/s | 46.1 µs | 98.3 µs |
 | **Rust Axum**（Tokio 2 线程 / Tokio 2T） | 67,627 req/s | 49.2 µs | 102.6 µs |
 | **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T） | 56,943 req/s | 48.7 µs | 111.2 µs |
 | **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T） | 49,894 req/s | 53.8 µs | 162.7 µs |
+
+> **2026-12-20 极限基线更新（Apple M1 / Clang 21 / `Release -O3`）**：以上 3 条 `bh-http` 数据来自 `Flat Query Arena` + `PooledList` 节点 `SegmentedObjectPool` 化 + `sendResponse` 16B 内联捕获后的稳态实测（`HttpParser [B]` 峰值达 **728,783 req/s / 1,372.2 ns**，`Dispatch::Inline` 峰值曾达 **127,308 req/s / P50 24.9 µs**；3 轮均值与完整对比见仓库 [docs/performance.md](../../../docs/performance.md) 第 8 节）。Hical 与 Rust Axum 行仍保留原 Xeon 6 参考值，待同机重测后更新。
 
 ---
 
