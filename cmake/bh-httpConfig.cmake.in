@@ -4,7 +4,7 @@ include(CMakeFindDependencyMacro)
 
 find_dependency(Threads)
 find_dependency(OpenSSL)
-find_dependency(BHCppHPToolKit 0.2.11 CONFIG)
+find_dependency(BHCppHPToolKit 0.2.12 CONFIG)
 if(@BH_HTTP_ENABLE_H2@ OR @BH_HTTP_ENABLE_H3@)
   find_dependency(PkgConfig)
 endif()
