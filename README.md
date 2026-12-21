@@ -520,19 +520,15 @@ End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical 
 
 - **参考环境 / Environment**：Intel Xeon 6（4 P-cores, Granite Rapids）· Alibaba Linux 4 · GCC 14 (`Release -O3`) · `rustc` stable (`--release`, `lto="thin"`)
 
-| 框架与模式 / Framework & Mode                                                                         | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
-| :---------------------------------------------------------------------------------------------------- | :-----------------------: | :--------------------: | :--------------------: |
+| 框架与模式 / Framework & Mode                                                                           | 吞吐量 / Throughput (QPS) | P50 延迟 / P50 Latency | P99 延迟 / P99 Latency |
+| :------------------------------------------------------------------------------------------------------ | :-----------------------: | :--------------------: | :--------------------: |
 | **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Inline`，2T / Flat Arena + Inline, 2T）\* |  **125,447 req/s**  |   **25.9 µs**   |   **90.9 µs**   |
 | **`bh-http`**（`PooledHashMap` Header + `Dispatch::Inline`，2T / HashMap + Inline, 2T）\*   |  **103,191 req/s**  |   **32.4 µs**   |  **107.8 µs**  |
 | **`bh-http`**（扁平 Arena Header+Query + `Dispatch::Worker`，2 I/O + 2 Worker）\*             |  **79,645 req/s**  |   **45.2 µs**   |  **110.2 µs**  |
-| **Rust Axum**（Tokio 4 线程 / Tokio 4T）                                                        |       71,224 req/s       |        46.1 µs        |        98.3 µs        |
-| **Rust Axum**（Tokio 2 线程 / Tokio 2T）                                                        |       67,627 req/s       |        49.2 µs        |       102.6 µs       |
-| **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T）                           |       56,943 req/s       |        48.7 µs        |       111.2 µs       |
-| **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T）                                 |       49,894 req/s       |        53.8 µs        |       162.7 µs       |
-
-> \* 注：`bh-http` 最新 `B4` 数据采自 **Apple M1 / Apple Clang 21.0.0 (`Release -O3`)** 同批次 `bh-bench`（详见仓库 [docs/performance.md](../../../docs/performance.md) 第 10 节），同批次 3 轮均值为 `Flat Arena + Inline` **`109.1k req/s`（P50 `31.6µs` / P99 `90.6µs`）**、`Flat Arena + Worker` **`74.7k req/s`（P50 `48.7µs` / P99 `117.9µs`）**；Axum 与 Hical 为上述 Xeon 6 参考环境历史实测数据，跨平台数值仅供参考。
-
-## Tips：生产构建优化（LTO & PGO）
+| **Rust Axum**（Tokio 4 线程 / Tokio 4T）                                                          |       71,224 req/s       |        46.1 µs        |        98.3 µs        |
+| **Rust Axum**（Tokio 2 线程 / Tokio 2T）                                                          |       67,627 req/s       |        49.2 µs        |       102.6 µs       |
+| **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T）                             |       56,943 req/s       |        48.7 µs        |       111.2 µs       |
+| **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T）                                   |       49,894 req/s       |        53.8 µs        |       162.7 µs       |
 
 **Production Build Tips: LTO & PGO**
 
