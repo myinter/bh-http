@@ -50,6 +50,7 @@ public:
     }
 
     void send(std::shared_ptr<const PooledString> payload, bool binary = true) override;
+    void sendShared(const std::shared_ptr<const PooledString>& payload, bool binary = true) override;
     void send(std::string_view payload, bool binary = true) override;
     void sendPing(std::string_view payload = {});
     void close() override;

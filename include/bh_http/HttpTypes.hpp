@@ -69,6 +69,7 @@ public:
     static constexpr std::size_t kMaxParams = 8;
 
     void clear() noexcept { count_ = 0; }
+    void truncate(std::size_t n) noexcept { if (n < count_) count_ = n; }
 
     bool add(std::string_view name, std::string_view value) noexcept {
         if (count_ >= kMaxParams) return false;
@@ -206,9 +207,8 @@ public:
             headerArena_.reserve(512);
         }
         const auto nameOff = static_cast<std::uint32_t>(headerArena_.size());
-        headerArena_.append(lowerName);
-        const auto valOff = static_cast<std::uint32_t>(headerArena_.size());
-        headerArena_.append(value);
+        const auto valOff = static_cast<std::uint32_t>(nameOff + lowerName.size());
+        headerArena_.appendPair(lowerName, value);
         flatHeaders_[flatHeaderCount_++] = HeaderSlice{
             nameOff,
             static_cast<std::uint32_t>(lowerName.size()),
@@ -325,9 +325,8 @@ public:
             queryArena_.reserve(128);
         }
         const auto nameOff = static_cast<std::uint32_t>(queryArena_.size());
-        queryArena_.append(name);
-        const auto valOff = static_cast<std::uint32_t>(queryArena_.size());
-        queryArena_.append(value);
+        const auto valOff = static_cast<std::uint32_t>(nameOff + name.size());
+        queryArena_.appendPair(name, value);
         flatQueries_[flatQueryCount_++] = HeaderSlice{
             nameOff,
             static_cast<std::uint32_t>(name.size()),
@@ -524,11 +523,21 @@ public:
     Status status() const noexcept { return status_; }
     void setStatus(Status s) noexcept { status_ = s; }
 
-    void setContentType(std::string_view type) { contentType_ = type; }
-    std::string_view contentType() const noexcept { return contentType_.view(); }
+    void setContentType(std::string_view type) {
+        defaultContentType_ = false;
+        contentType_ = type;
+    }
+    std::string_view contentType() const noexcept {
+        return defaultContentType_ ? std::string_view("application/octet-stream") : contentType_.view();
+    }
 
-    void setCacheControl(std::string_view cacheControl) { cacheControl_ = cacheControl; }
-    std::string_view cacheControl() const noexcept { return cacheControl_.view(); }
+    void setCacheControl(std::string_view cacheControl) {
+        defaultCacheControl_ = false;
+        cacheControl_ = cacheControl;
+    }
+    std::string_view cacheControl() const noexcept {
+        return defaultCacheControl_ ? std::string_view("no-store") : cacheControl_.view();
+    }
 
     void setCookie(const Cookie& cookie) { setCookie_ = cookie.serialize(); }
     void setRawCookie(std::string_view raw) { setCookie_ = raw; }
@@ -593,8 +602,10 @@ private:
     PooledString filePath_{BlockMemPool::global()};
     std::size_t fileOffset_ = 0;
     std::size_t fileSize_ = 0;
-    PooledString contentType_{"application/octet-stream", BlockMemPool::global()};
-    PooledString cacheControl_{"no-store", BlockMemPool::global()};
+    PooledString contentType_{BlockMemPool::global()};
+    PooledString cacheControl_{BlockMemPool::global()};
+    bool defaultContentType_ = true;
+    bool defaultCacheControl_ = true;
     PooledString setCookie_{BlockMemPool::global()};
     PooledVector<std::pair<PooledString, PooledString>> extraHeaders_{BlockMemPool::global()};
 };

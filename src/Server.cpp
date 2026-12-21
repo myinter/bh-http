@@ -30,10 +30,12 @@
 
 #include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <csignal>
 #include <deque>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -72,7 +74,10 @@ const char* reasonPhrase(Status status) noexcept {
 }
 
 bool hasHeaderControl(std::string_view sv) noexcept {
-    return sv.find_first_of("\r\n\0", 0, 3) != std::string_view::npos;
+    for (char c : sv) {
+        if (c == '\r' || c == '\n' || c == '\0') return true;
+    }
+    return false;
 }
 
 void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
@@ -199,6 +204,13 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
             if (pendingHead == pending.size()) {
                 pending.clear();
                 pendingHead = 0;
+            } else if (pendingHead >= 64 && pendingHead * 2 >= pending.size()) {
+                const std::size_t live = pending.size() - pendingHead;
+                for (std::size_t i = 0; i < live; ++i) {
+                    pending[i] = std::move(pending[pendingHead + i]);
+                }
+                pending.resize(live);
+                pendingHead = 0;
             }
         }
     }
@@ -223,7 +235,9 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
         stream->id = ++sequence;
         stream->keepAlive = keepAlive;
         stream->isHead = isHead;
-        stream->origin = origin;
+        if (!allowedOrigin.empty() && !origin.empty()) {
+            stream->origin = origin;
+        }
         pending.push_back(stream);
         closing = !keepAlive;
         return stream;
@@ -277,6 +291,39 @@ StreamResult Http1Stream::sendResponse(Response&& value) {
         ctx->flushReady(conn);
     });
     return StreamResult::Accepted;
+}
+
+Response executeRouteRef(const RouteRef& matched, Request& req) {
+    try {
+        struct Chain {
+            const RouteRef& matched;
+            std::size_t idx = 0;
+            Response operator()(Request& r) {
+                const std::size_t gSize =
+                    matched.globalMiddlewares ? matched.globalMiddlewares->size() : 0;
+                const std::size_t rSize =
+                    matched.routeMiddlewares ? matched.routeMiddlewares->size() : 0;
+                if (idx < gSize) {
+                    const auto& mw = (*matched.globalMiddlewares)[idx++];
+                    return mw(r, [this](Request& nextReq) { return (*this)(nextReq); });
+                }
+                const std::size_t rIdx = idx - gSize;
+                if (rIdx < rSize) {
+                    ++idx;
+                    const auto& mw = (*matched.routeMiddlewares)[rIdx];
+                    return mw(r, [this](Request& nextReq) { return (*this)(nextReq); });
+                }
+                return (*matched.handler)(r);
+            }
+        } chain{matched, 0};
+        return chain(req);
+    } catch (const std::exception& e) {
+        std::cerr << "bh_http handler: " << e.what() << '\n';
+        return Response::text(Status::InternalServerError, "Internal server error");
+    } catch (...) {
+        std::cerr << "bh_http handler: unknown exception\n";
+        return Response::text(Status::InternalServerError, "Internal server error");
+    }
 }
 
 Response executeRoute(const RouteMatch& matched, Request& req) {
@@ -372,28 +419,43 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
         return;
     }
 
-    PathParams params;
-    const auto matched = router.match(request.method(), request.path(), params);
+    const auto matched = router.matchRef(request.method(), request.path(), request.params());
     if (!matched.found) {
         const auto code = matched.methodNotAllowed ? Status::MethodNotAllowed : Status::NotFound;
         stream->sendResponse(Response::text(code, reasonPhrase(code)));
         return;
     }
-    request.params() = params;
     if (matched.asyncHandler) {
         recycler.active = false;
         if (!pool.dispatchLazy([&] {
-            return matched.asyncHandler(std::move(request), stream);
+            return (*matched.asyncHandler)(std::move(request), stream);
         })) {
             recycler.active = true;
             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
         }
     } else if (matched.dispatch == Dispatch::Inline) {
-        stream->sendResponse(executeRoute(matched, request));
+        stream->sendResponse(executeRouteRef(matched, request));
     } else {
         recycler.active = false;
         if (!pool.dispatchLazy([&] {
-            return runWorkerRequest(stream, std::move(request), std::move(matched),
+            RouteMatch copy;
+            copy.found = true;
+            copy.dispatch = matched.dispatch;
+            if (matched.handler) copy.handler = *matched.handler;
+            const std::size_t gSize =
+                matched.globalMiddlewares ? matched.globalMiddlewares->size() : 0;
+            const std::size_t rSize =
+                matched.routeMiddlewares ? matched.routeMiddlewares->size() : 0;
+            if (gSize + rSize > 0) {
+                copy.middlewares.reserve(gSize + rSize);
+                if (matched.globalMiddlewares) {
+                    for (const auto& mw : *matched.globalMiddlewares) copy.middlewares.push_back(mw);
+                }
+                if (matched.routeMiddlewares) {
+                    for (const auto& mw : *matched.routeMiddlewares) copy.middlewares.push_back(mw);
+                }
+            }
+            return runWorkerRequest(stream, std::move(request), std::move(copy),
                                     maxQueuedResponseBytes, maxQuicMemoryBytes);
         })) {
             recycler.active = true;
@@ -405,12 +467,18 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool,
 template<class F>
 auto onLoop(trantor::EventLoop* loop, F fn) {
     using R = decltype(fn());
+    if (loop->isInLoopThread()) {
+        return fn();
+    }
     struct State {
-        std::atomic<bool> done{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
         std::exception_ptr error;
         std::conditional_t<std::is_void_v<R>, char, std::optional<R>> value{};
     } state;
     loop->queueInLoop([&state, f = std::move(fn)]() mutable {
+        std::exception_ptr err;
         try {
             if constexpr (std::is_void_v<R>) {
                 f();
@@ -418,14 +486,18 @@ auto onLoop(trantor::EventLoop* loop, F fn) {
                 state.value.emplace(f());
             }
         } catch (...) {
-            state.error = std::current_exception();
+            err = std::current_exception();
         }
-        state.done.store(true, std::memory_order_release);
-        state.done.notify_one();
+        {
+            std::lock_guard<std::mutex> lock(state.mu);
+            state.error = std::move(err);
+            state.done = true;
+            // Notify while holding state.mu so the waiter cannot return and destroy `state` early.
+            state.cv.notify_one();
+        }
     });
-    while (!state.done.load(std::memory_order_acquire)) {
-        state.done.wait(false, std::memory_order_acquire);
-    }
+    std::unique_lock<std::mutex> lock(state.mu);
+    state.cv.wait(lock, [&state] { return state.done; });
     if (state.error) std::rethrow_exception(state.error);
     if constexpr (!std::is_void_v<R>) {
         return std::move(*state.value);

@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -126,27 +127,14 @@ class EventLoop;
 class Task {
 public:
     struct promise_type {
-        struct alignas(std::max_align_t) FrameHeader {
-            BlockMemPool::ByteBlock storage;
-        };
-
         std::exception_ptr error;
 
         static void* operator new(std::size_t size) {
-            if (size > std::numeric_limits<std::size_t>::max() - sizeof(FrameHeader)) {
-                throw std::bad_alloc();
-            }
-            auto block = BlockMemPool::global().allocate(sizeof(FrameHeader) + size);
-            auto* header = new (block.data()) FrameHeader{std::move(block)};
-            return header + 1;
+            return ::operator new(size);
         }
 
         static void operator delete(void* ptr, std::size_t) noexcept {
-            if (!ptr) return;
-            auto* header = reinterpret_cast<FrameHeader*>(
-                static_cast<unsigned char*>(ptr) - sizeof(FrameHeader));
-            auto block = std::move(header->storage);
-            header->~FrameHeader();
+            ::operator delete(ptr);
         }
 
         Task get_return_object() noexcept {
@@ -228,11 +216,12 @@ public:
         if (!task.valid() || !accepting_ || queue_.empty() || pending_ >= queue_.size()) {
             return false;
         }
-        const bool wasEmpty = queued_ == 0;
+        const bool needWake = waiting_;
         enqueue(task.release());
         ++pending_;
         pendingAtomic_.store(pending_, std::memory_order_relaxed);
-        if (wasEmpty) {
+        if (needWake) {
+            waiting_ = false;
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
             wakeEpoch_.notify_one();
@@ -271,10 +260,15 @@ public:
     void resume(Task::Handle h) {
         if (!h) return;
         SmartLock::Guard lock(queueLock_);
-        if (queue_.empty() || queued_ >= queue_.size()) return;
-        const bool wasEmpty = queued_ == 0;
-        enqueue(h);
-        if (wasEmpty) {
+        const bool needWake = waiting_;
+        if (!queue_.empty() && queued_ < queue_.size()) {
+            enqueue(h);
+        } else {
+            // Never silently drop a pending coroutine handle (prevents frame leak and stop() hang).
+            overflow_.push_back(h);
+        }
+        if (needWake) {
+            waiting_ = false;
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
             wakeEpoch_.notify_one();
@@ -297,8 +291,11 @@ public:
 private:
     void requeue(Task::Handle h) {
         SmartLock::Guard lock(queueLock_);
-        if (queue_.empty() || queued_ >= queue_.size()) return;
-        enqueue(h);
+        if (!queue_.empty() && queued_ < queue_.size()) {
+            enqueue(h);
+        } else {
+            overflow_.push_back(h);
+        }
     }
 
     void enqueue(Task::Handle handle) noexcept {
@@ -308,53 +305,74 @@ private:
 
     void run() noexcept {
         current_ = this;
+        constexpr std::size_t kBatchMax = 32;
+        Task::Handle batch[kBatchMax];
+        std::size_t completed = 0;
         for (;;) {
-            Task::Handle h;
+            std::size_t count = 0;
             {
                 SmartLock::Guard lock(queueLock_);
-                if (queued_ == 0) {
+                waiting_ = false;
+                if (completed > 0) {
+                    pending_ -= completed;
+                    pendingAtomic_.store(pending_, std::memory_order_relaxed);
+                    completed = 0;
+                }
+                if (queued_ == 0 && overflow_.empty()) {
                     if (!accepting_ && pending_ == 0) {
                         return;
                     }
+                    waiting_ = true;
                     const auto observed = wakeEpoch_.load(std::memory_order_relaxed);
                     lock.unlock();
                     wakeEpoch_.wait(observed, std::memory_order_relaxed);
                     continue;
                 }
-                h = std::exchange(queue_[head_], Task::Handle{});
-                head_ = (head_ + 1) % queue_.size();
-                --queued_;
+                const std::size_t qsize = queue_.size();
+                const std::size_t take = std::min(queued_, kBatchMax);
+                for (std::size_t i = 0; i < take; ++i) {
+                    batch[i] = std::exchange(queue_[head_], Task::Handle{});
+                    if (++head_ == qsize) head_ = 0;
+                }
+                queued_ -= take;
+                count = take;
+                while (count < kBatchMax && !overflow_.empty()) {
+                    batch[count++] = overflow_.back();
+                    overflow_.pop_back();
+                }
             }
 
-            h.resume();
-
-            if (h.done()) {
-                if (h.promise().error) {
-                    try {
-                        std::rethrow_exception(h.promise().error);
-                    } catch (const std::exception& e) {
-                        std::cerr << "bh_net::Task: " << e.what() << '\n';
-                    } catch (...) {
-                        std::cerr << "bh_net::Task: unknown exception\n";
+            for (std::size_t i = 0; i < count; ++i) {
+                Task::Handle h = batch[i];
+                h.resume();
+                if (h.done()) {
+                    if (h.promise().error) {
+                        try {
+                            std::rethrow_exception(h.promise().error);
+                        } catch (const std::exception& e) {
+                            std::cerr << "bh_net::Task: " << e.what() << '\n';
+                        } catch (...) {
+                            std::cerr << "bh_net::Task: unknown exception\n";
+                        }
                     }
+                    h.destroy();
+                    ++completed;
                 }
-                h.destroy();
-                SmartLock::Guard lock(queueLock_);
-                --pending_;
-                pendingAtomic_.store(pending_, std::memory_order_relaxed);
             }
         }
     }
 
     const std::size_t maxPending_;
-    SmartLock queueLock_;
-    std::atomic<std::uint64_t> wakeEpoch_{0};
-    std::atomic<std::size_t> pendingAtomic_{0};
+    alignas(64) std::atomic<std::size_t> pendingAtomic_{0};
     std::atomic<bool> acceptingAtomic_{true};
+    alignas(64) SmartLock queueLock_;
+    std::atomic<std::uint64_t> wakeEpoch_{0};
     PooledVector<Task::Handle> queue_;
+    std::vector<Task::Handle> overflow_;
     std::size_t head_ = 0;
     std::size_t queued_ = 0;
     bool accepting_ = true;
+    bool waiting_ = false;
     std::size_t pending_ = 0;
     inline static thread_local EventLoop* current_ = nullptr;
     std::thread worker_;
@@ -431,6 +449,16 @@ public:
             }
         }
         return false;
+    }
+
+    template <typename Fn,
+              std::enable_if_t<!std::is_same_v<std::decay_t<Fn>, Task> &&
+                                   !std::is_same_v<std::decay_t<Fn>, std::function<void()>>,
+                               int> = 0>
+    bool dispatch(Fn&& job) {
+        return dispatchLazy([job = std::forward<Fn>(job)]() mutable {
+            return makeTask(std::move(job));
+        });
     }
 
     bool dispatch(std::function<void()> job) {

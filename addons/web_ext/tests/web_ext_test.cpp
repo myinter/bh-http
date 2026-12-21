@@ -1,0 +1,316 @@
+#include "bh_web_ext/Compression.hpp"
+#include "bh_web_ext/Multipart.hpp"
+#include "bh_web_ext/RateLimiter.hpp"
+#include "bh_web_ext/SecurityMiddleware.hpp"
+#include "bh_web_ext/Sse.hpp"
+#include "bh_web_ext/StaticFiles.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#ifdef BH_WEB_EXT_HAS_ZLIB
+#include <zlib.h>
+#endif
+
+namespace {
+
+void check(bool ok, const char* msg) {
+    if (!ok) {
+        std::cerr << "FAIL: " << msg << '\n';
+        std::exit(1);
+    }
+}
+
+std::string_view findExtraHeader(const bh_http::Response& res, std::string_view name) {
+    for (const auto& [k, v] : res.extraHeaders()) {
+        if (k.view() == name) return v.view();
+    }
+    return {};
+}
+
+#ifdef BH_WEB_EXT_HAS_ZLIB
+std::string gzipDecompress(std::string_view gz) {
+    z_stream zs{};
+    if (inflateInit2(&zs, 15 + 16) != Z_OK) return {};
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(gz.data()));
+    zs.avail_in = static_cast<uInt>(gz.size());
+    std::string out;
+    char buf[4096];
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
+        zs.avail_out = sizeof(buf);
+        rc = inflate(&zs, 0);
+        const std::size_t got = sizeof(buf) - zs.avail_out;
+        out.append(buf, got);
+    }
+    inflateEnd(&zs);
+    return rc == Z_STREAM_END ? out : std::string{};
+}
+#endif
+
+void testRateLimiter() {
+    bh_web_ext::RateLimitConfig cfg;
+    cfg.perIpRps = 2.0;
+    cfg.perIpBurst = 2.0;
+    cfg.globalRps = 3.0;
+    cfg.globalBurst = 3.0;
+    bh_web_ext::RateLimiter limiter(cfg);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    check(limiter.allow("1.2.3.4", t0).allowed, "rl first allowed");
+    check(limiter.allow("1.2.3.4", t0).allowed, "rl second allowed");
+    const auto d3 = limiter.allow("1.2.3.4", t0);
+    check(!d3.allowed && d3.retryAfterSeconds >= 1, "rl third per-ip blocked");
+
+    // Different IP gets 1 global token, then global blocks.
+    check(limiter.allow("5.6.7.8", t0).allowed, "rl other ip allowed by global");
+    check(!limiter.allow("9.9.9.9", t0).allowed, "rl global cap enforced");
+
+    // Advance 1 second -> tokens refill.
+    const auto t1 = t0 + std::chrono::seconds(1);
+    check(limiter.allow("1.2.3.4", t1).allowed, "rl refilled after 1s");
+
+    // Middleware returns 429 + Retry-After.
+    bh_web_ext::RateLimitConfig mcfg;
+    mcfg.perIpRps = 1.0;
+    mcfg.perIpBurst = 1.0;
+    bh_web_ext::RateLimiter mwLimiter(mcfg);
+    bh_http::Router router;
+    router.use(mwLimiter.middleware());
+    router.get("/ping", [](const bh_http::Request&) {
+        return bh_http::Response::text(bh_http::Status::Ok, "pong");
+    });
+    bh_http::Request r1(bh_http::Method::Get, "/ping");
+    r1.setRemoteIp("10.0.0.1");
+    check(router.dispatchLocal(r1).status() == bh_http::Status::Ok, "rl mw 1st 200");
+    bh_http::Request r2(bh_http::Method::Get, "/ping");
+    r2.setRemoteIp("10.0.0.1");
+    const auto res2 = router.dispatchLocal(r2);
+    check(res2.status() == bh_http::Status::TooManyRequests, "rl mw 2nd 429");
+    check(!findExtraHeader(res2, "Retry-After").empty(), "rl mw Retry-After header");
+}
+
+void testCorsAndSecurityAndProxy() {
+    bh_web_ext::CorsConfig cors;
+    cors.allowedOrigins = {"https://blog.example.com", "https://*.app.example.com"};
+    cors.allowCredentials = true;
+
+    bh_web_ext::SecurityHeadersConfig sec;
+    sec.hsts = "max-age=31536000";
+
+    bh_web_ext::ProxyTrustConfig proxy;
+    proxy.trustedCidrs = {"10.0.0.0/8", "127.0.0.1/32"};
+
+    bh_http::Router router;
+    router.use(bh_web_ext::makeTrustedProxyMiddleware(proxy));
+    router.use(bh_web_ext::makeSecurityHeadersMiddleware(sec));
+    router.use(bh_web_ext::makeCorsMiddleware(cors));
+    router.get("/ip", [](const bh_http::Request& req) {
+        return bh_http::Response::text(bh_http::Status::Ok, req.remoteIp());
+    });
+    router.options("/ip", [](const bh_http::Request&) {
+        return bh_http::Response(bh_http::Status::NoContent);
+    });
+
+    // Trusted proxy + right-to-left XFF anti-spoofing.
+    bh_http::Request r1(bh_http::Method::Get, "/ip");
+    r1.setRemoteIp("10.1.2.3");
+    r1.setHeader("x-forwarded-for", "9.9.9.9, 203.0.113.5, 10.2.3.4");
+    r1.setHeader("origin", "https://sub.app.example.com");
+    const auto res1 = router.dispatchLocal(r1);
+    check(res1.status() == bh_http::Status::Ok, "cors/proxy 200");
+    check(res1.body() == "203.0.113.5", "xff right-to-left anti-spoofing");
+    check(findExtraHeader(res1, "Access-Control-Allow-Origin") == "https://sub.app.example.com",
+          "cors wildcard suffix matched");
+    check(findExtraHeader(res1, "Access-Control-Allow-Credentials") == "true", "cors creds");
+    check(findExtraHeader(res1, "X-Content-Type-Options") == "nosniff", "security nosniff");
+    check(findExtraHeader(res1, "Strict-Transport-Security") == "max-age=31536000", "security hsts");
+
+    // Untrusted peer cannot spoof XFF.
+    bh_http::Request r2(bh_http::Method::Get, "/ip");
+    r2.setRemoteIp("198.51.100.7");
+    r2.setHeader("x-forwarded-for", "1.1.1.1");
+    r2.setHeader("origin", "https://evil.com");
+    const auto res2 = router.dispatchLocal(r2);
+    check(res2.body() == "198.51.100.7", "untrusted proxy ignored xff");
+    check(findExtraHeader(res2, "Access-Control-Allow-Origin").empty(), "evil origin denied");
+
+    // OPTIONS preflight.
+    bh_http::Request opt(bh_http::Method::Options, "/ip");
+    opt.setHeader("origin", "https://blog.example.com");
+    const auto resOpt = router.dispatchLocal(opt);
+    check(resOpt.status() == bh_http::Status::NoContent, "preflight 204");
+    check(findExtraHeader(resOpt, "Access-Control-Allow-Origin") == "https://blog.example.com",
+          "preflight origin echoed");
+
+    // PROXY Protocol v2 IPv4 TCP header test.
+    std::string pp2 = {
+        '\x0D', '\x0A', '\x0D', '\x0A', '\x00', '\x0D', '\x0A', '\x51',
+        '\x55', '\x49', '\x54', '\x0A',
+        '\x21', '\x11', '\x00', '\x0C',  // v2 PROXY, AF_INET STREAM, 12 bytes
+        static_cast<char>(203), 0, 113, 42,  // src ip
+        10, 0, 0, 1,                         // dst ip
+        0x30, 0x39,                          // src port 12345
+        0x00, 0x50                           // dst port 80
+    };
+    const auto pp = bh_web_ext::parseProxyProtocolV2(pp2);
+    check(pp.valid && !pp.isLocal && pp.consumedBytes == 28 &&
+          pp.srcIp == "203.0.113.42" && pp.srcPort == 12345,
+          "proxy protocol v2 ipv4");
+    check(!bh_web_ext::parseProxyProtocolV2("GET / HTTP/1.1\r\n\r\n").valid, "pp2 non-proxy rejected");
+
+    // CIDR checks.
+    check(bh_web_ext::ipMatchesCidr("10.5.6.7", "10.0.0.0/8"), "cidr v4 match");
+    check(!bh_web_ext::ipMatchesCidr("11.5.6.7", "10.0.0.0/8"), "cidr v4 mismatch");
+    check(bh_web_ext::ipMatchesCidr("2001:db8::1", "2001:db8::/32"), "cidr v6 match");
+}
+
+void testCompression() {
+    check(bh_web_ext::acceptsGzip("br, gzip, deflate"), "accepts gzip");
+    check(!bh_web_ext::acceptsGzip("gzip;q=0, br"), "rejects gzip q=0");
+    check(bh_web_ext::isCompressibleContentType("application/json; charset=utf-8"), "json compressible");
+    check(!bh_web_ext::isCompressibleContentType("image/png"), "png not compressible");
+    check(!bh_web_ext::isCompressibleContentType("text/event-stream"), "sse not compressible");
+
+    if (!bh_web_ext::hasGzipSupport()) {
+        std::cout << "[web-ext] zlib disabled, skipping gzip roundtrip\n";
+        return;
+    }
+
+    bh_http::Router router;
+    bh_web_ext::CompressionConfig cfg;
+    cfg.minBytes = 128;
+    router.use(bh_web_ext::makeCompressionMiddleware(cfg));
+    const std::string big(2048, 'A');
+    router.get("/big", [&](const bh_http::Request&) {
+        return bh_http::Response::text(bh_http::Status::Ok, big, "application/json; charset=utf-8");
+    });
+
+    bh_http::Request req(bh_http::Method::Get, "/big");
+    req.setHeader("accept-encoding", "gzip");
+    const auto res = router.dispatchLocal(req);
+    check(findExtraHeader(res, "Content-Encoding") == "gzip", "gzip header set");
+    check(res.body().size() < big.size(), "gzip actually shrank body");
+#ifdef BH_WEB_EXT_HAS_ZLIB
+    check(gzipDecompress(res.body()) == big, "gzip roundtrip intact");
+#endif
+}
+
+void testStaticFiles() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "bh_web_ext_static_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    {
+        std::ofstream f(dir / "hello.txt", std::ios::binary);
+        f << "0123456789abcdef";
+    }
+    {
+        std::ofstream f(dir / "app.js", std::ios::binary);
+        f << "console.log('hi');";
+    }
+    {
+        std::ofstream f(dir / "app.js.gz", std::ios::binary);
+        f << "fakegz";
+    }
+    {
+        std::ofstream f(dir / ".env", std::ios::binary);
+        f << "SECRET=1";
+    }
+
+    bh_web_ext::StaticFilesConfig cfg;
+    cfg.rootDir = dir.string();
+    cfg.urlPrefix = "/static";
+    auto handler = bh_web_ext::makeStaticFilesHandler(cfg);
+
+    // Normal GET + ETag + 304.
+    bh_http::Request r1(bh_http::Method::Get, "/static/hello.txt");
+    const auto res1 = handler(r1);
+    check(res1.status() == bh_http::Status::Ok && res1.fileSize() == 16, "static ok");
+    const auto etag = findExtraHeader(res1, "ETag");
+    check(!etag.empty(), "static etag present");
+
+    bh_http::Request r304(bh_http::Method::Get, "/static/hello.txt");
+    r304.setHeader("if-none-match", etag);
+    check(handler(r304).status() == bh_http::Status::NotModified, "static etag 304");
+
+    // Byte Range 206.
+    bh_http::Request rRange(bh_http::Method::Get, "/static/hello.txt");
+    rRange.setHeader("range", "bytes=2-5");
+    const auto resRange = handler(rRange);
+    check(resRange.status() == bh_http::Status::PartialContent &&
+          resRange.fileOffset() == 2 && resRange.fileSize() == 4 &&
+          findExtraHeader(resRange, "Content-Range") == "bytes 2-5/16",
+          "static range 206");
+
+    // Traversal and dotfile blocked.
+    bh_http::Request rTrav(bh_http::Method::Get, "/static/../etc/passwd");
+    check(handler(rTrav).status() == bh_http::Status::Forbidden, "static traversal blocked");
+    bh_http::Request rDot(bh_http::Method::Get, "/static/.env");
+    check(handler(rDot).status() == bh_http::Status::Forbidden, "static dotfile blocked");
+
+    // Precompressed .gz sidecar.
+    bh_http::Request rGz(bh_http::Method::Get, "/static/app.js");
+    rGz.setHeader("accept-encoding", "gzip");
+    const auto resGz = handler(rGz);
+    check(resGz.status() == bh_http::Status::Ok &&
+          findExtraHeader(resGz, "Content-Encoding") == "gzip" &&
+          resGz.fileSize() == 6,
+          "static precompressed gz served");
+
+    fs::remove_all(dir, ec);
+}
+
+void testMultipartAndSse() {
+    const std::string ct = "multipart/form-data; boundary=\"----WebKitFormBoundaryABC\"";
+    const std::string body =
+        "------WebKitFormBoundaryABC\r\n"
+        "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+        "hello world\r\n"
+        "------WebKitFormBoundaryABC\r\n"
+        "Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "file-bytes-123\r\n"
+        "------WebKitFormBoundaryABC--\r\n";
+
+    const auto parsed = bh_web_ext::parseMultipartFormData(ct, body);
+    check(parsed.ok && parsed.parts.size() == 2, "multipart ok 2 parts");
+    const auto* title = parsed.find("title");
+    const auto* file = parsed.find("file");
+    check(title && title->data == "hello world", "multipart field");
+    check(file && file->filename == "a.txt" && file->contentType == "text/plain" &&
+          file->data == "file-bytes-123",
+          "multipart file");
+
+    // SSE formatting.
+    std::string sse;
+    bh_web_ext::appendSseEvent(sse, bh_web_ext::SseEvent{
+        .event = "update", .id = "42", .data = "line1\nline2", .retryMs = 3000
+    });
+    bh_web_ext::appendSseComment(sse, "ping");
+    const auto sseRes = bh_web_ext::makeSseResponse(sse);
+    check(sseRes.contentType() == "text/event-stream; charset=utf-8", "sse content-type");
+    check(sseRes.body().find("event: update\nid: 42\nretry: 3000\ndata: line1\ndata: line2\n\n: ping\n\n") !=
+          std::string_view::npos,
+          "sse formatted");
+}
+
+}  // namespace
+
+int main() {
+    testRateLimiter();
+    testCorsAndSecurityAndProxy();
+    testCompression();
+    testStaticFiles();
+    testMultipartAndSse();
+    std::cout << "All bh-http-web-ext tests passed!\n";
+    return 0;
+}

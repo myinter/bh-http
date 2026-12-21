@@ -31,6 +31,11 @@ public:
 
     // Zero-copy shared send: broadcast messages serialize once and share ownership across all peers.
     virtual void send(std::shared_ptr<const PooledString> payload, bool binary = true) = 0;
+    // Non-owning const-ref entry point for fan-out broadcasts (avoids per-peer refcount churn
+    // when the channel only reads payload->view() or forwards it directly).
+    virtual void sendShared(const std::shared_ptr<const PooledString>& payload, bool binary = true) {
+        send(payload, binary);
+    }
     virtual void send(std::string_view payload, bool binary = true) = 0;
 #ifdef BH_HTTP_ENABLE_JSON
     template<class Value>

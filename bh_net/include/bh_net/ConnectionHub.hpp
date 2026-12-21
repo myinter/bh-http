@@ -84,8 +84,16 @@ public:
         if (!channel || roomId.empty()) return;
         auto& shard = roomShard(roomId);
         WriteGuard guard(shard.lock);
-        PooledString key(roomId, BlockMemPool::global());
-        auto& list = shard.rooms[std::move(key)];
+        auto it = shard.rooms.find(roomId);
+        if (it == shard.rooms.end()) {
+            RoomEntry entry;
+            entry.key = PooledString(roomId, BlockMemPool::global());
+            const std::string_view keyView = entry.key.view();
+            auto [inserted, ok] = shard.rooms.try_emplace(keyView, std::move(entry));
+            (void)ok;
+            it = inserted;
+        }
+        auto& list = it->second.list;
         pruneExpired(list);
         for (const auto& existing : list) {
             if (auto ptr = existing.lock(); ptr && ptr->id() == channel->id()) {
@@ -98,9 +106,8 @@ public:
     void leaveRoom(std::string_view roomId, std::uint64_t connId) {
         auto& shard = roomShard(roomId);
         WriteGuard guard(shard.lock);
-        PooledString key(roomId, BlockMemPool::threadLocal());
-        if (auto it = shard.rooms.find(key); it != shard.rooms.end()) {
-            auto& list = it->second;
+        if (auto it = shard.rooms.find(roomId); it != shard.rooms.end()) {
+            auto& list = it->second.list;
             for (std::size_t i = 0; i < list.size();) {
                 auto ptr = list[i].lock();
                 if (!ptr || ptr->id() == connId) {
@@ -118,7 +125,8 @@ public:
     std::size_t sendToUser(std::uint64_t userId,
                            std::shared_ptr<const PooledString> payload,
                            bool binary = true) const {
-        PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
+        TargetScratchGuard scratch;
+        auto& targets = scratch.targets;
         {
             auto& shard = userShard(userId);
             ReadGuard guard(shard.lock);
@@ -131,8 +139,9 @@ public:
                 }
             }
         }
-        for (const auto& target : targets) {
-            target->send(payload, binary);
+        for (auto& target : targets) {
+            target->sendShared(payload, binary);
+            target.reset();
         }
         return targets.size();
     }
@@ -142,22 +151,24 @@ public:
                               std::shared_ptr<const PooledString> payload,
                               bool binary = true,
                               std::uint64_t excludeConnId = 0) const {
-        PooledVector<ChannelPtr> targets(BlockMemPool::threadLocal());
+        TargetScratchGuard scratch;
+        auto& targets = scratch.targets;
         {
             auto& shard = roomShard(roomId);
             ReadGuard guard(shard.lock);
-            PooledString key(roomId, BlockMemPool::threadLocal());
-            if (auto it = shard.rooms.find(key); it != shard.rooms.end()) {
-                targets.reserve(it->second.size());
-                for (const auto& weak : it->second) {
+            if (auto it = shard.rooms.find(roomId); it != shard.rooms.end()) {
+                const auto& list = it->second.list;
+                targets.reserve(list.size());
+                for (const auto& weak : list) {
                     if (auto ptr = weak.lock(); ptr && ptr->isOpen() && ptr->id() != excludeConnId) {
                         targets.push_back(std::move(ptr));
                     }
                 }
             }
         }
-        for (const auto& target : targets) {
-            target->send(payload, binary);
+        for (auto& target : targets) {
+            target->sendShared(payload, binary);
+            target.reset();
         }
         return targets.size();
     }
@@ -185,6 +196,48 @@ private:
 
     using WeakList = PooledVector<ChannelWeakPtr>;
 
+    // Re-entrancy-safe TLS scratch buffer to avoid allocating a target list on every broadcast.
+    // 可重入安全的线程局部复用缓冲：避免每次群发重复分配/释放目标连接列表。
+    struct TargetScratchGuard {
+        PooledVector<ChannelPtr> targets;
+        TargetScratchGuard() : targets(take()) {}
+        ~TargetScratchGuard() {
+            targets.clear();
+            auto& slot = tlsSlot();
+            constexpr std::size_t kMaxRetainedTargets = 4096;
+            if (targets.capacity() <= kMaxRetainedTargets && targets.capacity() >= slot.capacity()) {
+                slot = std::move(targets);
+            } else if (slot.capacity() > kMaxRetainedTargets) {
+                PooledVector<ChannelPtr> empty(BlockMemPool::threadLocal());
+                slot = std::move(empty);
+            }
+        }
+        TargetScratchGuard(const TargetScratchGuard&) = delete;
+        TargetScratchGuard& operator=(const TargetScratchGuard&) = delete;
+
+        static PooledVector<ChannelPtr>& tlsSlot() {
+            thread_local PooledVector<ChannelPtr> slot(BlockMemPool::threadLocal());
+            return slot;
+        }
+        static PooledVector<ChannelPtr> take() {
+            auto& slot = tlsSlot();
+            PooledVector<ChannelPtr> out(std::move(slot));
+            return out;
+        }
+    };
+
+    struct RoomEntry {
+        PooledString key{BlockMemPool::global()};
+        WeakList list{BlockMemPool::global()};
+
+        RoomEntry() = default;
+        RoomEntry(RoomEntry&&) noexcept = default;
+        RoomEntry& operator=(RoomEntry&&) noexcept = default;
+        // Deleting copy preserves pointer stability for std::string_view keys in RoomShard::rooms.
+        RoomEntry(const RoomEntry&) = delete;
+        RoomEntry& operator=(const RoomEntry&) = delete;
+    };
+
     static void pruneExpired(WeakList& list) {
         for (std::size_t i = 0; i < list.size();) {
             if (list[i].expired()) {
@@ -208,7 +261,7 @@ private:
 
     struct alignas(64) RoomShard {
         mutable RWSmartLock lock;
-        PooledHashMap<PooledString, WeakList, std::hash<std::string_view>> rooms{BlockMemPool::global()};
+        PooledHashMap<std::string_view, RoomEntry> rooms{BlockMemPool::global()};
     };
 
     ChannelShard& channelShard(std::uint64_t id) const noexcept {

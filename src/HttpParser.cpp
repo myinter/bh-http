@@ -81,16 +81,31 @@ PooledString urlDecode(std::string_view s) {
     return out;
 }
 
+bool hasCtlInLine(std::string_view line) noexcept {
+    for (char c : line) {
+        if (c == '\0' || c == '\r' || c == '\n') return true;
+    }
+    return false;
+}
+
+bool needsUrlDecode(std::string_view raw) noexcept {
+    for (char c : raw) {
+        if (c == '%' || c == '+') return true;
+    }
+    return false;
+}
+
 void parseQueryString(Request& req, std::string_view query) {
-    auto decodeIfNeeded = [](std::string_view raw, PooledString& scratch) -> std::string_view {
-        if (raw.find_first_of("%+") == std::string_view::npos) {
+    std::optional<PooledString> keyBuf;
+    std::optional<PooledString> valBuf;
+    auto decodeIfNeeded = [](std::string_view raw, std::optional<PooledString>& scratch) -> std::string_view {
+        if (!needsUrlDecode(raw)) {
             return raw;
         }
-        scratch = urlDecode(raw);
-        return scratch.view();
+        if (!scratch) scratch.emplace(BlockMemPool::threadLocal());
+        *scratch = urlDecode(raw);
+        return scratch->view();
     };
-    PooledString keyBuf(BlockMemPool::threadLocal());
-    PooledString valBuf(BlockMemPool::threadLocal());
     std::size_t pos = 0;
     while (pos < query.size()) {
         const std::size_t amp = query.find('&', pos);
@@ -159,9 +174,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (versionStr != "HTTP/1.1" && versionStr != "HTTP/1.0") {
                 return ParseStatus::BadRequest;
             }
-            if (line.find('\0') != std::string_view::npos ||
-                line.find('\r') != std::string_view::npos ||
-                line.find('\n') != std::string_view::npos) {
+            if (hasCtlInLine(line)) {
                 return ParseStatus::BadRequest;
             }
 
@@ -208,9 +221,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             }
 
             const std::string_view line(buffer.peek(), lineLen);
-            if (line.find('\0') != std::string_view::npos ||
-                line.find('\r') != std::string_view::npos ||
-                line.find('\n') != std::string_view::npos) {
+            if (hasCtlInLine(line)) {
                 return ParseStatus::BadRequest;
             }
             const char* colonPtr = simd::findByte(line.data(), line.size(), ':');
@@ -219,22 +230,31 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             }
             const std::size_t colon = static_cast<std::size_t>(colonPtr - line.data());
             const std::string_view rawName = line.substr(0, colon);
-            // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
-            if (rawName.find_first_of(" \t") != std::string_view::npos) {
-                return ParseStatus::BadRequest;
-            }
             char lowerStack[64];
-            PooledString lowerHeap(BlockMemPool::threadLocal());
+            std::optional<PooledString> lowerHeap;
             std::string_view name;
             if (rawName.size() <= sizeof(lowerStack)) {
-                simd::toLowerAscii(lowerStack, rawName.data(), rawName.size());
+                const char* src = rawName.data();
+                for (std::size_t i = 0; i < rawName.size(); ++i) {
+                    const char c = src[i];
+                    // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
+                    if (c == ' ' || c == '\t') {
+                        return ParseStatus::BadRequest;
+                    }
+                    lowerStack[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+                }
                 name = std::string_view(lowerStack, rawName.size());
             } else {
-                lowerHeap = toLowerAscii(rawName);
-                name = lowerHeap.view();
+                // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
+                if (rawName.find_first_of(" \t") != std::string_view::npos) {
+                    return ParseStatus::BadRequest;
+                }
+                lowerHeap.emplace(toLowerAscii(rawName));
+                name = lowerHeap->view();
             }
             const std::string_view value = trimSpaces(line.substr(colon + 1));
-            if (name == "cookie") {
+            const char first = name.empty() ? '\0' : name[0];
+            if (first == 'c' && name == "cookie") {
                 const auto existing = current_.header("cookie");
                 if (!existing.empty()) {
                     PooledString joined(existing, BlockMemPool::threadLocal());
@@ -248,19 +268,24 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 current_.setHeader(name, value);
             }
 
-            if (name == "content-length") {
-                std::size_t parsedLen = 0;
-                const auto res =
-                    std::from_chars(value.data(), value.data() + value.size(), parsedLen);
-                if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
-                    return ParseStatus::BadRequest;
+            if (first == 'c') {
+                if (name == "content-length") {
+                    std::size_t parsedLen = 0;
+                    const auto res =
+                        std::from_chars(value.data(), value.data() + value.size(), parsedLen);
+                    if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
+                        return ParseStatus::BadRequest;
+                    }
+                    if (hasContentLength_ && contentLength_ != parsedLen) {
+                        return ParseStatus::BadRequest;
+                    }
+                    hasContentLength_ = true;
+                    contentLength_ = parsedLen;
+                } else if (name == "connection") {
+                    if (containsIgnoreCase(value, "close")) connectionClose_ = true;
+                    if (containsIgnoreCase(value, "keep-alive")) connectionKeepAlive_ = true;
                 }
-                if (hasContentLength_ && contentLength_ != parsedLen) {
-                    return ParseStatus::BadRequest;
-                }
-                hasContentLength_ = true;
-                contentLength_ = parsedLen;
-            } else if (name == "transfer-encoding") {
+            } else if (first == 't' && name == "transfer-encoding") {
                 hasTransferEncoding_ = true;
                 const auto lowerTe = toLowerAscii(value);
                 if (lowerTe.view() == "chunked") {
@@ -268,10 +293,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 } else {
                     return ParseStatus::BadRequest;
                 }
-            } else if (name == "connection") {
-                if (containsIgnoreCase(value, "close")) connectionClose_ = true;
-                if (containsIgnoreCase(value, "keep-alive")) connectionKeepAlive_ = true;
-            } else if (name == "upgrade") {
+            } else if (first == 'u' && name == "upgrade") {
                 if (containsIgnoreCase(value, "websocket")) upgradeWebSocket_ = true;
             }
 

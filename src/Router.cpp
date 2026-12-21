@@ -3,6 +3,7 @@
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
+#include <optional>
 #include <unordered_map>
 
 namespace bh_http {
@@ -29,30 +30,30 @@ struct RouteEntry {
 
 struct PathSegments {
     static constexpr std::size_t kInlineMax = 16;
-    std::array<std::string_view, kInlineMax> inlineBuf{};
+    std::array<std::string_view, kInlineMax> inlineBuf;
     std::size_t inlineCount = 0;
-    PooledVector<std::string_view> overflow{BlockMemPool::threadLocal()};
+    std::optional<PooledVector<std::string_view>> overflow;
 
     void push(std::string_view seg) {
-        if (overflow.empty() && inlineCount < kInlineMax) {
+        if (!overflow && inlineCount < kInlineMax) {
             inlineBuf[inlineCount++] = seg;
         } else {
-            if (overflow.empty()) {
-                overflow.reserve(kInlineMax * 2);
-                for (std::size_t i = 0; i < inlineCount; ++i) overflow.push_back(inlineBuf[i]);
+            if (!overflow) {
+                overflow.emplace(BlockMemPool::threadLocal());
+                overflow->reserve(kInlineMax * 2);
+                for (std::size_t i = 0; i < inlineCount; ++i) overflow->push_back(inlineBuf[i]);
             }
-            overflow.push_back(seg);
+            overflow->push_back(seg);
         }
     }
 
-    std::size_t size() const noexcept { return overflow.empty() ? inlineCount : overflow.size(); }
+    std::size_t size() const noexcept { return overflow ? overflow->size() : inlineCount; }
     std::string_view operator[](std::size_t idx) const noexcept {
-        return overflow.empty() ? inlineBuf[idx] : overflow[idx];
+        return overflow ? (*overflow)[idx] : inlineBuf[idx];
     }
 };
 
-PathSegments splitPath(std::string_view path) {
-    PathSegments segments;
+void splitPath(std::string_view path, PathSegments& segments) {
     std::size_t pos = 0;
     while (pos < path.size()) {
         while (pos < path.size() && path[pos] == '/') ++pos;
@@ -65,14 +66,39 @@ PathSegments splitPath(std::string_view path) {
         segments.push(path.substr(pos, slash - pos));
         pos = slash + 1;
     }
-    return segments;
 }
 
 }  // namespace
 
 struct Router::Node {
-    std::unordered_map<std::string, std::unique_ptr<Node>, TransparentStringHash, std::equal_to<>>
-        staticChildren;
+    static constexpr std::size_t kFlatStaticMax = 16;
+    using StaticMap =
+        std::unordered_map<std::string, std::unique_ptr<Node>, TransparentStringHash, std::equal_to<>>;
+
+    // Flat cache-local list for typical nodes (<= 16 static children); promotes to hash map above that.
+    std::vector<std::pair<std::string, std::unique_ptr<Node>>> staticList;
+    std::unique_ptr<StaticMap> staticMap;
+
+    Node* ensureStaticChild(std::string_view seg) {
+        if (!staticMap) {
+            for (auto& [k, child] : staticList) {
+                if (k == seg) return child.get();
+            }
+            if (staticList.size() < kFlatStaticMax) {
+                staticList.emplace_back(std::string(seg), std::make_unique<Node>());
+                return staticList.back().second.get();
+            }
+            staticMap = std::make_unique<StaticMap>();
+            staticMap->reserve(staticList.size() + 1);
+            for (auto& [k, child] : staticList) {
+                staticMap->emplace(std::move(k), std::move(child));
+            }
+            staticList.clear();
+        }
+        auto& child = (*staticMap)[std::string(seg)];
+        if (!child) child = std::make_unique<Node>();
+        return child.get();
+    }
 
     // Single param segment ":name"
     std::string paramName;
@@ -99,8 +125,17 @@ struct Router::Node {
 
         const std::string_view seg = segments[index];
 
-        // 1. Exact static segment match (zero-allocation transparent lookup).
-        if (auto it = staticChildren.find(seg); it != staticChildren.end()) {
+        // 1. Exact static segment match (cache-local linear scan, zero hash for small nodes).
+        if (!staticMap) {
+            for (const auto& [k, child] : staticList) {
+                if (k == seg) {
+                    if (const Node* hit = child->matchSegments(segments, index + 1, params)) {
+                        return hit;
+                    }
+                    break;
+                }
+            }
+        } else if (auto it = staticMap->find(seg); it != staticMap->end()) {
             if (const Node* hit = it->second->matchSegments(segments, index + 1, params)) {
                 return hit;
             }
@@ -110,24 +145,24 @@ struct Router::Node {
         if (dotChild) {
             const std::size_t dot = seg.rfind('.');
             if (dot != std::string_view::npos && dot > 0 && dot + 1 < seg.size()) {
-                PathParams saved = params;
+                const std::size_t saved = params.size();
                 params.add(dotLeftName, seg.substr(0, dot));
                 params.add(dotRightName, seg.substr(dot + 1));
                 if (const Node* hit = dotChild->matchSegments(segments, index + 1, params)) {
                     return hit;
                 }
-                params = saved;
+                params.truncate(saved);
             }
         }
 
         // 3. Single named param ":name".
         if (paramChild) {
-            PathParams saved = params;
+            const std::size_t saved = params.size();
             params.add(paramName, seg);
             if (const Node* hit = paramChild->matchSegments(segments, index + 1, params)) {
                 return hit;
             }
-            params = saved;
+            params.truncate(saved);
         }
 
         // 4. Wildcard tail "*".
@@ -151,7 +186,8 @@ RouteGroup Router::group(std::string prefix, std::vector<Middleware> middlewares
 
 void Router::addRoute(Method method, std::string_view pattern, Handler handler,
                       Dispatch dispatch, std::vector<Middleware> groupMiddlewares) {
-    const auto segments = splitPath(pattern);
+    PathSegments segments;
+    splitPath(pattern, segments);
     Node* node = root_.get();
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const auto seg = segments[i];
@@ -179,9 +215,7 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
             node = node->paramChild.get();
             continue;
         }
-        auto& child = node->staticChildren[std::string(seg)];
-        if (!child) child = std::make_unique<Node>();
-        node = child.get();
+        node = node->ensureStaticChild(seg);
     }
 
     for (auto& existing : node->handlers) {
@@ -199,7 +233,8 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
 
 void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
                            std::vector<Middleware> groupMiddlewares) {
-    const auto segments = splitPath(pattern);
+    PathSegments segments;
+    splitPath(pattern, segments);
     Node* node = root_.get();
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const auto seg = segments[i];
@@ -227,9 +262,7 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
             node = node->paramChild.get();
             continue;
         }
-        auto& child = node->staticChildren[std::string(seg)];
-        if (!child) child = std::make_unique<Node>();
-        node = child.get();
+        node = node->ensureStaticChild(seg);
     }
 
     for (auto& existing : node->handlers) {
@@ -245,22 +278,22 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
         method, Dispatch::Worker, nullptr, std::move(handler), std::move(groupMiddlewares)});
 }
 
-RouteMatch Router::match(Method method, std::string_view path, PathParams& params) const {
+RouteRef Router::matchRef(Method method, std::string_view path, PathParams& params) const {
     params.clear();
-    const auto segments = splitPath(path);
+    PathSegments segments;
+    splitPath(path, segments);
     const Node* node = root_->matchSegments(segments, 0, params);
-    RouteMatch result;
+    RouteRef result;
     if (!node) return result;
 
     for (const auto& entry : node->handlers) {
         if (entry.method == method) {
             result.found = true;
             result.dispatch = entry.dispatch;
-            result.handler = entry.handler;
-            result.asyncHandler = entry.asyncHandler;
-            result.middlewares.reserve(globalMiddlewares_.size() + entry.middlewares.size());
-            for (const auto& mw : globalMiddlewares_) result.middlewares.push_back(mw);
-            for (const auto& mw : entry.middlewares) result.middlewares.push_back(mw);
+            result.handler = entry.handler ? &entry.handler : nullptr;
+            result.asyncHandler = entry.asyncHandler ? &entry.asyncHandler : nullptr;
+            result.globalMiddlewares = &globalMiddlewares_;
+            result.routeMiddlewares = &entry.middlewares;
             return result;
         }
     }
@@ -268,8 +301,32 @@ RouteMatch Router::match(Method method, std::string_view path, PathParams& param
     return result;
 }
 
+RouteMatch Router::match(Method method, std::string_view path, PathParams& params) const {
+    const auto ref = matchRef(method, path, params);
+    RouteMatch result;
+    result.found = ref.found;
+    result.methodNotAllowed = ref.methodNotAllowed;
+    if (!ref.found) return result;
+
+    result.dispatch = ref.dispatch;
+    if (ref.handler) result.handler = *ref.handler;
+    if (ref.asyncHandler) result.asyncHandler = *ref.asyncHandler;
+    const std::size_t gSize = ref.globalMiddlewares ? ref.globalMiddlewares->size() : 0;
+    const std::size_t rSize = ref.routeMiddlewares ? ref.routeMiddlewares->size() : 0;
+    if (gSize + rSize > 0) {
+        result.middlewares.reserve(gSize + rSize);
+        if (ref.globalMiddlewares) {
+            for (const auto& mw : *ref.globalMiddlewares) result.middlewares.push_back(mw);
+        }
+        if (ref.routeMiddlewares) {
+            for (const auto& mw : *ref.routeMiddlewares) result.middlewares.push_back(mw);
+        }
+    }
+    return result;
+}
+
 Response Router::dispatchLocal(Request& request) const {
-    const auto matched = match(request.method(), request.path(), request.params());
+    const auto matched = matchRef(request.method(), request.path(), request.params());
     if (!matched.found) {
         return matched.methodNotAllowed
                    ? Response::text(Status::MethodNotAllowed, "Method Not Allowed")
@@ -277,14 +334,24 @@ Response Router::dispatchLocal(Request& request) const {
     }
 
     struct Chain {
-        const RouteMatch& matched;
+        const RouteRef& matched;
         std::size_t idx = 0;
         Response operator()(Request& req) {
-            if (idx >= matched.middlewares.size()) {
-                return matched.handler(req);
+            const std::size_t gSize =
+                matched.globalMiddlewares ? matched.globalMiddlewares->size() : 0;
+            const std::size_t rSize =
+                matched.routeMiddlewares ? matched.routeMiddlewares->size() : 0;
+            if (idx < gSize) {
+                const auto& mw = (*matched.globalMiddlewares)[idx++];
+                return mw(req, [this](Request& nextReq) { return (*this)(nextReq); });
             }
-            const auto& mw = matched.middlewares[idx++];
-            return mw(req, [this](Request& nextReq) { return (*this)(nextReq); });
+            const std::size_t rIdx = idx - gSize;
+            if (rIdx < rSize) {
+                ++idx;
+                const auto& mw = (*matched.routeMiddlewares)[rIdx];
+                return mw(req, [this](Request& nextReq) { return (*this)(nextReq); });
+            }
+            return (*matched.handler)(req);
         }
     } chain{matched, 0};
     return chain(request);

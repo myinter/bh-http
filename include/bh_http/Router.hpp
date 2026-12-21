@@ -26,6 +26,17 @@ struct RouteMatch {
     std::vector<Middleware> middlewares;
 };
 
+// Zero-copy borrowed view into an immutable Router entry (valid while Router is unchanged).
+struct RouteRef {
+    bool found = false;
+    bool methodNotAllowed = false;
+    Dispatch dispatch = Dispatch::Worker;
+    const Handler* handler = nullptr;
+    const AsyncHandler* asyncHandler = nullptr;
+    const std::vector<Middleware>* globalMiddlewares = nullptr;
+    const std::vector<Middleware>* routeMiddlewares = nullptr;
+};
+
 class RouteGroup;
 
 // Zero-regex segment-based router supporting:
@@ -79,6 +90,7 @@ public:
     RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {});
 
     RouteMatch match(Method method, std::string_view path, PathParams& params) const;
+    RouteRef matchRef(Method method, std::string_view path, PathParams& params) const;
 
     // Local in-process dispatch (runs full routing + middleware chain without sockets; ideal for tests).
     Response dispatchLocal(Request& request) const;

@@ -190,6 +190,10 @@ void WebSocketConnection::sendFrame(std::uint8_t opcode, std::string_view payloa
 }
 
 void WebSocketConnection::send(std::shared_ptr<const PooledString> payload, bool binary) {
+    sendShared(payload, binary);
+}
+
+void WebSocketConnection::sendShared(const std::shared_ptr<const PooledString>& payload, bool binary) {
     if (!payload || !conn_ || !conn_->connected()) return;
     const std::size_t len = payload->size();
     auto headerBuf = make_segmented_shared<trantor::MsgBuffer>(16);
@@ -210,7 +214,7 @@ void WebSocketConnection::send(std::shared_ptr<const PooledString> payload, bool
     }
     headerBuf->append(header, headerLen);
     const auto view = payload->view();
-    conn_->sendBuffers(std::move(headerBuf), std::move(payload), view);
+    conn_->sendBuffers(std::move(headerBuf), payload, view);
 }
 
 void WebSocketConnection::send(std::string_view payload, bool binary) {

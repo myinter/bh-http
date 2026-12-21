@@ -25,6 +25,10 @@ public:
     }
 
     void send(std::shared_ptr<const PooledString> payload, bool) override {
+        sendShared(payload, true);
+    }
+
+    void sendShared(const std::shared_ptr<const PooledString>& payload, bool) override {
         if (!conn_ || !conn_->connected() || !payload) return;
         if (dynamic_cast<RawStreamCodec*>(codec_.get()) != nullptr) {
             auto emptyHeader = make_segmented_shared<trantor::MsgBuffer>(0);
