@@ -1,16 +1,19 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/bh-http.git"
-    REF "fded872a4898167b034337cda6b9b62706feeacd"
+    REF "3d5f7371740716018fb56560847a33ec8be4c8ad"
     HEAD_REF main
 )
 
 set(VCPKG_LIBRARY_LINKAGE static)
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
     FEATURES
-        json  BH_HTTP_ENABLE_JSON
-        http2 BH_HTTP_ENABLE_H2
-        http3 BH_HTTP_ENABLE_H3
+        json    BH_HTTP_ENABLE_JSON
+        http2   BH_HTTP_ENABLE_H2
+        http3   BH_HTTP_ENABLE_H3
+        obs     BH_HTTP_ENABLE_OBS
+        web-ext BH_HTTP_ENABLE_WEB_EXT
+        cluster BH_NET_ENABLE_CLUSTER
 )
 
 vcpkg_cmake_configure(
