@@ -156,6 +156,10 @@ std::string MetricsRegistry::formatPrometheus(const MetricsSnapshot& snap) {
 
 AsyncLogger::AsyncLogger(Config cfg)
     : config_(std::move(cfg)),
+      instanceId_([]() noexcept {
+          static std::atomic<std::uint64_t> nextId{1};
+          return nextId.fetch_add(1, std::memory_order_relaxed);
+      }()),
       minLevel_(static_cast<std::uint8_t>(config_.minLevel)) {}
 
 AsyncLogger::~AsyncLogger() {
@@ -175,9 +179,9 @@ AsyncLogger::ThreadRing* AsyncLogger::tryGetThreadRing() noexcept {
         }
     };
     try {
-        thread_local std::vector<std::pair<const AsyncLogger*, LocalRingHandle>> bindings;
-        for (auto& [owner, handle] : bindings) {
-            if (owner == this) return handle.ring.get();
+        thread_local std::vector<std::pair<std::uint64_t, LocalRingHandle>> bindings;
+        for (auto& [ownerId, handle] : bindings) {
+            if (ownerId == instanceId_) return handle.ring.get();
         }
         auto ring = std::make_shared<ThreadRing>(config_.ringCapacity);
         {
@@ -185,7 +189,7 @@ AsyncLogger::ThreadRing* AsyncLogger::tryGetThreadRing() noexcept {
             rings_.push_back(ring);
         }
         ThreadRing* raw = ring.get();
-        bindings.emplace_back(this, LocalRingHandle{std::move(ring)});
+        bindings.emplace_back(instanceId_, LocalRingHandle{std::move(ring)});
         return raw;
     } catch (...) {
         return nullptr;
@@ -337,9 +341,11 @@ TraceContext Observability::parseTraceparent(std::string_view header) noexcept {
         return {};
     }
     TraceContext ctx;
+    std::uint64_t traceHi = 0;
+    if (!parseHexU64(header.substr(3, 16), traceHi)) return {};
     if (!parseHexU64(header.substr(19, 16), ctx.traceId)) return {};
     if (!parseHexU64(header.substr(36, 16), ctx.spanId)) return {};
-    if (ctx.traceId == 0 && ctx.spanId == 0) return {};
+    if (traceHi == 0 && ctx.traceId == 0 && ctx.spanId == 0) return {};
     ctx.valid = true;
     return ctx;
 }

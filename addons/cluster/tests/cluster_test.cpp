@@ -149,6 +149,13 @@ void testFrameCodecs() {
     check(bh_cluster::decodeKickUser(kick.view(), uid, connId, reason) &&
           uid == 1001 && connId == 55 && reason == "dup",
           "kick codec");
+
+    // Truncated/malformed payloads must be rejected safely without OOB reads.
+    // 截断或损坏的系统载荷必须被安全拒绝，不得越界读取。
+    check(!bh_cluster::decodeNodeHello("x", id, role), "truncated hello rejected");
+    check(!bh_cluster::decodeUserPush("short", uid, binary, body), "truncated user push rejected");
+    check(!bh_cluster::decodeRoomBroadcast("short", roomId, binary, ex, body), "truncated room broadcast rejected");
+    check(!bh_cluster::decodeKickUser("short", uid, connId, reason), "truncated kick rejected");
 }
 
 // -----------------------------------------------------------------------------
@@ -168,15 +175,20 @@ void testConsistentHashAndRegistry() {
     const auto first = ring.locate("room-42");
     check(first.has_value() && ring.locate("room-42") == first, "hash ring deterministic");
 
-    // locateN must return distinct physical nodes (for backup/replication routing).
-    // locateN 返回的多个目标节点必须互不重复（用于副本/备份路由）。
+    // locateN must return distinct physical nodes and cap at total node count.
+    // locateN 返回的多个目标节点必须互不重复，且当请求数量超过节点总数时自动截断。
     const auto pair = ring.locateN("room-42", 2);
     check(pair.size() == 2 && pair[0] != pair[1], "hash ring locateN unique");
+    check(ring.locateN("room-42", 10).size() == 3, "hash ring locateN capped");
 
     // Removing the mapped node cleanly redirects the key to another healthy node.
     // 移除故障节点后，原 Key 会自动漂移到其他存活节点。
     ring.removeNode(*first);
     check(ring.locate("room-42") != first, "hash ring removes node");
+    ring.removeNode("logic-1");
+    ring.removeNode("logic-2");
+    ring.removeNode("logic-3");
+    check(!ring.locate("room-42").has_value(), "hash ring empty after removing all");
 
     // NodeRegistry tracks node roles, heartbeat timestamps, and fires health transitions.
     // NodeRegistry 维护节点角色与心跳时间戳，并在健康状态翻转时触发回调。
@@ -235,6 +247,28 @@ void testRouteStore() {
     // 只有 connId 匹配（22）时才能正常解绑并删除路由记录。
     check(store.unbindUser(1001, 22), "matching unbind succeeds");
     check(!store.findUser(1001).has_value(), "user removed");
+
+    // Concurrent CAS stress: multiple threads race with increasing versions across shards.
+    // 并发 CAS 压力测试：多线程在 64 分片上竞争递增版本与旧连接解绑，验证线程安全与最终一致性。
+    constexpr int kThreads = 4;
+    constexpr int kOpsPerThread = 200;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 1; i <= kOpsPerThread; ++i) {
+                const std::uint64_t uid = 2000 + static_cast<std::uint64_t>(i % 16);
+                const std::uint64_t ver = static_cast<std::uint64_t>(i * kThreads + t);
+                (void)store.bindUser(uid, {"gw-" + std::to_string(t), ver, ver, ver});
+                // Stale unbind with an impossible connId must never remove live routes.
+                (void)store.unbindUser(uid, 999999);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    for (std::uint64_t uid = 2000; uid < 2016; ++uid) {
+        const auto found = store.findUser(uid);
+        check(found.has_value() && found->sessionVersion > 0, "concurrent route entry intact");
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -305,6 +339,7 @@ void testMultiNodeClusterEndToEnd() {
     bh_net::CoroutinePool pool(2, 64, false);
     std::atomic<bool> callOk{false};
     std::atomic<bool> timeoutOk{false};
+    std::atomic<bool> unknownNodeOk{false};
     std::atomic<bool> done{false};
     auto coro = [&]() -> bh_net::Task {
         auto r1 = co_await rpcGw1.call("logic-1", kMsgEcho, "ping", 0xabcULL,
@@ -315,6 +350,10 @@ void testMultiNodeClusterEndToEnd() {
         auto r2 = co_await rpcGw1.call("logic-1", kMsgHang, "wait", 0,
                                        std::chrono::milliseconds(120));
         timeoutOk.store(!r2 && r2.error == bh_net::ClientError::Timeout, std::memory_order_release);
+
+        auto r3 = co_await rpcGw1.call("no-such-node", kMsgEcho, "ping", 0,
+                                       std::chrono::milliseconds(300));
+        unknownNodeOk.store(!r3, std::memory_order_release);
         done.store(true, std::memory_order_release);
     };
     check(pool.dispatch(coro()), "dispatch rpc coroutine");
@@ -322,6 +361,7 @@ void testMultiNodeClusterEndToEnd() {
           "rpc coroutine completed");
     check(callOk.load(), "rpc echo call ok");
     check(timeoutOk.load(), "rpc timeout fail-fast ok");
+    check(unknownNodeOk.load(), "rpc unknown node fails cleanly");
 
     // --- Part B: Cross-gateway IM push, room broadcast, and duplicate-login kick ---
     // --- 测试 B：跨网关 IM 私聊推送、单次编码房间广播与重复登录自动互踢 ---
@@ -364,6 +404,20 @@ void testMultiNodeClusterEndToEnd() {
     auto localMsg = bh_net::ConnectionHub::makeSharedPayload("hello-new");
     check(routerGw2.sendToUser(1001, localMsg, true), "local sendToUser");
     check(ch3->hasMessage("hello-new"), "ch3 received local push");
+
+    // 6. Room broadcast excludeConnId skips the sender while delivering to other members.
+    // 6. 房间广播支持 excludeConnId，跳过发送者自己，但仍投递给同房间其他成员。
+    auto exMsg = bh_net::ConnectionHub::makeSharedPayload("room-excluded");
+    routerGw1.broadcastRoom("lobby", {"gw-2"}, exMsg, true, /*excludeConnId=*/ch1->id());
+    check(!ch1->hasMessage("room-excluded"), "excludeConnId skips local sender");
+    check(waitUntil([&] { return ch2->hasMessage("room-excluded"); }), "excludeConnId still delivers remote");
+
+    // 7. Offline user push returns false and stale unbind does not drop active route.
+    // 7. 向离线用户推送返回 false；旧连接解绑不影响新连接。
+    auto offlineMsg = bh_net::ConnectionHub::makeSharedPayload("nobody");
+    check(!routerGw1.sendToUser(99999, offlineMsg, true), "offline user send returns false");
+    check(!routerGw1.unbindLocalUser(1001, ch1->id()), "stale local unbind rejected");
+    check(routeStore.findUser(1001)->connId == ch3->id(), "active route preserved after stale unbind");
 
     // Clean shutdown of worker pool and all cluster RPC endpoints.
     // 优雅关闭协程工作池与全部集群 RPC 节点。

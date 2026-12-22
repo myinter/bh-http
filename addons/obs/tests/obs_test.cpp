@@ -167,6 +167,85 @@ void testObservabilityMiddlewareAndTrace() {
     check(logs.find("a3ce929d0e0e4736") != std::string::npos, "5xx trace propagated");
 }
 
+void testAsyncLoggerDropHeadroom() {
+    std::mutex mu;
+    std::string collected;
+    bh_obs::AsyncLogger::Config cfg;
+    cfg.ringCapacity = 16;
+    cfg.flushIntervalMs = 5;
+    cfg.minLevel = bh_obs::LogLevel::Info;
+    cfg.sink = [&](std::string_view batch) {
+        std::lock_guard<std::mutex> g(mu);
+        collected.append(batch);
+    };
+
+    // Push BEFORE starting the consumer thread so the ring genuinely fills.
+    bh_obs::AsyncLogger logger(cfg);
+    int infoAccepted = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (logger.log(bh_obs::LogLevel::Info, "fill-info")) ++infoAccepted;
+    }
+    check(infoAccepted > 0 && infoAccepted < 16, "info stops at reserved headroom");
+    check(logger.droppedCount() >= static_cast<std::uint64_t>(32 - infoAccepted), "dropped count tracked");
+    // Error records can still use the reserved 25% headroom.
+    check(logger.log(bh_obs::LogLevel::Error, "urgent-err"), "error fits in reserved headroom");
+
+    logger.start();
+    logger.stop();
+    check(collected.find("urgent-err") != std::string::npos, "urgent error flushed");
+}
+
+void testSlowRequestAndTraceEdgeCases() {
+    // Traceparent edge cases: wrong version, wrong length, invalid hex.
+    check(!bh_obs::Observability::parseTraceparent(
+              "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").valid,
+          "traceparent wrong version rejected");
+    check(!bh_obs::Observability::parseTraceparent(
+              "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01").valid,
+          "traceparent short trace id rejected");
+    check(!bh_obs::Observability::parseTraceparent(
+              "00-zzzz2f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").valid,
+          "traceparent invalid hex rejected");
+
+    std::mutex mu;
+    std::string logs;
+    bh_obs::ObservabilityConfig cfg;
+    cfg.log.sink = [&](std::string_view batch) {
+        std::lock_guard<std::mutex> g(mu);
+        logs.append(batch);
+    };
+    cfg.log.flushIntervalMs = 5;
+    cfg.slowRequestThresholdUs = 1;  // 1us so the 1ms request is always logged as slow
+    cfg.logServerErrors = false;
+    cfg.includePoolStats = true;
+
+    bh_obs::Observability obs(cfg);
+    obs.start();
+    obs.recordConnOpen();
+    obs.recordRejected503();
+
+    bh_http::Router router;
+    router.use(obs.middleware());
+    router.get("/slow", [](const bh_http::Request&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return bh_http::Response::text(bh_http::Status::Ok, "slow-ok");
+    });
+
+    bh_http::Request req(bh_http::Method::Get, "/slow");
+    check(router.dispatchLocal(req).status() == bh_http::Status::Ok, "dispatch /slow");
+
+    obs.setReady(false);
+    check(!obs.isReady(), "readiness toggled off");
+    obs.recordConnClose();
+    obs.stop();
+
+    const auto prom = obs.renderPrometheus();
+    check(prom.find("bh_http_requests_total 1") != std::string::npos, "renderPrometheus total");
+    check(prom.find("bh_http_rejected_503_total 1") != std::string::npos, "renderPrometheus 503");
+    check(prom.find("bh_http_connections_active 0") != std::string::npos, "renderPrometheus active conns");
+    check(logs.find("/slow") != std::string::npos, "slow 200 auto-logged");
+}
+
 void benchHotPath() {
     bh_obs::ObservabilityConfig cfg;
     cfg.log.ringCapacity = 8192;
@@ -207,6 +286,8 @@ int main() {
     testMetricsMultiThread();
     testAsyncLogger();
     testObservabilityMiddlewareAndTrace();
+    testAsyncLoggerDropHeadroom();
+    testSlowRequestAndTraceEdgeCases();
     benchHotPath();
     std::cout << "All bh-http-obs tests passed!\n";
     return 0;

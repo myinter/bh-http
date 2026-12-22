@@ -146,6 +146,7 @@ private:
     static std::uint32_t currentThreadHash() noexcept;
 
     Config config_;
+    std::uint64_t instanceId_ = 0;
     std::atomic<std::uint8_t> minLevel_{static_cast<std::uint8_t>(LogLevel::Info)};
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> written_{0};

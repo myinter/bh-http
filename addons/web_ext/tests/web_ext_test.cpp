@@ -5,6 +5,7 @@
 #include "bh_web_ext/Sse.hpp"
 #include "bh_web_ext/StaticFiles.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +13,8 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #ifdef BH_WEB_EXT_HAS_ZLIB
 #include <zlib.h>
@@ -301,6 +304,124 @@ void testMultipartAndSse() {
     check(sseRes.body().find("event: update\nid: 42\nretry: 3000\ndata: line1\ndata: line2\n\n: ping\n\n") !=
           std::string_view::npos,
           "sse formatted");
+
+    // Multipart missing boundary is rejected cleanly.
+    const auto badMp = bh_web_ext::parseMultipartFormData("multipart/form-data", body);
+    check(!badMp.ok && badMp.parts.empty(), "multipart missing boundary rejected");
+
+    // Minimal SSE event omits optional event/id/retry lines.
+    std::string minimalSse;
+    bh_web_ext::appendSseEvent(minimalSse, bh_web_ext::SseEvent{.data = "only-data"});
+    check(minimalSse == "data: only-data\n\n", "sse minimal format");
+}
+
+void testRateLimiterConcurrency() {
+    bh_web_ext::RateLimitConfig cfg;
+    cfg.perIpRps = 1.0;
+    cfg.perIpBurst = 1000.0;
+    cfg.globalRps = 1.0;  // non-zero enables global limiting; fixed `now` prevents refill
+    cfg.globalBurst = 100.0;
+    bh_web_ext::RateLimiter limiter(cfg);
+
+    const auto now = std::chrono::steady_clock::now();
+    std::atomic<int> allowed{0};
+    constexpr int kThreads = 4;
+    constexpr int kIters = 100;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kIters; ++i) {
+                const std::string ip = "10.0." + std::to_string(t) + "." + std::to_string(i % 8);
+                if (limiter.allow(ip, now).allowed) {
+                    allowed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    check(allowed.load() == 100, "rl concurrent globalBurst exact cap");
+}
+
+void testCompressionSkipPaths() {
+    if (!bh_web_ext::hasGzipSupport()) {
+        return;
+    }
+    bh_http::Router router;
+    bh_web_ext::CompressionConfig cfg;
+    cfg.minBytes = 128;
+    router.use(bh_web_ext::makeCompressionMiddleware(cfg));
+    router.get("/small", [](const bh_http::Request&) {
+        return bh_http::Response::text(bh_http::Status::Ok, "tiny");
+    });
+    const std::string big(1024, 'B');
+    router.get("/png", [&](const bh_http::Request&) {
+        return bh_http::Response::text(bh_http::Status::Ok, big, "image/png");
+    });
+    router.get("/text", [&](const bh_http::Request&) {
+        return bh_http::Response::text(bh_http::Status::Ok, big, "text/plain");
+    });
+
+    bh_http::Request rSmall(bh_http::Method::Get, "/small");
+    rSmall.setHeader("accept-encoding", "gzip");
+    check(findExtraHeader(router.dispatchLocal(rSmall), "Content-Encoding").empty(),
+          "compression skips small body");
+
+    bh_http::Request rPng(bh_http::Method::Get, "/png");
+    rPng.setHeader("accept-encoding", "gzip");
+    check(findExtraHeader(router.dispatchLocal(rPng), "Content-Encoding").empty(),
+          "compression skips image/png");
+
+    bh_http::Request rNoAe(bh_http::Method::Get, "/text");
+    check(findExtraHeader(router.dispatchLocal(rNoAe), "Content-Encoding").empty(),
+          "compression skips missing accept-encoding");
+}
+
+void testStaticFilesEdgeCases() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "bh_web_ext_static_edge_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream f(dir / "data.txt", std::ios::binary);
+        f << "0123456789abcdef";
+    }
+
+    bh_web_ext::StaticFilesConfig cfg;
+    cfg.rootDir = dir.string();
+    cfg.urlPrefix = "/static";
+    auto handler = bh_web_ext::makeStaticFilesHandler(cfg);
+
+    // Missing file -> 404.
+    bh_http::Request rMiss(bh_http::Method::Get, "/static/missing.txt");
+    check(handler(rMiss).status() == bh_http::Status::NotFound, "static missing 404");
+
+    // Unsatisfiable Range -> 416.
+    bh_http::Request rBadRange(bh_http::Method::Get, "/static/data.txt");
+    rBadRange.setHeader("range", "bytes=999-1000");
+    check(static_cast<int>(handler(rBadRange).status()) == 416,
+          "static unsatisfiable range 416");
+
+    // Open-ended Range -> 206.
+    bh_http::Request rOpenRange(bh_http::Method::Get, "/static/data.txt");
+    rOpenRange.setHeader("range", "bytes=10-");
+    const auto resOpen = handler(rOpenRange);
+    check(resOpen.status() == bh_http::Status::PartialContent &&
+          resOpen.fileOffset() == 10 && resOpen.fileSize() == 6 &&
+          findExtraHeader(resOpen, "Content-Range") == "bytes 10-15/16",
+          "static open-ended range 206");
+
+    // Wrong prefix -> 404.
+    bh_http::Request rPrefix(bh_http::Method::Get, "/other/data.txt");
+    check(handler(rPrefix).status() == bh_http::Status::NotFound, "static wrong prefix 404");
+
+    // Encoded traversal -> blocked (403 or 404, never 200).
+    bh_http::Request rEnc(bh_http::Method::Get, "/static/%2e%2e/etc/passwd");
+    const auto st = handler(rEnc).status();
+    check(st == bh_http::Status::Forbidden || st == bh_http::Status::NotFound,
+          "static encoded traversal blocked");
+
+    fs::remove_all(dir, ec);
 }
 
 }  // namespace
@@ -311,6 +432,9 @@ int main() {
     testCompression();
     testStaticFiles();
     testMultipartAndSse();
+    testRateLimiterConcurrency();
+    testCompressionSkipPaths();
+    testStaticFilesEdgeCases();
     std::cout << "All bh-http-web-ext tests passed!\n";
     return 0;
 }

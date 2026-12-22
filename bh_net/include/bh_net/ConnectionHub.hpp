@@ -88,6 +88,8 @@ public:
         if (it == shard.rooms.end()) {
             RoomEntry entry;
             entry.key = PooledString(roomId, BlockMemPool::global());
+            // Keep key heap-backed so string_view stays valid after moving RoomEntry into the map/rehash.
+            entry.key.reserve(PooledString::kInlineCapacity + 1);
             const std::string_view keyView = entry.key.view();
             auto [inserted, ok] = shard.rooms.try_emplace(keyView, std::move(entry));
             (void)ok;
