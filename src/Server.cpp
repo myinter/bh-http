@@ -18,6 +18,7 @@
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 
@@ -707,6 +708,21 @@ void Server::start() {
     const unsigned cpus = bh_net::CoroutinePool::availableCpuCount();
     const unsigned workers = config_.workers == 0 ? cpus : config_.workers;
     const unsigned ioThreads = config_.ioThreads == 0 ? cpus : config_.ioThreads;
+    const std::size_t totalThreads = static_cast<std::size_t>(ioThreads)
+        + workers
+        + config_.httpPool.threads
+        + config_.wsPool.threads
+        + config_.tcpPool.threads
+        + config_.udpPool.threads;
+    const std::size_t targetShards = BlockMemPool::recommendedShardCount(totalThreads);
+    if (BlockMemPool::global().shardCount() < targetShards) {
+        BlockMemPool::configureGlobalShards(targetShards);
+    }
+    const std::size_t targetObjectShards =
+        segmented_pool_detail::recommendedShardCount(totalThreads);
+    if (segmentedObjectPoolGlobalShardCount() < targetObjectShards) {
+        configureSegmentedObjectPoolGlobalShards(targetObjectShards);
+    }
 
     impl_->pool = std::make_unique<bh_net::CoroutinePool>(
         workers, std::max<std::size_t>(1, config_.coroutinesPerWorker), config_.pinThreadsToCpu, 0,
