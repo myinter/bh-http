@@ -542,3 +542,39 @@ For production releases, you may optionally enable **LTO (Link-Time Optimization
   - **PGO (`-fprofile-generate` → real workload profiling → `-fprofile-use`)**: Guides branch layout and I-Cache locality using real traffic profiles, typically delivering an additional **+5% to +15%** throughput gain and lower P99 latency on routing, coroutine dispatch, and end-to-end Keep-Alive workloads.
 - **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；框架默认不强制开启 LTO/PGO，交由开发者在生产构建脚本中按需决策。
   - Always collect PGO profiles using **production-representative traffic** (avoid mixing synthetic fallback paths that skew branch weights). LTO/PGO are intentionally left opt-in so developers can enable them in their own release pipelines.
+
+---
+
+## 相比 Cinatra 的架构与性能优势（Advantages vs. Cinatra）
+
+Cinatra 凭借纯头文件内联与 Asio `SO_REUSEPORT` 在 HttpArena HTTP/1.1 榜单上表现出色；而 **`bh-http`** 面向超多核服务器、多协议与长稳态低尾延迟场景，在底层架构上具备以下 7 项核心优势：
+
+Cinatra achieves top HTTP/1.1 micro-benchmark scores on HttpArena via header-only inlining and Asio `SO_REUSEPORT`. Built for many-core servers, multi-protocol workloads, and predictable tail latency, **`bh-http`** provides 7 key architectural and performance advantages:
+
+1. **硬件拓扑感知绑核与同 Cluster(CCD) / 同 NUMA 亲和派发**
+   - 内置零依赖 CPU 拓扑探测（识别 `physicalCoreId`、L3 共享域 `clusterId`/CCD 与 `numaNode`）。默认策略按每 **6~8 个 Worker 物理核配 1 颗独占 I/O 核（SMT 虚拟核保持空载）** 自动切分多 CCD 与超多核单 Cluster，每个 Cluster 最多仅预留 1 颗物理核（1C2T）承载 4~8 个 `BlockingIo` 后台线程，且 I/O 线程向 Worker 派发默认遵循 **同 Cluster(CCD) → 同 NUMA → 全局溢出**（支持 `DispatchLocality` 与自定义回调覆盖）。Cinatra 默认依赖 OS 调度，缺少 CCD/L3 域与 SMT 隔离能力。
+   - **Topology-aware core pinning & Cluster(CCD)/NUMA-local dispatch**: Zero-dependency CPU topology detection (`physicalCoreId`, L3 `clusterId`/CCD, `numaNode`). The default planner reserves 1 dedicated I/O physical core per 6–8 worker physical cores (with its SMT sibling kept idle), caps `BlockingIo` at 1 physical core (1C2T, 4–8 helper threads) per cluster, and dispatches work **same-Cluster → same-NUMA → global overflow** (fully customizable). Cinatra relies on default OS scheduling without CCD or SMT isolation.
+
+2. **多 NUMA 自动本地物理内存分配（零 `libnuma` 依赖）**
+   - `BlockMemPool` 与 `SegmentedObjectPool` 在多 NUMA 服务器上**默认自动开启 `NumaPolicy::Preferred`**（Linux 直接通过 `SYS_getcpu` + `mmap` + `SYS_mbind`，Windows 通过 `VirtualAllocExNuma`），按 NUMA 节点隔离分片与大页 Arena，显著减少多路 EPYC / Xeon / ARM 服务器上的跨节点远程内存访问；单 NUMA/UMA 平台自动 `Off`、零额外开销。Cinatra 依赖系统默认堆分配器，无内置 NUMA 亲和分配。
+   - **Automatic NUMA-local physical memory allocation (no `libnuma`)**: Both `BlockMemPool` and `SegmentedObjectPool` automatically enable `NumaPolicy::Preferred` on multi-NUMA servers (Linux `SYS_getcpu` + `mmap` + `SYS_mbind`; Windows `VirtualAllocExNuma`), isolating shards and huge-page arenas per NUMA node while staying zero-overhead `Off` on UMA hosts. Cinatra relies on the system heap without built-in NUMA awareness.
+
+3. **全链路静态内存池 + 按类型 HugeTLB 大页 + 主动回收**
+   - 组合 **双 Flat Arena**（常规 Header/Query 零哈希连续存储）+ **Tagged-Pointer SSO/SBO** + **`BlockMemPool`**（动态分片、无锁位图分配与无锁释放）+ **`SegmentedObjectPool`**（128B 两缓存行瘦身、竞争驱动懒加载分片、L3 TLS 批量栈），支持按对象类型独立选择 **2 MiB / 1 GiB `MAP_HUGETLB`** 大页与两层水位/冷却主动回收，长稳态下 TLB miss 与 P99/P999 抖动控制显著优于默认堆分配器。
+   - **Full-path static pooling, per-type HugeTLB & active reclamation**: Combines dual Flat Arenas, tagged-pointer SSO/SBO, `BlockMemPool` (dynamic shards, lock-free bitmap/release), and `SegmentedObjectPool` (≤128B two-cache-line layout, contention-driven lazy sharding, L3 TLS batch cache), with per-type **2 MiB / 1 GiB `MAP_HUGETLB`** and two-tier watermark/cooldown reclamation to minimize TLB misses and P99/P999 jitter.
+
+4. **每 I/O 线程独立 `SO_REUSEPORT` Acceptor + `Dispatch::Inline` 零切换快路径**
+   - 默认开启 `perIoThreadAcceptor = true`，每个 I/O 线程各自独立 `accept` 并在本线程直接完成 `read/write`（零跨线程建连分发）；配合 `Dispatch::Inline` 可将请求处理压缩在单线程内联闭环内，在全 I/O 线程模式下兼顾高并发短连接建连与极致 Keep-Alive 吞吐。
+   - **Per-I/O-thread `SO_REUSEPORT` acceptors + `Dispatch::Inline` fast path**: Enabled by default (`perIoThreadAcceptor = true`), each I/O thread accepts and services connections locally with zero cross-thread handoff; combined with `Dispatch::Inline`, full-I/O deployments achieve both high short-connection accept rates and peak Keep-Alive throughput.
+
+5. **硬件感知 SIMD 加速（HTTP 解析与 WebSocket 掩码）**
+   - 自动探测并启用 AVX-512 / AVX2 / SSE2 / NEON 加速 `CRLF` 扫描、ASCII 小写化与 RFC 6455 WebSocket 4 字节掩码（吞吐可达 ~50 GB/s，相对标量提速 20×+），在多请求头解析与高并发 WebSocket 推送场景下优势明显。
+   - **Hardware-aware SIMD acceleration (HTTP parsing & WebSocket masking)**: Auto-dispatches AVX-512 / AVX2 / SSE2 / NEON for `CRLF` scanning, ASCII lowercasing, and RFC 6455 WebSocket masking (~50 GB/s, >20× faster than scalar), accelerating header-heavy HTTP and high-throughput WebSocket workloads.
+
+6. **全协议栈一体化（HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + Raw TCP/UDP）**
+   - Cinatra 聚焦 HTTP/1.1 与 WebSocket，不提供 HTTP/2 与 HTTP/3。`bh-http` 一套路由同时支持 **HTTP/1.1、HTTP/2（nghttp2）、HTTP/3 QUIC（ngtcp2 + nghttp3 + 0-RTT + 连接迁移）**，并内建 64 分片零拷贝广播 `ConnectionHub` 与 Raw TCP/UDP。
+   - **Unified multi-protocol stack (HTTP/1.1, HTTP/2, HTTP/3 QUIC, WebSocket, TCP/UDP)**: Unlike Cinatra (HTTP/1.1 and WebSocket only), `bh-http` serves **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC with 0-RTT & connection migration)** from the same routes, alongside a 64-shard zero-copy broadcast `ConnectionHub` and raw TCP/UDP.
+
+7. **有界背压与阻塞 I/O 物理隔离（抗雪崩稳定性）**
+   - `CoroutinePool::dispatchLazy()` 在队列满载时于协程帧分配前直接返回 503（零分配过载保护）；同时提供拓扑绑核的专属 `BlockingPool`（`server.blockingPool()` + `co_await offload(...)`），将 SQLite、文件或同步调用彻底隔离出事件循环，保障高负载下的服务可用性与低尾延迟。
+   - **Bounded backpressure & isolated blocking I/O**: `CoroutinePool::dispatchLazy()` rejects overload before allocating coroutine frames (zero-allocation 503), while the topology-pinned `BlockingPool` (`server.blockingPool()` + `co_await offload(...)`) isolates SQLite, file, and synchronous calls away from event loops to protect tail latency under load.

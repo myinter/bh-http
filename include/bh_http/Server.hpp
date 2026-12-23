@@ -3,6 +3,7 @@
 #include "HttpTypes.hpp"
 #include "Router.hpp"
 #include "WebSocket.hpp"
+#include "bh_net/ClientTypes.hpp"
 #include "bh_net/ConnectionHub.hpp"
 #include "bh_net/Runtime.hpp"
 #include "bh_net/TcpEndpoint.hpp"
@@ -22,6 +23,10 @@ using CPUCoreInfo = multi_platforms::CPUCoreInfo;
 using ThreadRole = bh_net::ThreadRole;
 using ThreadAffinityInfo = bh_net::ThreadAffinityInfo;
 using ThreadAffinitySelector = bh_net::ThreadAffinitySelector;
+using DispatchLocality = bh_net::DispatchLocality;
+using WorkerLoopTopology = bh_net::WorkerLoopTopology;
+using WorkerDispatchSelector = bh_net::WorkerDispatchSelector;
+using TopologyThreadPlan = bh_net::TopologyThreadPlan;
 
 // Per-role CoroutinePool sizing: threads=0 falls back to the general workers pool.
 // 按协议角色独立配置的协程工作池：threads=0 时回退复用通用 workers 池；默认每线程 4 个协程。
@@ -33,8 +38,10 @@ struct RolePoolConfig {
 struct ServerConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8080;
-    unsigned ioThreads = 0;       // 0 -> matches available CPU count
-    unsigned workers = 0;         // 0 -> matches available CPU count
+    unsigned ioThreads = 0;       // 0 -> auto-sized from CPU Cluster/CCD topology (~1 I/O per 6-8 worker physical cores)
+    unsigned workers = 0;         // 0 -> auto-sized from CPU Cluster/CCD topology
+    unsigned blockingIoThreads = 0; // 0 -> auto-sized dedicated BlockingIo threads (scales with workers)
+    unsigned workerCoresPerIoThread = 0; // 0 -> default 6-8 worker physical cores per I/O thread
     std::size_t coroutinesPerWorker = 4;  // Default 4 coroutines per worker thread | 默认每线程 4 个协程
     RolePoolConfig httpPool;      // Dedicated HTTP/1.1+2+3 worker pool | HTTP 专用工作池
     RolePoolConfig wsPool;        // Dedicated WebSocket worker pool    | WebSocket 专用工作池
@@ -45,6 +52,10 @@ struct ServerConfig {
     unsigned idleTimeoutSeconds = 30;
     std::string hugePages = "off";
     bool pinThreadsToCpu = true;
+    // Give each I/O thread its own SO_REUSEPORT Acceptor (zero cross-thread accept handoff).
+    // Automatically falls back to a single Acceptor on platforms without SO_REUSEPORT.
+    // 为每个 I/O 线程创建独立的 SO_REUSEPORT Acceptor（零跨线程建连分发，显著提升短连接吞吐）。
+    bool perIoThreadAcceptor = true;
     std::string allowedOrigin;
     std::string tlsCertPath;
     std::string tlsKeyPath;
@@ -66,6 +77,12 @@ struct ServerConfig {
     // Optional custom CPU-pinning callback; overrides pinThreadsToCpu when set.
     // 可选自定义绑核回调；设置后优先于 pinThreadsToCpu，返回 >= 0 绑核，< 0 交给 OS 调度。
     ThreadAffinitySelector threadAffinitySelector;
+    // Worker dispatch locality policy from I/O threads (default: same Cluster/CCD -> same NUMA -> global).
+    // I/O 线程向 Worker 派发时的亲和性策略（默认：同 Cluster/CCD 优先 -> 同 NUMA -> 全局溢出）。
+    DispatchLocality dispatchLocality = DispatchLocality::ClusterPreferred;
+    // Optional custom worker dispatch selector; overrides dispatchLocality when returning a valid worker index.
+    // 可选自定义派发回调；返回有效 workerIndex 时优先使用，否则回退 dispatchLocality 策略。
+    WorkerDispatchSelector workerDispatchSelector;
 };
 
 // Gauges followed by cumulative counters for one listener.
@@ -147,6 +164,11 @@ public:
 
     QuicStats quicStats() const noexcept;
     std::uint16_t boundPort() const noexcept;
+    static TopologyThreadPlan recommendedThreadPlan(unsigned workerCoresPerIoThread = 0) noexcept {
+        return bh_net::buildTopologyThreadPlan(
+            multi_platforms::getCPUCoreInfos(), workerCoresPerIoThread);
+    }
+    bh_net::BlockingPool& blockingPool();
     bh_net::ConnectionHub& hub() noexcept { return hub_; }
     const Router& router() const noexcept { return router_; }
     Response dispatchLocal(Request& req) const { return router_.dispatchLocal(req); }

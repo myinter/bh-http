@@ -265,13 +265,34 @@ private:
 // so coroutine EventLoop worker threads yield immediately via co_await.
 class BlockingPool {
 public:
-    explicit BlockingPool(unsigned threads = 4) {
+    explicit BlockingPool(unsigned threads = 4,
+                          bool pinToCpu = false,
+                          ThreadAffinitySelector selector = nullptr,
+                          unsigned workerCoresPerIo = 0) {
         const unsigned count = threads > 0 ? threads : 1u;
+        const auto& topo = multi_platforms::getCPUCoreInfos();
+        const unsigned totalCpus = std::max(1u, static_cast<unsigned>(topo.size()));
         workers_.reserve(count);
         for (unsigned i = 0; i < count; ++i) {
-            workers_.emplace_back([this] { run(); });
+            int targetCpu = -1;
+            if (selector || pinToCpu) {
+                const std::string label = "BlockingIo#" + std::to_string(i);
+                ThreadAffinityInfo info{ThreadRole::BlockingIo, i, count, totalCpus,
+                                        currentCpuId(), label};
+                targetCpu = selector
+                    ? selector(info, topo)
+                    : defaultThreadAffinity(info, topo, workerCoresPerIo);
+            }
+            workers_.emplace_back([this, targetCpu] {
+                if (targetCpu >= 0) {
+                    multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+                }
+                run();
+            });
         }
     }
+
+    std::size_t threadCount() const noexcept { return workers_.size(); }
 
     ~BlockingPool() { stop(); }
     BlockingPool(const BlockingPool&) = delete;
