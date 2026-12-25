@@ -1,24 +1,16 @@
 #include "bh_http/Router.hpp"
 
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
+#include <deque>
 #include <optional>
-#include <unordered_map>
 
 namespace bh_http {
 
 namespace {
-
-struct TransparentStringHash {
-    using is_transparent = void;
-    std::size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
-    }
-    std::size_t operator()(const std::string& s) const noexcept {
-        return std::hash<std::string_view>{}(s);
-    }
-};
 
 struct RouteEntry {
     Method method = Method::Other;
@@ -72,12 +64,16 @@ void splitPath(std::string_view path, PathSegments& segments) {
 
 struct Router::Node {
     static constexpr std::size_t kFlatStaticMax = 16;
+    // string_view keys + stable key storage keep the hash entry compact (16B) and
+    // avoid PooledString::data() indirection on every route lookup.
     using StaticMap =
-        std::unordered_map<std::string, std::unique_ptr<Node>, TransparentStringHash, std::equal_to<>>;
+        PooledHashMap<std::string_view, std::unique_ptr<Node>, PooledStringHash, PooledStringEqual>;
 
     // Flat cache-local list for typical nodes (<= 16 static children); promotes to hash map above that.
     std::vector<std::pair<std::string, std::unique_ptr<Node>>> staticList;
     std::unique_ptr<StaticMap> staticMap;
+    // std::deque keeps element addresses stable across push_back, so string_view keys stay valid.
+    std::deque<PooledString> staticKeyStorage;
 
     Node* ensureStaticChild(std::string_view seg) {
         if (!staticMap) {
@@ -88,16 +84,21 @@ struct Router::Node {
                 staticList.emplace_back(std::string(seg), std::make_unique<Node>());
                 return staticList.back().second.get();
             }
-            staticMap = std::make_unique<StaticMap>();
+            staticMap = std::make_unique<StaticMap>(BlockMemPool::global());
             staticMap->reserve(staticList.size() + 1);
             for (auto& [k, child] : staticList) {
-                staticMap->emplace(std::move(k), std::move(child));
+                staticKeyStorage.emplace_back(k, BlockMemPool::global());
+                staticMap->try_emplace(staticKeyStorage.back().view(), std::move(child));
             }
             staticList.clear();
         }
-        auto& child = (*staticMap)[std::string(seg)];
-        if (!child) child = std::make_unique<Node>();
-        return child.get();
+        if (auto it = staticMap->find(seg); it != staticMap->end()) {
+            return it->second.get();
+        }
+        staticKeyStorage.emplace_back(seg, BlockMemPool::global());
+        auto [it, inserted] = staticMap->try_emplace(staticKeyStorage.back().view(), std::make_unique<Node>());
+        (void)inserted;
+        return it->second.get();
     }
 
     // Single param segment ":name"

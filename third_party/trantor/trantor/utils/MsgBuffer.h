@@ -15,7 +15,7 @@
 #pragma once
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/exports.h>
-#include <vector>
+#include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <string>
 #include <algorithm>
 #include <stdio.h>
@@ -39,16 +39,21 @@ namespace trantor
 class TRANTOR_EXPORT MsgBuffer
 {
   public:
+    // Reserved headroom in front of readable bytes (kept equal to the historical
+    // 8-byte prefix so addInFront() can prepend small HTTP/WebSocket headers).
+    static constexpr size_t kBufferOffset = 8;
+
     /**
      * @brief Construct a new message buffer instance.
      *
      * @param len The initial size of the buffer.
      */
     explicit MsgBuffer(size_t len = TRANTOR_BUFFER_DEFAULT_LENGTH);
-    MsgBuffer(const MsgBuffer &) = default;
-    MsgBuffer &operator=(const MsgBuffer &) = default;
+    MsgBuffer(const MsgBuffer &other);
+    MsgBuffer &operator=(const MsgBuffer &other);
     MsgBuffer(MsgBuffer &&other) noexcept;
     MsgBuffer &operator=(MsgBuffer &&other) noexcept;
+    ~MsgBuffer() = default;
 
     /**
      * @brief Get the beginning of the buffer.
@@ -166,7 +171,7 @@ class TRANTOR_EXPORT MsgBuffer
      */
     size_t writableBytes() const
     {
-        return buffer_.size() - tail_;
+        return capacity_ - tail_;
     }
 
     /**
@@ -357,17 +362,24 @@ class TRANTOR_EXPORT MsgBuffer
     }
 
   private:
-    size_t head_;
-    size_t initCap_;
-    std::vector<char> buffer_;
-    size_t tail_;
+    // Backing storage comes from the shared BlockMemPool (power-of-two size classes,
+    // sharded global pool) instead of std::vector's malloc/free. Block handles are 16B
+    // and reference-counted inside the pool segment, so MsgBuffer keeps move pointer
+    // stability while eliminating per-buffer heap allocation.
+    void allocateStorage(size_t bytes);
+    size_t head_ = 0;
+    size_t initCap_ = 0;
+    size_t tail_ = 0;
+    size_t capacity_ = 0;
+    char *data_ = nullptr;
+    BlockMemPool::ByteBlock storage_;
     const char *begin() const
     {
-        return buffer_.data();
+        return data_;
     }
     char *begin()
     {
-        return buffer_.data();
+        return data_;
     }
 };
 

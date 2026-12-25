@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <trantor/net/EventLoop.h>
 #include <stdexcept>
 
 namespace bh_net {
@@ -50,12 +51,15 @@ public:
     }
 
     void setHighWaterMark(std::size_t bytes, HighWaterCallback callback) override {
-        if (!conn_) return;
-        conn_->setHighWaterMarkCallback(
-            [cb = std::move(callback)](const trantor::TcpConnectionPtr&, std::size_t pending) {
-                if (cb) cb(pending);
-            },
-            bytes);
+        if (!conn_ || !conn_->connected()) return;
+        // onOpen/onConnect can run on a Worker. Install the transport
+        // callback on the same I/O loop that reads the water mark.
+        conn_->getLoop()->runInLoop([conn = conn_, bytes, cb = std::move(callback)] {
+            conn->setHighWaterMarkCallback(
+                [cb](const trantor::TcpConnectionPtr&, std::size_t pending) {
+                    if (cb) cb(pending);
+                }, bytes);
+        });
     }
 
 private:
@@ -137,7 +141,11 @@ PooledString RawStreamCodec::encode(std::string_view payload) const {
 }
 
 struct TcpEndpoint::Impl {
+    // Retain loops across TcpServer::stop(). Close callbacks and queued
+    // Worker replies must finish before the event loops can be destroyed.
+    std::shared_ptr<trantor::EventLoopThreadPool> ioPool;
     trantor::TcpServer server;
+    bool stopped = false;
     std::shared_ptr<ICodec> codec;
     TcpHandlers handlers;
 
@@ -154,7 +162,9 @@ struct TcpEndpoint::Impl {
         if (handlers.onJson && dynamic_cast<RawStreamCodec*>(codec.get()))
             throw std::invalid_argument("JSON over TCP needs a message framing codec");
 #endif
-        server.setIoLoopNum(ioThreads);
+        if (!ioThreads) throw std::invalid_argument("TCP needs an I/O thread");
+        ioPool = make_segmented_shared<trantor::EventLoopThreadPool>(ioThreads);
+        server.setIoLoopThreadPool(ioPool);
         server.setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
             if (conn->connected()) {
                 auto ch = make_segmented_shared<TcpChannel>(
@@ -195,10 +205,17 @@ TcpEndpoint::TcpEndpoint(trantor::EventLoop* loop,
 
 TcpEndpoint::~TcpEndpoint() { stop(); }
 
+std::vector<trantor::EventLoop*> TcpEndpoint::ioLoops() const {
+    return impl_->server.getIoLoops();
+}
+
 void TcpEndpoint::start() { impl_->server.start(); }
 
 void TcpEndpoint::stop() {
-    if (impl_) impl_->server.stop();
+    if (impl_ && !impl_->stopped) {
+        impl_->stopped = true;
+        impl_->server.stop();
+    }
 }
 
 std::uint16_t TcpEndpoint::boundPort() const noexcept {

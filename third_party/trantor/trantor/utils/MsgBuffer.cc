@@ -27,14 +27,48 @@
 #include <limits>
 
 using namespace trantor;
-namespace trantor
+
+void MsgBuffer::allocateStorage(size_t bytes)
 {
-static constexpr size_t kBufferOffset{8};
+    storage_ = BlockMemPool::global().allocate(bytes);
+    data_ = reinterpret_cast<char *>(storage_.data());
+    capacity_ = bytes;
 }
 
 MsgBuffer::MsgBuffer(size_t len)
-    : head_(kBufferOffset), initCap_(len), buffer_(len + head_), tail_(head_)
+    : head_(kBufferOffset),
+      initCap_(len),
+      tail_(kBufferOffset)
 {
+    // Preserve the non-null buffer guarantee of the old std::vector storage for
+    // even zero-initial-capacity buffers, while avoiding an allocation when a
+    // moved-from buffer is reconstructed lazily.
+    allocateStorage(std::max<size_t>(len + kBufferOffset, kBufferOffset));
+}
+
+MsgBuffer::MsgBuffer(const MsgBuffer &other)
+    : head_(other.head_),
+      initCap_(other.initCap_),
+      tail_(other.tail_)
+{
+    if (other.capacity_ != 0)
+    {
+        allocateStorage(other.capacity_);
+        if (other.data_ != nullptr)
+        {
+            std::memcpy(data_, other.data_, other.capacity_);
+        }
+    }
+}
+
+MsgBuffer &MsgBuffer::operator=(const MsgBuffer &other)
+{
+    if (this != &other)
+    {
+        MsgBuffer copy(other);
+        swap(copy);
+    }
+    return *this;
 }
 
 MsgBuffer::MsgBuffer(MsgBuffer &&other) noexcept
@@ -57,7 +91,7 @@ void MsgBuffer::ensureWritableBytes(size_t len)
 {
     if (writableBytes() >= len)
         return;
-    if (buffer_.empty())
+    if (capacity_ == 0)
     {
         MsgBuffer fresh(std::max(initCap_, len));
         fresh.initCap_ = initCap_;
@@ -77,8 +111,8 @@ void MsgBuffer::ensureWritableBytes(size_t len)
     if (len > std::numeric_limits<size_t>::max() - kBufferOffset - readable)
         throw std::bad_alloc();
     const size_t required = readable + len;
-    const size_t doubled = buffer_.size() <= std::numeric_limits<size_t>::max() / 2
-                               ? buffer_.size() * 2
+    const size_t doubled = capacity_ <= std::numeric_limits<size_t>::max() / 2
+                               ? capacity_ * 2
                                : std::numeric_limits<size_t>::max();
     const size_t newLen = doubled > kBufferOffset + required ? doubled : required;
     MsgBuffer newbuffer(newLen);
@@ -88,7 +122,9 @@ void MsgBuffer::ensureWritableBytes(size_t len)
 }
 void MsgBuffer::swap(MsgBuffer &buf) noexcept
 {
-    std::swap(buffer_, buf.buffer_);
+    std::swap(storage_, buf.storage_);
+    std::swap(data_, buf.data_);
+    std::swap(capacity_, buf.capacity_);
     std::swap(head_, buf.head_);
     std::swap(tail_, buf.tail_);
     std::swap(initCap_, buf.initCap_);
@@ -98,7 +134,7 @@ void MsgBuffer::append(const MsgBuffer &buf)
     if (buf.readableBytes() == 0)
         return;
     ensureWritableBytes(buf.readableBytes());
-    memcpy(&buffer_[tail_], buf.peek(), buf.readableBytes());
+    memcpy(begin() + tail_, buf.peek(), buf.readableBytes());
     tail_ += buf.readableBytes();
 }
 void MsgBuffer::append(const char *buf, size_t len)
@@ -106,7 +142,7 @@ void MsgBuffer::append(const char *buf, size_t len)
     if (len == 0)
         return;
     ensureWritableBytes(len);
-    memcpy(&buffer_[tail_], buf, len);
+    memcpy(begin() + tail_, buf, len);
     tail_ += len;
 }
 void MsgBuffer::appendInt16(const uint16_t s)
@@ -174,8 +210,8 @@ void MsgBuffer::retrieve(size_t len)
 }
 void MsgBuffer::retrieveAll()
 {
-    if (buffer_.size() > initCap_ + kBufferOffset &&
-        buffer_.size() - kBufferOffset - initCap_ > initCap_)
+    if (capacity_ > initCap_ + kBufferOffset &&
+        capacity_ - kBufferOffset - initCap_ > initCap_)
     {
         // Return the oversized block to the pool. When allocation fails the
         // current buffer can still be reset and reused.
@@ -188,15 +224,16 @@ void MsgBuffer::retrieveAll()
         {
         }
     }
-    tail_ = head_ = buffer_.empty() ? 0 : kBufferOffset;
+    tail_ = head_ = capacity_ == 0 ? 0 : kBufferOffset;
 }
 ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t maxBytes)
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
-    // 在剩余预算内预留 kMinReadSize，连接读缓冲的初始容量与此保持一致，
-    // 普通大小的请求不会触发扩容；超过 retain 阈值的缓冲会在 retrieveAll 时回收到池中。
-    static constexpr size_t kMinReadSize = 16 * 1024;
+    // 在剩余预算内预留 kMinReadSize（含 8B 头部偏移恰好落在 16 KiB 的块池桶内），
+    // 连接读缓冲的初始容量与此保持一致，普通大小的请求不会触发扩容；
+    // 超过 retain 阈值的缓冲会在 retrieveAll 时回收到池中。
+    static constexpr size_t kMinReadSize = 16 * 1024 - kBufferOffset;
     if (maxBytes == 0)
     {
         if (offeredBytes)

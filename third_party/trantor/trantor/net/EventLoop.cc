@@ -87,6 +87,7 @@ EventLoop::EventLoop()
         exit(-1);
     }
     t_loopInThisThread = this;
+    activeChannels_.reserve(256);
 #ifdef __linux__
     wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
     wakeupChannelPtr_->enableReading();

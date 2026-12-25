@@ -5,7 +5,9 @@
 #include <openssl/sha.h>
 
 #include <array>
+#include <utility>
 #include <cstring>
+#include <trantor/net/EventLoop.h>
 
 namespace bh_http {
 
@@ -159,8 +161,8 @@ bool WebSocketConnection::onData(trantor::MsgBuffer& buffer) {
 }
 
 void WebSocketConnection::onDisconnected() {
-    if (handlers_.onClose) {
-        handlers_.onClose(shared_from_this());
+    if (auto close = std::exchange(handlers_.onClose, {})) {
+        close(shared_from_this());
     }
 }
 
@@ -230,12 +232,15 @@ void WebSocketConnection::close() {
 }
 
 void WebSocketConnection::setHighWaterMark(std::size_t bytes, HighWaterCallback callback) {
-    if (!conn_) return;
-    conn_->setHighWaterMarkCallback(
-        [cb = std::move(callback)](const trantor::TcpConnectionPtr&, std::size_t pending) {
-            if (cb) cb(pending);
-        },
-        bytes);
+    if (!conn_ || !conn_->connected()) return;
+    // onOpen/onConnect can run on a Worker. Install the transport
+    // callback on the same I/O loop that reads the water mark.
+    conn_->getLoop()->runInLoop([conn = conn_, bytes, cb = std::move(callback)] {
+        conn->setHighWaterMarkCallback(
+            [cb](const trantor::TcpConnectionPtr&, std::size_t pending) {
+                if (cb) cb(pending);
+            }, bytes);
+    });
 }
 
 }  // namespace bh_http

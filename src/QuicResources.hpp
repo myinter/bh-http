@@ -1,10 +1,11 @@
 #pragma once
 #include "bh_http/Server.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_map>
 
 namespace bh_http::detail {
 
@@ -17,7 +18,7 @@ struct QuicResources {
     std::atomic<size_t> active{}, pending{}, bytes{};
     std::atomic<uint64_t> accepted{}, completed{}, timedOut{}, randomFailures{};
     std::atomic<uint64_t> connectionRejects{}, pendingRejects{}, ipRejects{}, memoryRejects{}, streamRejects{};
-    std::unordered_map<std::string, size_t> byIp;
+    PooledHashMap<std::string, size_t, PooledStringHash, PooledStringEqual> byIp{BlockMemPool::global()};
 
     QuicStats snapshot() const noexcept {
         return {active.load(), pending.load(), bytes.load(), accepted.load(), completed.load(),
@@ -27,12 +28,16 @@ struct QuicResources {
 
     bool addIp(const std::string& ip, size_t cap) {
         if (!cap) return true;
-        auto& count = byIp[ip];
-        if (count >= cap) {
-            ++ipRejects;
-            return false;
+        auto it = byIp.find(ip);
+        if (it != byIp.end()) {
+            if (it->second >= cap) {
+                ++ipRejects;
+                return false;
+            }
+            ++it->second;
+            return true;
         }
-        ++count;
+        byIp.try_emplace(ip, size_t{1});
         return true;
     }
     void dropIp(const std::string& ip) {

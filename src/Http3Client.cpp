@@ -1,5 +1,7 @@
 #include "Http3Client.hpp"
 #include "bh_net/UdpEndpoint.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -109,7 +111,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
     trantor::TimerId expiryTimer = 0;
 
     std::deque<std::shared_ptr<PendingH3Req>> queuedBeforeHandshake;
-    std::unordered_map<int64_t, std::shared_ptr<PendingH3Req>> activeStreams;
+    PooledHashMap<int64_t, std::shared_ptr<PendingH3Req>> activeStreams{BlockMemPool::global()};
 
     ~H3ClientSession() { closeAll(bh_net::ClientError::ConnectionClosed); }
 
@@ -664,7 +666,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
 
 struct Http3ClientPool::Impl : std::enable_shared_from_this<Impl> {
     std::mutex mu;
-    std::unordered_map<std::string, std::shared_ptr<H3ClientSession>> sessions;
+    PooledHashMap<std::string, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> sessions{BlockMemPool::global()};
     std::atomic<bool> closed{false};
 };
 
@@ -730,7 +732,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
                     if (it != s->sessions.end() && it->second.get() == identity) s->sessions.erase(it);
                 }
             };
-            impl_->sessions[key] = session;
+            impl_->sessions.try_emplace(key, session);
             isNew = true;
         }
     }
@@ -763,7 +765,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
 
 void Http3ClientPool::close() {
     if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-    std::unordered_map<std::string, std::shared_ptr<H3ClientSession>> copy;
+    PooledHashMap<std::string, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> copy{BlockMemPool::global()};
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         copy.swap(impl_->sessions);

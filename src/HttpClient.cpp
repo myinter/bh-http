@@ -1,5 +1,7 @@
 #include "bh_http/HttpClient.hpp"
 #include "SimdScan.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #ifdef BH_HTTP_ENABLE_H2
 #include <nghttp2/nghttp2.h>
@@ -336,10 +338,10 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         std::shared_ptr<bh_net::ClientOpState<Response>> activeState;
 #ifdef BH_HTTP_ENABLE_H2
         nghttp2_session* h2 = nullptr;
-        std::unordered_map<int32_t, std::shared_ptr<bh_net::ClientOpState<Response>>> h2States;
-        std::unordered_map<int32_t, Response> h2Responses;
-        std::unordered_map<int32_t, PooledString> h2Bodies;
-        std::unordered_map<int32_t, std::pair<PooledString, std::size_t>> h2ReqBodies;
+        PooledHashMap<int32_t, std::shared_ptr<bh_net::ClientOpState<Response>>> h2States{BlockMemPool::global()};
+        PooledHashMap<int32_t, Response> h2Responses{BlockMemPool::global()};
+        PooledHashMap<int32_t, PooledString> h2Bodies{BlockMemPool::global()};
+        PooledHashMap<int32_t, std::pair<PooledString, std::size_t>> h2ReqBodies{BlockMemPool::global()};
         ~PooledConn() {
             if (h2) {
                 nghttp2_session_del(h2);
@@ -355,9 +357,9 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
 
     std::mutex poolMu;
-    std::unordered_map<std::string, std::deque<std::shared_ptr<PooledConn>>> idlePools;
+    PooledHashMap<std::string, std::deque<std::shared_ptr<PooledConn>>, PooledStringHash, PooledStringEqual> idlePools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
-    std::unordered_map<std::string, std::shared_ptr<PooledConn>> h2Sessions;
+    PooledHashMap<std::string, std::shared_ptr<PooledConn>, PooledStringHash, PooledStringEqual> h2Sessions{BlockMemPool::global()};
 #endif
 #ifdef BH_HTTP_ENABLE_H3
     detail::Http3ClientPool h3Pool;
@@ -477,7 +479,11 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
         std::lock_guard<std::mutex> lock(poolMu);
-        auto& q = idlePools[pc->key];
+        auto it = idlePools.find(pc->key);
+        if (it == idlePools.end()) {
+            it = idlePools.try_emplace(pc->key, std::deque<std::shared_ptr<PooledConn>>{}).first;
+        }
+        auto& q = it->second;
         if (q.size() < config.maxConnectionsPerHost) {
             q.push_back(std::move(pc));
         } else if (pc->client) {
@@ -720,7 +726,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                             nghttp2_submit_settings(pc->h2, NGHTTP2_FLAG_NONE, nullptr, 0);
                             {
                                 std::lock_guard<std::mutex> lock(self->poolMu);
-                                self->h2Sessions[pc->key] = pc;
+                                self->h2Sessions.try_emplace(pc->key, pc);
                             }
                             auto st = std::exchange(pc->activeState, nullptr);
                             submitH2StreamOnLoop(pc, url, reqMethod, reqContentType, reqAuth, reqAccept,
@@ -866,9 +872,11 @@ void HttpClient::close() {
 #ifdef BH_HTTP_ENABLE_H3
     impl_->h3Pool.close();
 #endif
-    std::unordered_map<std::string, std::deque<std::shared_ptr<Impl::PooledConn>>> pools;
+    PooledHashMap<std::string, std::deque<std::shared_ptr<Impl::PooledConn>>, PooledStringHash, PooledStringEqual>
+        pools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
-    std::unordered_map<std::string, std::shared_ptr<Impl::PooledConn>> h2Copy;
+    PooledHashMap<std::string, std::shared_ptr<Impl::PooledConn>, PooledStringHash, PooledStringEqual>
+        h2Copy{BlockMemPool::global()};
 #endif
     {
         std::lock_guard<std::mutex> lock(impl_->poolMu);

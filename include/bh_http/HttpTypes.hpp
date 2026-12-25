@@ -384,7 +384,9 @@ public:
     void setRemoteIp(std::string_view ip) { remoteIp_ = ip; }
 
 #ifdef BH_HTTP_ENABLE_JSON
-    bh_net::json::Document parseJson() const { return bh_net::json::parse(body()); }
+    bh_net::json::Document parseJson() const {
+        return bh_net::json::parse(body(), BlockMemPool::threadLocal());
+    }
 #endif
 
 private:

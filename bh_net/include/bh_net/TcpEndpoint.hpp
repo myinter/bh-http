@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace bh_net {
 
@@ -77,6 +78,7 @@ public:
                 std::size_t ioThreads = 1);
     ~TcpEndpoint();
 
+    std::vector<trantor::EventLoop*> ioLoops() const;
     void start();
     void stop();
     std::uint16_t boundPort() const noexcept;

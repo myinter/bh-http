@@ -1,5 +1,6 @@
 #include <trantor/net/inner/TcpConnectionImpl.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/utils/MsgBuffer.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -7,12 +8,69 @@
 #include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testMsgBufferPooledStorage() {
+    trantor::MsgBuffer buffer(100);
+    require(buffer.writableBytes() == 100, "MsgBuffer initial writableBytes changed");
+    require(buffer.readableBytes() == 0, "MsgBuffer initial readableBytes changed");
+    buffer.append("abcde", 5);
+    require(buffer.readableBytes() == 5, "MsgBuffer append failed");
+    buffer.append(std::string(100, 'x'));
+    require(buffer.readableBytes() == 105 && buffer.writableBytes() == 111,
+            "MsgBuffer growth capacity mismatch");
+    buffer.retrieve(100);
+    require(buffer.readableBytes() == 5 && buffer.peek()[0] == 'x',
+            "MsgBuffer retrieve mismatch");
+    buffer.append(std::string(112, 'c'));
+    require(buffer.readableBytes() == 117 && buffer.writableBytes() == 99,
+            "MsgBuffer compact-growth mismatch");
+
+    // Copy must own an independent block.
+    trantor::MsgBuffer copy(buffer);
+    require(copy.readableBytes() == buffer.readableBytes() && copy.peek()[0] == 'x',
+            "MsgBuffer copy mismatch");
+    copy.retrieveAll();
+    require(copy.readableBytes() == 0 && buffer.readableBytes() == 117,
+            "MsgBuffer copy shares storage unexpectedly");
+
+    // Move must preserve the pointer (pooled block ownership is transferred).
+    const char *peek = buffer.peek();
+    trantor::MsgBuffer moved(std::move(buffer));
+    require(moved.peek() == peek && moved.readableBytes() == 117,
+            "MsgBuffer move changed storage pointer");
+    buffer.append("hello", 5);
+    require(buffer.readableBytes() == 5 && buffer.peek()[0] == 'h',
+            "MsgBuffer moved-from reuse failed");
+
+    // Large buffers grow through the shared block pool and shrink back on retrieveAll.
+    trantor::MsgBuffer big(256);
+    const std::string large(64 * 1024, 'z');
+    big.append(large);
+    require(big.readableBytes() == large.size() && big.peek()[large.size() - 1] == 'z',
+            "MsgBuffer large grow failed");
+    big.retrieveAll();
+    require(big.readableBytes() == 0 && big.writableBytes() == 256,
+            "MsgBuffer large retrieveAll did not shrink");
+
+    // Zero-capacity construction and prepend semantics.
+    trantor::MsgBuffer zero(0);
+    require(zero.writableBytes() == 0, "MsgBuffer zero capacity mismatch");
+    zero.append("a", 1);
+    require(zero.readableBytes() == 1, "MsgBuffer zero-capacity append failed");
+    trantor::MsgBuffer front(16);
+    front.append("tail", 4);
+    front.addInFront("head", 4);
+    require(front.readableBytes() == 8 &&
+                std::string(front.peek(), front.readableBytes()) == "headtail",
+            "MsgBuffer addInFront failed");
 }
 
 int connectLoopbackTcp(std::uint16_t port) {
@@ -97,5 +155,6 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    testMsgBufferPooledStorage();
     testTrantorIoLimits();
 }

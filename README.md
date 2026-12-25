@@ -347,9 +347,11 @@ target_link_libraries(demo PRIVATE bh::http)
 
 ## 按协议隔离的 Worker 协程池与 CPU 绑核（Per-Role Worker Pools & CPU Affinity）
 
-可为 **HTTP、WebSocket、Raw TCP、Raw UDP** 分别指定独立的 Worker 线程数与每线程协程数（默认每线程 **4 个协程**；`threads = 0` 时回退复用通用 `workers` 池），并通过 `ThreadAffinitySelector` 基于 `BHCppHPToolKit` 的 CPU 拓扑（`Big` / `Medium` / `Little` / `HyperThread`）精细绑核；未设置回调时自动启用框架内置的大小核默认绑核策略。
+每个协议可另设工作池，线程数为 0 时复用通用池。默认 `ClusterStrict` 只允许同一 Cluster 的 Worker 接收任务。配置的最小非零线程数限制活跃 Cluster 数。自定义绑核必须选择可用 CPU，所有活动池均需覆盖每个活跃 Cluster，每个 BlockingIo 所在的物理核必须有通用 Worker。自定义派发不能越过本地边界。旧的 `ClusterPreferred` 名称沿用严格语义，`NumaPreferred` 和 `RoundRobin` 会在配置时被拒绝。
 
-Configure dedicated worker thread counts and per-thread coroutine budgets for **HTTP, WebSocket, Raw TCP, and Raw UDP** (default **4 coroutines per thread**; `threads = 0` falls back to the general `workers` pool). Use `ThreadAffinitySelector` with `BHCppHPToolKit`'s CPU topology (`Big` / `Medium` / `Little` / `HyperThread`) for custom core pinning, or omit it to use the built-in topology-aware default policy.
+`Dispatch::Worker` 下，WebSocket 和 TCP 的打开、普通消息、JSON 和关闭回调按连接 ID 分配到本地固定 Worker。UDP 按监听端口、对端地址和端口（含 IPv6 scope）分片。满载时流连接关闭、UDP 丢包，均不换线程。`Dispatch::Inline` 保持在连接或监听套接字的 I/O 线程。底层编解码和高水位通知仍由 I/O 线程处理。
+
+Pinned servers require verified CPU binding before accepting traffic. On macOS, explicitly set `cfg.pinThreadsToCpu = false` for portable development. This uses one logical domain without physical isolation. A dedicated protocol pool must cover all active domains. Stream callbacks retain their local worker throughout the connection. UDP affinity is per endpoint and peer.
 
 ```cpp
 bh_http::ServerConfig cfg;
@@ -364,14 +366,7 @@ cfg.wsPool   = {2, 4};  // WebSocketWorker: 2 threads, 4 coroutines/thread
 cfg.tcpPool  = {2, 4};  // TcpWorker: 2 threads, 4 coroutines/thread
 cfg.udpPool  = {1, 4};  // UdpWorker: 1 thread, 4 coroutines/thread
 
-// Optional custom CPU affinity selector (omit to use built-in default topology policy)
-// 可选自定义绑核回调（不设置则自动使用内置大小核默认绑核策略）
-cfg.threadAffinitySelector = [](const bh_http::ThreadAffinityInfo& info,
-                                std::span<const multi_platforms::CPUCoreInfo> cpus) -> int {
-    // Return >= 0 to pin to that logical CPU; return < 0 to let the OS schedule freely
-    // 返回 >= 0 绑定到指定逻辑核心；返回 < 0 交由操作系统调度
-    return bh_net::defaultThreadAffinity(info, cpus);
-};
+bh_http::Server server(cfg);
 
 // Enable dedicated Worker dispatch for WebSocket / TCP / UDP (default is Dispatch::Inline)
 // 为 WebSocket / TCP / UDP 开启专用 Worker 池派发（默认为 Dispatch::Inline）
@@ -551,9 +546,9 @@ Cinatra 凭借纯头文件内联与 Asio `SO_REUSEPORT` 在 HttpArena HTTP/1.1 �
 
 Cinatra achieves top HTTP/1.1 micro-benchmark scores on HttpArena via header-only inlining and Asio `SO_REUSEPORT`. Built for many-core servers, multi-protocol workloads, and predictable tail latency, **`bh-http`** provides 7 key architectural and performance advantages:
 
-1. **硬件拓扑感知绑核与同 Cluster(CCD) / 同 NUMA 亲和派发**
-   - 内置零依赖 CPU 拓扑探测（识别 `physicalCoreId`、L3 共享域 `clusterId`/CCD 与 `numaNode`）。默认策略按每 **6~8 个 Worker 物理核配 1 颗独占 I/O 核（SMT 虚拟核保持空载）** 自动切分多 CCD 与超多核单 Cluster，每个 Cluster 最多仅预留 1 颗物理核（1C2T）承载 4~8 个 `BlockingIo` 后台线程，且 I/O 线程向 Worker 派发默认遵循 **同 Cluster(CCD) → 同 NUMA → 全局溢出**（支持 `DispatchLocality` 与自定义回调覆盖）。Cinatra 默认依赖 OS 调度，缺少 CCD/L3 域与 SMT 隔离能力。
-   - **Topology-aware core pinning & Cluster(CCD)/NUMA-local dispatch**: Zero-dependency CPU topology detection (`physicalCoreId`, L3 `clusterId`/CCD, `numaNode`). The default planner reserves 1 dedicated I/O physical core per 6–8 worker physical cores (with its SMT sibling kept idle), caps `BlockingIo` at 1 physical core (1C2T, 4–8 helper threads) per cluster, and dispatches work **same-Cluster → same-NUMA → global overflow** (fully customizable). Cinatra relies on default OS scheduling without CCD or SMT isolation.
+1. **硬件拓扑感知绑核与同 Cluster 派发**
+   - 同一 Cluster 内独立安排 I/O、Worker 与阻塞队列。BlockingIo 和 Worker 共用物理核，具备 SMT 时优先使用不同的逻辑线程。本地容量耗尽时执行过载处理。
+   - Each cluster owns its worker dispatch cursor and blocking queue. Every blocking core also runs a Worker, sharing a logical CPU when SMT is unavailable. Overload stays local.
 
 2. **多 NUMA 自动本地物理内存分配（零 `libnuma` 依赖）**
    - `BlockMemPool` 与 `SegmentedObjectPool` 在多 NUMA 服务器上**默认自动开启 `NumaPolicy::Preferred`**（Linux 直接通过 `SYS_getcpu` + `mmap` + `SYS_mbind`，Windows 通过 `VirtualAllocExNuma`），按 NUMA 节点隔离分片与大页 Arena，显著减少多路 EPYC / Xeon / ARM 服务器上的跨节点远程内存访问；单 NUMA/UMA 平台自动 `Off`、零额外开销。Cinatra 依赖系统默认堆分配器，无内置 NUMA 亲和分配。

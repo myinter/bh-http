@@ -74,14 +74,10 @@ struct ServerConfig {
     std::size_t maxQuicStreamsPerConnection = 128;
     std::size_t maxQuicMemoryBytes = 256 * 1024 * 1024;
     bool forceHeaderMap = false;
-    // Optional custom CPU-pinning callback; overrides pinThreadsToCpu when set.
-    // 可选自定义绑核回调；设置后优先于 pinThreadsToCpu，返回 >= 0 绑核，< 0 交给 OS 调度。
+    // Every pinned role must select an allowed CPU. Negative IDs fail startup.
     ThreadAffinitySelector threadAffinitySelector;
-    // Worker dispatch locality policy from I/O threads (default: same Cluster/CCD -> same NUMA -> global).
-    // I/O 线程向 Worker 派发时的亲和性策略（默认：同 Cluster/CCD 优先 -> 同 NUMA -> 全局溢出）。
-    DispatchLocality dispatchLocality = DispatchLocality::ClusterPreferred;
-    // Optional custom worker dispatch selector; overrides dispatchLocality when returning a valid worker index.
-    // 可选自定义派发回调；返回有效 workerIndex 时优先使用，否则回退 dispatchLocality 策略。
+    DispatchLocality dispatchLocality = DispatchLocality::ClusterStrict;
+    // Remote or unavailable choices fall back only to the source cluster.
     WorkerDispatchSelector workerDispatchSelector;
 };
 
@@ -164,9 +160,9 @@ public:
 
     QuicStats quicStats() const noexcept;
     std::uint16_t boundPort() const noexcept;
-    static TopologyThreadPlan recommendedThreadPlan(unsigned workerCoresPerIoThread = 0) noexcept {
+    static TopologyThreadPlan recommendedThreadPlan(unsigned workerCoresPerIoThread = 0) {
         return bh_net::buildTopologyThreadPlan(
-            multi_platforms::getCPUCoreInfos(), workerCoresPerIoThread);
+            bh_net::availableCpus(), workerCoresPerIoThread);
     }
     bh_net::BlockingPool& blockingPool();
     bh_net::ConnectionHub& hub() noexcept { return hub_; }
@@ -174,6 +170,7 @@ public:
     Response dispatchLocal(Request& req) const { return router_.dispatchLocal(req); }
 
 private:
+    void prepareRuntime();
     void drain();
     struct Impl;
     ServerConfig config_;

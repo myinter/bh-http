@@ -264,96 +264,118 @@ private:
 // Lightweight thread pool for offloading blocking I/O (SQLite, disk files, PBKDF2)
 // so coroutine EventLoop worker threads yield immediately via co_await.
 class BlockingPool {
-public:
-    explicit BlockingPool(unsigned threads = 4,
-                          bool pinToCpu = false,
-                          ThreadAffinitySelector selector = nullptr,
-                          unsigned workerCoresPerIo = 0) {
-        const unsigned count = threads > 0 ? threads : 1u;
-        const auto& topo = multi_platforms::getCPUCoreInfos();
-        const unsigned totalCpus = std::max(1u, static_cast<unsigned>(topo.size()));
-        workers_.reserve(count);
-        for (unsigned i = 0; i < count; ++i) {
-            int targetCpu = -1;
-            if (selector || pinToCpu) {
-                const std::string label = "BlockingIo#" + std::to_string(i);
-                ThreadAffinityInfo info{ThreadRole::BlockingIo, i, count, totalCpus,
-                                        currentCpuId(), label};
-                targetCpu = selector
-                    ? selector(info, topo)
-                    : defaultThreadAffinity(info, topo, workerCoresPerIo);
-            }
-            workers_.emplace_back([this, targetCpu] {
-                if (targetCpu >= 0) {
-                    multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+    using Job = PooledFunction<void(), 64>;
+    struct Queue {
+        SmartLock lock;
+        std::atomic<std::uint64_t> epoch{0};
+        PooledList<Job> jobs{BlockMemPool::global()};
+        bool stopping = false;
+
+        void run() noexcept {
+            for (;;) {
+                Job job;
+                {
+                    SmartLock::Guard guard(lock);
+                    if (jobs.empty()) {
+                        if (stopping) return;
+                        const auto observed = epoch.load(std::memory_order_relaxed);
+                        guard.unlock();
+                        epoch.wait(observed, std::memory_order_relaxed);
+                        continue;
+                    }
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
                 }
-                run();
-            });
+                if (job) {
+                    try { job(); } catch (...) {}
+                }
+            }
+        }
+    };
+
+public:
+    explicit BlockingPool(unsigned threads = 4, bool pinToCpu = false,
+                          ThreadAffinitySelector selector = nullptr,
+                          unsigned workerCoresPerIo = 0)
+        : pinned_(pinToCpu) {
+        const unsigned count = std::max(1u, threads);
+        const auto& topo = availableCpus();
+        workers_.reserve(count);
+        try {
+            for (unsigned i = 0; i < count; ++i) {
+                const std::string label = "BlockingIo#" + std::to_string(i);
+                ThreadAffinityInfo info{ThreadRole::BlockingIo, i, count,
+                    static_cast<unsigned>(topo.size()), currentCpuId(), label};
+                const int target = selector ? selector(info, topo) :
+                    (pinToCpu ? defaultThreadAffinity(info, topo, workerCoresPerIo) : -1);
+                if ((target >= 0) != pinned_)
+                    throw std::invalid_argument("Invalid BlockingIo affinity");
+                const auto cluster = pinned_ ? allowedCpu(target).clusterId : 0;
+                if (queues_.size() <= cluster) queues_.resize(cluster + 1);
+                if (!queues_[cluster]) queues_[cluster] = std::make_unique<Queue>();
+                std::promise<void> ready;
+                auto started = ready.get_future();
+                workers_.emplace_back([q = queues_[cluster].get(), target,
+                                       signal = std::move(ready)]() mutable {
+                    try {
+                        if (target >= 0) pinCurrentThread(target);
+                    } catch (...) {
+                        signal.set_exception(std::current_exception());
+                        return;
+                    }
+                    signal.set_value();
+                    q->run();
+                });
+                started.get();
+            }
+        } catch (...) {
+            stop();
+            throw;
         }
     }
 
     std::size_t threadCount() const noexcept { return workers_.size(); }
-
     ~BlockingPool() { stop(); }
     BlockingPool(const BlockingPool&) = delete;
     BlockingPool& operator=(const BlockingPool&) = delete;
 
     template <typename Fn>
     bool enqueue(Fn&& fn) {
-        {
-            SmartLock::Guard guard(lock_);
-            if (stopping_) return false;
-            queue_.push_back(std::forward<Fn>(fn));
-            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+        unsigned cluster = 0;
+        if (pinned_) {
+            const int cpu = currentCpuId();
+            const auto* c = cpu < 0 ? nullptr : multi_platforms::getCPUCoreInfo(static_cast<unsigned>(cpu));
+            if (!c) return false;
+            cluster = c->clusterId;
         }
-        wakeEpoch_.notify_one();
+        if (cluster >= queues_.size() || !queues_[cluster]) return false;
+        auto& q = *queues_[cluster];
+        {
+            SmartLock::Guard guard(q.lock);
+            if (q.stopping) return false;
+            q.jobs.push_back(std::forward<Fn>(fn));
+            q.epoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        q.epoch.notify_one();
         return true;
     }
 
     void stop() noexcept {
-        {
-            SmartLock::Guard guard(lock_);
-            if (stopping_) return;
-            stopping_ = true;
-            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+        for (auto& q : queues_) {
+            if (!q) continue;
+            SmartLock::Guard guard(q->lock);
+            q->stopping = true;
+            q->epoch.fetch_add(1, std::memory_order_relaxed);
+            guard.unlock();
+            q->epoch.notify_all();
         }
-        wakeEpoch_.notify_all();
-        for (auto& w : workers_) {
-            if (w.joinable()) w.join();
-        }
+        for (auto& worker : workers_)
+            if (worker.joinable()) worker.join();
     }
 
 private:
-    using Job = PooledFunction<void(), 64>;
-
-    void run() noexcept {
-        for (;;) {
-            Job job;
-            {
-                SmartLock::Guard guard(lock_);
-                if (queue_.empty()) {
-                    if (stopping_) return;
-                    const auto observed = wakeEpoch_.load(std::memory_order_relaxed);
-                    guard.unlock();
-                    wakeEpoch_.wait(observed, std::memory_order_relaxed);
-                    continue;
-                }
-                job = std::move(queue_.front());
-                queue_.pop_front();
-            }
-            if (job) {
-                try {
-                    job();
-                } catch (...) {
-                }
-            }
-        }
-    }
-
-    SmartLock lock_;
-    std::atomic<std::uint64_t> wakeEpoch_{0};
-    PooledList<Job> queue_{BlockMemPool::global()};
-    bool stopping_ = false;
+    bool pinned_;
+    std::vector<std::unique_ptr<Queue>> queues_;
     std::vector<std::thread> workers_;
 };
 

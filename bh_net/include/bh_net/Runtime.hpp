@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
+#include <deque>
+#include <limits>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -65,12 +68,11 @@ inline const char* threadRoleName(ThreadRole role) noexcept {
     return "Worker";
 }
 
-// Worker dispatch locality policy used when I/O threads submit work to a CoroutinePool.
-// I/O 线程向 CoroutinePool 派发任务时的亲和性策略（默认同 Cluster/CCD 优先，再回退同 NUMA、最后全局）。
+// Server dispatch is always cluster-local, including sharded and retry paths.
 enum class DispatchLocality : std::uint8_t {
-    ClusterPreferred = 0, // Same Cluster(CCD) -> Same NUMA node -> Global overflow (default)
-    NumaPreferred = 1,    // Same NUMA node -> Global overflow
-    RoundRobin = 2        // Pure global round-robin
+    ClusterStrict,
+    ClusterPreferred = ClusterStrict, // old spelling, now strict
+    NumaPreferred, RoundRobin         // rejected by CoroutinePool
 };
 
 struct WorkerLoopTopology {
@@ -78,6 +80,50 @@ struct WorkerLoopTopology {
     int cpuId = -1;
     unsigned clusterId = 0;
     unsigned numaNode = 0;
+    bool isHyperThread = false;
+};
+
+struct WorkerTieredBucket {
+    std::vector<std::size_t> primary, smt;
+    // Separate cache lines and cursors avoid coupling between busy clusters.
+    struct alignas(64) Cursor { std::atomic<std::size_t> value{0}; };
+    std::unique_ptr<Cursor> cursor = std::make_unique<Cursor>();
+
+    std::size_t shard(std::uint64_t key, std::size_t invalid) const noexcept {
+        const auto n = primary.size() + smt.size();
+        if (!n) return invalid;
+        auto pos = key % n;
+        return pos < primary.size() ? primary[pos] : smt[pos - primary.size()];
+    }
+};
+
+struct WorkerDispatchTable {
+    std::vector<WorkerTieredBucket> byCluster;
+
+    void add(const WorkerLoopTopology& info) {
+        if (info.clusterId >= byCluster.size()) byCluster.resize(info.clusterId + 1);
+        auto& b = byCluster[info.clusterId];
+        (info.isHyperThread ? b.smt : b.primary).push_back(info.workerIndex);
+    }
+
+    const WorkerTieredBucket* local(unsigned cluster) const noexcept {
+        return cluster < byCluster.size() ? &byCluster[cluster] : nullptr;
+    }
+
+    template <typename AcceptFn>
+    std::size_t select(DispatchLocality, unsigned cluster, unsigned /*numa*/,
+                       std::size_t start, std::size_t skip, std::size_t invalid,
+                       AcceptFn&& accept) const {
+        const auto* b = local(cluster);
+        if (!b) return invalid;
+        for (const auto* list : {&b->primary, &b->smt}) {
+            for (std::size_t i = 0; i < list->size(); ++i) {
+                const auto slot = (*list)[(start + i) % list->size()];
+                if (slot != skip && accept(slot)) return slot;
+            }
+        }
+        return invalid;
+    }
 };
 
 // Optional custom worker dispatch selector: return target workerIndex (< workers.size()),
@@ -97,251 +143,187 @@ struct ThreadAffinityInfo {
     ThreadRole role = ThreadRole::Worker;
     unsigned roleIndex = 0;       // 0-based index within the same role | 同角色内序号（从 0 开始）
     unsigned roleTotal = 1;       // Total threads of this role         | 同角色总线程数
-    unsigned totalCpuCount = 1;   // Logical CPU count on this host     | 当前主机逻辑核心总数
+    unsigned totalCpuCount = 1;   // Allowed logical CPU count         | 启动时允许使用的逻辑核数
     int currentCpu = -1;          // Current OS CPU ID (-1 if unknown)  | 当前所在核心 ID（平台不支持时为 -1）
     std::string_view name;        // Human-readable tag, e.g. Worker#0  | 可读标签，如 "HttpIo#0"、"Worker#2"
 };
 
-// Return >= 0 to pin this thread to that logical CPU core; return < 0 to let the OS schedule it freely.
-// 返回 >= 0 表示将当前线程绑定到对应逻辑核心；返回 < 0 表示不绑核，交由操作系统自由调度。
+// Pinned pools require an allowed logical CPU ID. Portable pools require a negative result.
 using ThreadAffinitySelector =
     std::function<int(const ThreadAffinityInfo& thread, std::span<const CPUCoreInfo> cpus)>;
 
-// Built-in default topology-aware CPU affinity policy used when pinThreadsToCpu=true and no custom selector is set.
-// 内置默认绑核策略（当 pinThreadsToCpu=true 且未指定自定义 threadAffinitySelector 时启用）：
-// 1. 多 Cluster(CCD) 或单 Cluster >= 6 物理核时启用 Cluster/CCD 拓扑感知策略：
-//    - 每个 Cluster 第 0 颗物理核独占给 I/O 线程（其 SMT 虚拟核保持空载，不分配给 Worker）；
-//    - 单 Cluster >= 6 物理核时，第 1 颗物理核及 SMT（1C2T）划给 BlockingIo 后台线程；
-//    - 其余物理核及对应 SMT 虚拟核按 Cluster 分布给各 Worker 线程；
-//    - 3~5 物理核/Cluster 时自适应降级（保留 I/O 独占核 + SMT 空载，BlockingIo 复用尾核）；
-// 2. 小核数单 Cluster 设备回退大小核优先策略。
-// Topology-derived thread sizing and core-assignment plan.
-// 依据 CPU 拓扑自动推导的线程数量与绑核规划（支持多 CCD 及单 Cluster 超多核自动切分）：
-// - 单 Cluster 物理核数较多时，按约 1 个 I/O 线程对应 6~8 个 Worker 物理核切分为多个子域；
-// - 每个子域第 0 颗物理核独占给 I/O 线程（其 SMT 虚拟核保持空载）；
-// - 每个子域第 1 颗物理核及 SMT（1C2T）划给 BlockingIo 后台线程（Worker 多时酌情增加至每核 3~4 线程）；
-// - 其余物理核及对应 SMT 虚拟核分配给 Worker 线程。
+namespace detail {
+// CPU IDs remain OS IDs. The filtered vector is never indexed by a CPU ID.
+std::vector<CPUCoreInfo> restrictTopology(std::span<const CPUCoreInfo> hardware,
+                                          std::span<const unsigned> allowed);
+#ifdef __linux__
+std::vector<unsigned> linuxAllowedCpuIds();
+void pinLinuxThread(unsigned target);
+#endif
+}  // namespace detail
+
+// Freeze the launcher's budget before starting workers. Do not derive a
+// server-wide budget from a child which already has a single-CPU mask.
+inline const std::vector<CPUCoreInfo>& availableCpus() {
+    static const auto allowed = [] {
+#if defined(__linux__)
+        const auto ids = detail::linuxAllowedCpuIds();
+        return detail::restrictTopology(multi_platforms::getCPUCoreInfos(), ids);
+#elif defined(_WIN32)
+        DWORD_PTR mask, system;
+        if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system))
+            throw std::runtime_error("Cannot read process CPU mask");
+        const auto& hardware = multi_platforms::getCPUCoreInfos();
+        std::vector<unsigned> ids;
+        for (const auto& c : hardware)
+            if (c.index < sizeof(mask)*8 && (mask & (DWORD_PTR{1} << c.index)))
+                ids.push_back(c.index);
+        return detail::restrictTopology(hardware, ids);
+#else
+        auto cpus = multi_platforms::getCPUCoreInfos();
+        if (cpus.empty()) throw std::runtime_error("Empty CPU affinity mask");
+        return cpus;
+#endif
+    }();
+    return allowed;
+}
+
+inline const CPUCoreInfo& allowedCpu(int id) {
+    for (const auto& c : availableCpus())
+        if (id >= 0 && c.index == static_cast<unsigned>(id)) return c;
+    throw std::invalid_argument("Thread requested an unavailable CPU: " + std::to_string(id));
+}
+
+inline int currentCpuId() noexcept { return multi_platforms::getCurrentCPUIndex(); }
+
+inline void requireHardAffinity() {
+#if !defined(__linux__) && !defined(_WIN32)
+    throw std::runtime_error("Hard CPU affinity unsupported on this platform");
+#elif defined(_WIN32)
+    if (GetActiveProcessorGroupCount() > 1)
+        throw std::runtime_error("Multiple Windows CPU groups require group-aware binding");
+#endif
+}
+
+inline void pinCurrentThread(int target) {
+    requireHardAffinity();
+    const auto& cpu = allowedCpu(target);
+#if defined(__linux__)
+    detail::pinLinuxThread(cpu.index);
+#else
+    if (!multi_platforms::bindCurrentThreadToCPU(cpu.index) || currentCpuId() != target)
+        throw std::runtime_error("Failed to bind thread to CPU " + std::to_string(target));
+#endif
+}
+
 struct TopologyThreadPlan {
-    unsigned ioThreads = 1;
-    unsigned workers = 1;
-    unsigned blockingIoThreads = 2;
-    std::vector<unsigned> ioCpus;
-    std::vector<unsigned> blockingCpus;
-    std::vector<unsigned> workerCpus;
-    std::vector<unsigned> littleCpus;
+    unsigned ioThreads = 1, workers = 1, blockingIoThreads = 2;
+    std::vector<unsigned> ioCpus, blockingCpus, workerCpus, littleCpus;
     bool clusterAware = false;
+
+    int target(ThreadRole role, unsigned index) const noexcept {
+        const auto* ids = &workerCpus;
+        if (role == ThreadRole::BlockingIo) ids = &blockingCpus;
+        else if (role == ThreadRole::MainAccept || role == ThreadRole::HttpIo ||
+                 role == ThreadRole::TcpIo || role == ThreadRole::UdpIo) ids = &ioCpus;
+        return ids->empty() ? -1 : static_cast<int>((*ids)[index % ids->size()]);
+    }
 };
 
+// Limit active domains before sizing any pool. Every prefix covering all
+// domains includes one Worker sharing the BlockingIo physical core per domain.
 inline TopologyThreadPlan buildTopologyThreadPlan(std::span<const CPUCoreInfo> cpus,
-                                                  unsigned workerCoresPerIo = 0) noexcept {
+                                                  unsigned workerCoresPerIo = 0,
+                                                  unsigned maxClusters = 0) {
+    struct Core {
+        unsigned id, primary;
+        bool hasPrimary;
+        std::vector<unsigned> siblings;
+    };
+    struct Domain {
+        unsigned id;
+        std::vector<Core> cores;
+        std::vector<unsigned> io, primary, smt;
+    };
     TopologyThreadPlan plan;
     if (cpus.empty()) return plan;
-
-    struct PhysicalCoreGroup {
-        unsigned physicalId = 0;
-        CPUCoreType primaryType = CPUCoreType::Unknown;
-        unsigned primaryCpu = 0;
-        bool hasPrimary = false;
-        std::vector<unsigned> smtCpus;
-    };
-    struct ClusterGroup {
-        unsigned clusterId = 0;
-        std::vector<PhysicalCoreGroup> cores;
-    };
-
-    std::vector<ClusterGroup> clusters;
+    std::vector<Domain> domains;
     for (const auto& c : cpus) {
-        auto cit = std::find_if(clusters.begin(), clusters.end(),
-                                [&](const ClusterGroup& g) { return g.clusterId == c.clusterId; });
-        if (cit == clusters.end()) {
-            clusters.push_back(ClusterGroup{c.clusterId, {}});
-            cit = std::prev(clusters.end());
+        auto d = std::find_if(domains.begin(), domains.end(),
+                              [&](const auto& v) { return v.id == c.clusterId; });
+        if (d == domains.end()) {
+            if (maxClusters && domains.size() >= maxClusters) continue;
+            domains.push_back({c.clusterId, {}, {}, {}, {}});
+            d = std::prev(domains.end());
         }
-        auto pit = std::find_if(cit->cores.begin(), cit->cores.end(),
-                                [&](const PhysicalCoreGroup& p) { return p.physicalId == c.physicalCoreId; });
-        if (pit == cit->cores.end()) {
-            cit->cores.push_back(PhysicalCoreGroup{c.physicalCoreId, c.type, c.index, false, {}});
-            pit = std::prev(cit->cores.end());
-        }
-        if (c.type != CPUCoreType::HyperThread && !pit->hasPrimary) {
-            pit->primaryCpu = c.index;
-            pit->primaryType = c.type;
-            pit->hasPrimary = true;
-        } else {
-            pit->smtCpus.push_back(c.index);
-        }
+        if (c.type == CPUCoreType::Little) plan.littleCpus.push_back(c.index);
+        auto it = std::find_if(d->cores.begin(), d->cores.end(),
+                               [&](const auto& v) { return v.id == c.physicalCoreId; });
+        const bool primary = c.type != CPUCoreType::HyperThread;
+        if (it == d->cores.end())
+            d->cores.push_back({c.physicalCoreId, c.index, primary, {}});
+        else if (primary && !it->hasPrimary) {
+            it->siblings.push_back(it->primary);
+            it->primary = c.index;
+            it->hasPrimary = true;
+        } else it->siblings.push_back(c.index);
     }
-    for (auto& cluster : clusters) {
-        for (auto& core : cluster.cores) {
-            if (!core.hasPrimary && !core.smtCpus.empty()) {
-                core.primaryCpu = core.smtCpus.front();
-                core.smtCpus.erase(core.smtCpus.begin());
-                core.hasPrimary = true;
-            }
+    plan.clusterAware = true;
+    const std::size_t span = workerCoresPerIo ?
+        std::min<std::size_t>(workerCoresPerIo, cpus.size()) + 1 : 7;
+    for (auto& d : domains) {
+        auto& cores = d.cores;
+        // Reserve one SMT sibling for blocking jobs. Without SMT both
+        // roles share the same logical CPU, including one-core cpusets.
+        const std::size_t paired = cores.size() > 1 ? 1 : 0;
+        auto& b = cores[paired];
+        plan.blockingCpus.push_back(b.siblings.empty() ? b.primary : b.siblings.front());
+        d.primary.push_back(b.primary);
+        for (std::size_t i = 1; i < b.siblings.size(); ++i) d.smt.push_back(b.siblings[i]);
+        if (cores.size() == 1) {
+            d.io.push_back(b.primary);
+            continue;
         }
-    }
-
-    std::size_t maxPhysPerCluster = 0;
-    for (const auto& cl : clusters) {
-        maxPhysPerCluster = std::max(maxPhysPerCluster, cl.cores.size());
-    }
-
-    const bool useClusterLayout =
-        (clusters.size() > 1 && maxPhysPerCluster >= 3) || maxPhysPerCluster >= 6;
-    plan.clusterAware = useClusterLayout;
-
-    if (!useClusterLayout) {
-        for (const auto& c : cpus) {
-            if (c.type == CPUCoreType::HyperThread) continue;
-            if (c.type == CPUCoreType::Little) {
-                plan.littleCpus.push_back(c.index);
+        // Split the remaining cores into evenly sized I/O slices.
+        const auto rem = cores.size() - 1;
+        const auto groups = std::max<std::size_t>(1, (rem + span / 2) / span);
+        for (std::size_t i = 0, next = 0, g = 0; i < rem; ++i) {
+            const auto& c = cores[i ? i + 1 : 0];
+            if (i == next) {
+                d.io.push_back(c.primary);
+                next += rem / groups + (g++ < rem % groups);
             } else {
-                plan.workerCpus.push_back(c.index);
-            }
-        }
-        if (plan.workerCpus.empty()) plan.workerCpus = plan.littleCpus;
-        if (plan.workerCpus.empty()) {
-            for (const auto& c : cpus) plan.workerCpus.push_back(c.index);
-        }
-        plan.ioCpus = plan.workerCpus;
-        plan.blockingCpus = plan.workerCpus;
-        plan.ioThreads = std::max<unsigned>(1u, static_cast<unsigned>(cpus.size()));
-        plan.workers = std::max<unsigned>(1u, static_cast<unsigned>(cpus.size()));
-        plan.blockingIoThreads = std::max<unsigned>(2u, std::min<unsigned>(4u, plan.workers));
-        return plan;
-    }
-
-    // Target ~6..8 worker physical cores per I/O thread (+ 1 I/O core = ~7..9 cores/slice).
-    // Reserve at most 1 physical core (1C2T) per cluster for BlockingIo (4-8 helper threads).
-    const std::size_t targetIoSpan = workerCoresPerIo > 0
-        ? (static_cast<std::size_t>(workerCoresPerIo) + 1u)
-        : 7u;
-    std::size_t blockingPhysCores = 0;
-
-    for (const auto& cl : clusters) {
-        if (cl.cores.empty()) continue;
-        for (const auto& core : cl.cores) {
-            if (core.primaryType == CPUCoreType::Little) {
-                plan.littleCpus.push_back(core.primaryCpu);
-            }
-        }
-        const std::size_t physCount = cl.cores.size();
-        if (physCount <= 2) {
-            plan.ioCpus.push_back(cl.cores[0].primaryCpu);
-            for (const auto& core : cl.cores) {
-                plan.workerCpus.push_back(core.primaryCpu);
-                for (unsigned smt : core.smtCpus) plan.workerCpus.push_back(smt);
-            }
-            plan.blockingCpus.push_back(cl.cores.back().smtCpus.empty()
-                                            ? cl.cores.back().primaryCpu
-                                            : cl.cores.back().smtCpus.front());
-            ++blockingPhysCores;
-            continue;
-        }
-
-        if (physCount < 6) {
-            plan.ioCpus.push_back(cl.cores[0].primaryCpu);
-            const auto& tail = cl.cores.back();
-            plan.blockingCpus.push_back(tail.smtCpus.empty() ? tail.primaryCpu : tail.smtCpus.front());
-            ++blockingPhysCores;
-            for (std::size_t i = 1; i < physCount; ++i) {
-                plan.workerCpus.push_back(cl.cores[i].primaryCpu);
-                for (unsigned smt : cl.cores[i].smtCpus) plan.workerCpus.push_back(smt);
-            }
-            continue;
-        }
-
-        // >= 6 physical cores in this cluster:
-        // - Core 1 (+ SMT siblings): at most 1 dedicated physical core (1C2T) per cluster for BlockingIo.
-        // - Remaining (physCount - 1) physical cores are partitioned into I/O slices so each I/O thread
-        //   serves ~6..8 worker physical cores (with each I/O core's SMT siblings kept idle).
-        plan.blockingCpus.push_back(cl.cores[1].primaryCpu);
-        for (unsigned smt : cl.cores[1].smtCpus) {
-            plan.blockingCpus.push_back(smt);
-        }
-        ++blockingPhysCores;
-
-        std::vector<std::size_t> remaining;
-        remaining.reserve(physCount - 1u);
-        remaining.push_back(0);
-        for (std::size_t i = 2; i < physCount; ++i) remaining.push_back(i);
-
-        const std::size_t remCount = remaining.size();
-        const std::size_t groups = std::max<std::size_t>(
-            1u, (remCount + targetIoSpan / 2u) / targetIoSpan);
-        const std::size_t baseSize = remCount / groups;
-        const std::size_t extra = remCount % groups;
-        std::size_t cursor = 0;
-        for (std::size_t g = 0; g < groups; ++g) {
-            const std::size_t groupSize = baseSize + (g < extra ? 1u : 0u);
-            const std::size_t begin = cursor;
-            const std::size_t end = cursor + groupSize;
-            cursor = end;
-
-            // First core of this slice: dedicated I/O thread (SMT siblings intentionally left idle).
-            plan.ioCpus.push_back(cl.cores[remaining[begin]].primaryCpu);
-
-            // Remaining cores of this slice (+ SMT siblings): Workers.
-            for (std::size_t i = begin + 1; i < end; ++i) {
-                const auto& core = cl.cores[remaining[i]];
-                plan.workerCpus.push_back(core.primaryCpu);
-                for (unsigned smt : core.smtCpus) plan.workerCpus.push_back(smt);
+                d.primary.push_back(c.primary);
+                d.smt.insert(d.smt.end(), c.siblings.begin(), c.siblings.end());
             }
         }
     }
 
-    plan.ioThreads = std::max<unsigned>(1u, static_cast<unsigned>(plan.ioCpus.size()));
-    plan.workers = std::max<unsigned>(1u, static_cast<unsigned>(plan.workerCpus.size()));
-    const std::size_t bCores = std::max<std::size_t>(1u, blockingPhysCores);
-    // 4..8 BlockingIo threads per dedicated physical core (1C2T), scaling with worker count.
-    const std::size_t workersPerBlockingCore = plan.workers / bCores;
-    const std::size_t threadsPerBlockingCore =
-        workersPerBlockingCore >= 32u ? 8u : (workersPerBlockingCore >= 20u ? 6u : 4u);
-    plan.blockingIoThreads = std::max<unsigned>(
-        4u, static_cast<unsigned>(bCores * threadsPerBlockingCore));
+    auto interleave = [&](auto member, auto& out) {
+        for (std::size_t i = 0;; ++i) {
+            const auto before = out.size();
+            for (const auto& d : domains) {
+                const auto& ids = d.*member;
+                if (i < ids.size()) out.push_back(ids[i]);
+            }
+            if (out.size() == before) break;
+        }
+    };
+    interleave(&Domain::io, plan.ioCpus);
+    interleave(&Domain::primary, plan.workerCpus);
+    interleave(&Domain::smt, plan.workerCpus);
+    plan.ioThreads = static_cast<unsigned>(plan.ioCpus.size());
+    plan.workers = static_cast<unsigned>(plan.workerCpus.size());
+    const auto perDomain = plan.workers / domains.size();
+    plan.blockingIoThreads = static_cast<unsigned>(domains.size()) *
+                              (perDomain >= 24 ? 4 : perDomain >= 16 ? 3 : 2);
     return plan;
 }
 
 inline int defaultThreadAffinity(const ThreadAffinityInfo& info,
                                  std::span<const CPUCoreInfo> cpus,
-                                 unsigned workerCoresPerIo = 0) noexcept {
-    if (cpus.empty()) return -1;
-    const auto plan = buildTopologyThreadPlan(cpus, workerCoresPerIo);
-
-    if (plan.clusterAware) {
-        if (info.role == ThreadRole::MainAccept) {
-            if (!plan.littleCpus.empty()) return static_cast<int>(plan.littleCpus[0]);
-            if (!plan.ioCpus.empty()) return static_cast<int>(plan.ioCpus[0]);
-        }
-        if (info.role == ThreadRole::HttpIo || info.role == ThreadRole::TcpIo ||
-            info.role == ThreadRole::UdpIo) {
-            if (!plan.ioCpus.empty()) {
-                return static_cast<int>(plan.ioCpus[info.roleIndex % plan.ioCpus.size()]);
-            }
-        }
-        if (info.role == ThreadRole::BlockingIo) {
-            if (!plan.blockingCpus.empty()) {
-                return static_cast<int>(plan.blockingCpus[info.roleIndex % plan.blockingCpus.size()]);
-            }
-        }
-        if (!plan.workerCpus.empty()) {
-            return static_cast<int>(plan.workerCpus[info.roleIndex % plan.workerCpus.size()]);
-        }
-    }
-
-    if (info.role == ThreadRole::MainAccept && !plan.littleCpus.empty()) {
-        return static_cast<int>(plan.littleCpus[0]);
-    }
-    const auto& pool = !plan.workerCpus.empty() ? plan.workerCpus : plan.littleCpus;
-    if (pool.empty()) {
-        return static_cast<int>(cpus[info.roleIndex % cpus.size()].index);
-    }
-    const unsigned roleOffset = static_cast<unsigned>(info.role);
-    return static_cast<int>(pool[(roleOffset + info.roleIndex) % pool.size()]);
-}
-
-inline int currentCpuId() noexcept {
-    return multi_platforms::getCurrentCPUIndex();
+                                 unsigned workerCoresPerIo = 0) {
+    return buildTopologyThreadPlan(cpus, workerCoresPerIo).target(info.role, info.roleIndex);
 }
 
 class EventLoop;
@@ -386,6 +368,7 @@ public:
     Handle release() noexcept { return std::exchange(handle_, {}); }
 
 private:
+    friend class EventLoop;
     Handle handle_;
 };
 
@@ -399,36 +382,43 @@ public:
               unsigned workerCoresPerIo = 0)
         : maxPending_(maxPending),
           queue_(BlockMemPool::global(), maxPending) {
-        const auto& topo = multi_platforms::getCPUCoreInfos();
+        const auto& topo = availableCpus();
+        totalCpus = static_cast<unsigned>(topo.size());
         int targetCpu = -1;
-        if (selector) {
+        if (selector || pinToCpu) {
             const std::string label = std::string(threadRoleName(role)) + "#" + std::to_string(roleIndex);
-            ThreadAffinityInfo info{role, roleIndex, roleTotal, totalCpus,
-                                    currentCpuId(), label};
-            targetCpu = selector(info, topo);
-        } else if (pinToCpu) {
-            const std::string label = std::string(threadRoleName(role)) + "#" + std::to_string(roleIndex);
-            ThreadAffinityInfo info{role, roleIndex, roleTotal, totalCpus,
-                                    currentCpuId(), label};
-            targetCpu = defaultThreadAffinity(info, topo, workerCoresPerIo);
-            if (targetCpu < 0) targetCpu = static_cast<int>(cpu);
+            ThreadAffinityInfo info{role, roleIndex, roleTotal, totalCpus, currentCpuId(), label};
+            targetCpu = selector ? selector(info, topo) : defaultThreadAffinity(info, topo, workerCoresPerIo);
         }
-        boundCpu_ = targetCpu;
-        if (targetCpu >= 0) {
-            boundClusterId_ = multi_platforms::getCPUClusterId(static_cast<unsigned>(targetCpu));
-            boundNumaNode_ = multi_platforms::getCPUNumaNode(static_cast<unsigned>(targetCpu));
+        (void)cpu;
+        if (pinToCpu || targetCpu >= 0) {
+            const auto& c = allowedCpu(targetCpu);
+            boundCpu_ = targetCpu;
+            boundClusterId_ = c.clusterId;
+            boundNumaNode_ = c.numaNode;
+            boundIsHyperThread_ = c.type == CPUCoreType::HyperThread;
         }
-        worker_ = std::thread([this, targetCpu] {
-            if (targetCpu >= 0) {
-                multi_platforms::bindCurrentThreadToCPU(static_cast<unsigned>(targetCpu));
+        // Never publish a worker with just a requested (unverified) affinity.
+        std::promise<void> ready;
+        auto started = ready.get_future();
+        worker_ = std::thread([this, signal = std::move(ready)]() mutable {
+            try {
+                if (boundCpu_ >= 0) pinCurrentThread(boundCpu_);
+            } catch (...) {
+                signal.set_exception(std::current_exception());
+                return;
             }
+            signal.set_value();
             run();
         });
+        try { started.get(); }
+        catch (...) { worker_.join(); throw; }
     }
 
     int boundCpu() const noexcept { return boundCpu_; }
     unsigned boundClusterId() const noexcept { return boundClusterId_; }
     unsigned boundNumaNode() const noexcept { return boundNumaNode_; }
+    bool boundIsHyperThread() const noexcept { return boundIsHyperThread_; }
 
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
@@ -442,13 +432,24 @@ public:
 
     bool dispatch(Task task) { return tryDispatch(task); }
 
-    bool tryDispatch(Task& task) {
+    // Approximate runnable work for dispatch load balancing. Only the owning
+    // worker thread writes loadAtomic_ (once per batch / idle transition), while
+    // dispatchers read it with relaxed ordering. A stale value only affects the
+    // best-effort placement heuristic, never queue ordering or capacity checks.
+    std::size_t runnable() const noexcept {
+        return static_cast<std::size_t>(loadAtomic_.load(std::memory_order_relaxed));
+    }
+
+    bool tryDispatch(Task& task, bool closing = false) {
         SmartLock::Guard lock(queueLock_);
-        if (!task.valid() || !accepting_ || queue_.empty() || pending_ >= queue_.size()) {
+        // Completion callbacks must follow earlier messages even under overload.
+        if (!task.valid() || !accepting_ || queue_.empty() ||
+            (!closing && (pending_ >= queue_.size() || overflowCount_ != 0))) {
             return false;
         }
         const bool needWake = waiting_;
-        enqueue(task.release());
+        enqueue(task.handle_);
+        task.release();
         ++pending_;
         pendingAtomic_.store(pending_, std::memory_order_relaxed);
         if (needWake) {
@@ -492,12 +493,7 @@ public:
         if (!h) return;
         SmartLock::Guard lock(queueLock_);
         const bool needWake = waiting_;
-        if (!queue_.empty() && queued_ < queue_.size()) {
-            enqueue(h);
-        } else {
-            // Never silently drop a pending coroutine handle (prevents frame leak and stop() hang).
-            overflow_.push_back(h);
-        }
+        enqueue(h);
         if (needWake) {
             waiting_ = false;
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
@@ -522,16 +518,17 @@ public:
 private:
     void requeue(Task::Handle h) {
         SmartLock::Guard lock(queueLock_);
-        if (!queue_.empty() && queued_ < queue_.size()) {
-            enqueue(h);
-        } else {
-            overflow_.push_back(h);
-        }
+        enqueue(h);
     }
 
-    void enqueue(Task::Handle handle) noexcept {
-        queue_[(head_ + queued_) % queue_.size()] = handle;
-        ++queued_;
+    void enqueue(Task::Handle handle) {
+        if (queued_ == queue_.size() || overflowCount_ != 0) {
+            overflow_.push_back(handle);
+            ++overflowCount_;
+        } else {
+            queue_[(head_ + queued_) % queue_.size()] = handle;
+            ++queued_;
+        }
     }
 
     void run() noexcept {
@@ -549,7 +546,8 @@ private:
                     pendingAtomic_.store(pending_, std::memory_order_relaxed);
                     completed = 0;
                 }
-                if (queued_ == 0 && overflow_.empty()) {
+                if (queued_ == 0 && overflowCount_ == 0) {
+                    loadAtomic_.store(0, std::memory_order_relaxed);
                     if (!accepting_ && pending_ == 0) {
                         return;
                     }
@@ -567,10 +565,20 @@ private:
                 }
                 queued_ -= take;
                 count = take;
-                while (count < kBatchMax && !overflow_.empty()) {
-                    batch[count++] = overflow_.back();
-                    overflow_.pop_back();
+                while (count < kBatchMax && overflowCount_ != 0) {
+                    batch[count++] = overflow_.front();
+                    overflow_.pop_front();
+                    --overflowCount_;
                 }
+                // Export this batch + remaining ready work for dispatchers once
+                // per batch (worker is the sole writer; relaxed store is enough).
+                // overflowCount_ is 32-bit: pending/overflow counts cannot exceed
+                // real memory limits, and the final store still saturates to uint32.
+                const std::size_t readyWork = queued_ + count + overflowCount_;
+                loadAtomic_.store(
+                    static_cast<std::uint32_t>(
+                        std::min<std::size_t>(readyWork, std::numeric_limits<std::uint32_t>::max())),
+                    std::memory_order_relaxed);
             }
 
             for (std::size_t i = 0; i < count; ++i) {
@@ -597,9 +605,11 @@ private:
     alignas(64) std::atomic<std::size_t> pendingAtomic_{0};
     std::atomic<bool> acceptingAtomic_{true};
     alignas(64) SmartLock queueLock_;
+    alignas(64) std::atomic<std::uint32_t> loadAtomic_{0};
     std::atomic<std::uint64_t> wakeEpoch_{0};
     PooledVector<Task::Handle> queue_;
-    std::vector<Task::Handle> overflow_;
+    std::deque<Task::Handle> overflow_;
+    std::uint32_t overflowCount_ = 0;
     std::size_t head_ = 0;
     std::size_t queued_ = 0;
     bool accepting_ = true;
@@ -608,6 +618,7 @@ private:
     int boundCpu_ = -1;
     unsigned boundClusterId_ = 0;
     unsigned boundNumaNode_ = 0;
+    bool boundIsHyperThread_ = false;
     inline static thread_local EventLoop* current_ = nullptr;
     std::thread worker_;
 };
@@ -625,32 +636,39 @@ public:
                   bool pinToCpu = true, unsigned firstCpu = 0,
                   ThreadAffinitySelector selector = nullptr,
                   ThreadRole role = ThreadRole::Worker,
-                  DispatchLocality locality = DispatchLocality::ClusterPreferred,
+                  DispatchLocality locality = DispatchLocality::ClusterStrict,
                   WorkerDispatchSelector dispatchSelector = nullptr,
                   unsigned workerCoresPerIo = 0)
-        : locality_(locality),
+        : pinned_(pinToCpu),
           dispatchSelector_(std::move(dispatchSelector)) {
+        setDispatchLocality(locality);
         const unsigned count = std::max(1u, workerCount);
         const unsigned cpus = availableCpuCount();
         loops_.reserve(count);
         workerTopologies_.reserve(count);
         for (unsigned index = 0; index < count; ++index) {
-            const unsigned cpu = (firstCpu + index) % cpus;
+            const unsigned cpu = availableCpus()[(firstCpu + index) % cpus].index;
             loops_.push_back(std::make_unique<EventLoop>(
                 cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo));
             const auto& loop = *loops_.back();
-            const unsigned cid = loop.boundClusterId();
-            const unsigned nid = loop.boundNumaNode();
-            workerTopologies_.push_back(WorkerLoopTopology{index, loop.boundCpu(), cid, nid});
-            if (cid >= workersByCluster_.size()) workersByCluster_.resize(cid + 1);
-            workersByCluster_[cid].push_back(index);
-            if (nid >= workersByNuma_.size()) workersByNuma_.resize(nid + 1);
-            workersByNuma_[nid].push_back(index);
+            const WorkerLoopTopology topo{
+                index, loop.boundCpu(), loop.boundClusterId(), loop.boundNumaNode(), loop.boundIsHyperThread()};
+            workerTopologies_.push_back(topo);
+            if ((loop.boundCpu() >= 0) != pinned_)
+                throw std::invalid_argument("Cannot mix pinned and unpinned workers");
+            dispatchTable_.add(topo);
         }
     }
 
-    DispatchLocality dispatchLocality() const noexcept { return locality_; }
-    void setDispatchLocality(DispatchLocality locality) noexcept { locality_ = locality; }
+    DispatchLocality dispatchLocality() const noexcept { return DispatchLocality::ClusterStrict; }
+    void setDispatchLocality(DispatchLocality locality) {
+        if (locality != DispatchLocality::ClusterStrict)
+            throw std::invalid_argument("Cross-cluster dispatch disabled");
+    }
+    bool covers(unsigned id) const noexcept {
+        const auto* b = dispatchTable_.local(id);
+        return b && (!b->primary.empty() || !b->smt.empty());
+    }
     void setWorkerDispatchSelector(WorkerDispatchSelector selector) {
         dispatchSelector_ = std::move(selector);
     }
@@ -660,13 +678,15 @@ public:
 
     // Dispatch to a deterministic worker shard (e.g. conn->id()) to preserve per-connection FIFO order.
     // 按固定分片键（如连接 ID）派发到同一 Worker 线程，保证单连接消息严格 FIFO 保序。
-    bool dispatchTo(std::uint64_t shardKey, Task task) {
-        if (loops_.empty()) return false;
-        return loops_[static_cast<std::size_t>(shardKey % loops_.size())]->tryDispatch(task);
+    bool dispatchTo(std::uint64_t shardKey, Task task, bool closing = false) {
+        const auto* bucket = dispatchTable_.local(callerCluster());
+        if (!bucket) return false;
+        const auto slot = bucket->shard(shardKey, loops_.size());
+        return slot < loops_.size() && loops_[slot]->tryDispatch(task, closing);
     }
 
-    static unsigned availableCpuCount() noexcept {
-        return std::max(1u, multi_platforms::getCPUCount());
+    static unsigned availableCpuCount() {
+        return static_cast<unsigned>(availableCpus().size());
     }
 
     static bool configureHugePages(std::string_view mode) {
@@ -677,28 +697,27 @@ public:
     }
 
     bool hasCapacity() const noexcept {
-        for (const auto& loop : loops_) {
-            if (loop->hasCapacity()) return true;
-        }
-        return false;
+        const auto cluster = callerCluster();
+        return dispatchTable_.select(DispatchLocality::ClusterStrict, cluster, 0, 0,
+            loops_.size(), loops_.size(), [&](auto i) { return loops_[i]->hasCapacity(); }) < loops_.size();
     }
 
-    // Rejects overload before invoking factory() — zero coroutine frame allocation on 503.
-    // Prefers workers in the caller's Cluster(CCD), then same NUMA node, then global overflow.
+    // Capture the source once. Neither a custom callback nor a lost admission
+    // race may redirect a request outside its originating cluster.
     template <typename TaskFactory>
     bool dispatchLazy(TaskFactory&& factory) {
-        const auto start = next_.fetch_add(1, std::memory_order_relaxed);
-        const auto count = loops_.size();
-        const std::size_t candidate = selectCandidateWorker(start);
-        if (candidate == count) {
-            return false;
-        }
+        const auto cluster = callerCluster();
+        const auto* bucket = dispatchTable_.local(cluster);
+        if (!bucket) return false;
+        const auto start = bucket->cursor->value.fetch_add(1, std::memory_order_relaxed);
+        const auto candidate = selectCandidateWorker(*bucket, cluster, start);
+        if (candidate == loops_.size()) return false;
         Task task = factory();
-        if (loops_[candidate]->tryDispatch(task)) {
-            return true;
-        }
-        // Fallback retry: same cluster -> same NUMA -> global.
-        return tryDispatchWithLocality(task, start, candidate);
+        if (loops_[candidate]->tryDispatch(task)) return true;
+        return dispatchTable_.select(DispatchLocality::ClusterStrict, cluster, 0, start,
+            candidate, loops_.size(), [&](auto slot) {
+                return loops_[slot]->tryDispatch(task);
+            }) < loops_.size();
     }
 
     template <typename Fn,
@@ -718,8 +737,7 @@ public:
     }
 
     bool dispatch(Task task) {
-        const auto start = next_.fetch_add(1, std::memory_order_relaxed);
-        return tryDispatchWithLocality(task, start, loops_.size());
+        return dispatchLazy([&] { return std::move(task); });
     }
 
     void stop() noexcept {
@@ -736,104 +754,43 @@ public:
     std::size_t workerCount() const noexcept { return loops_.size(); }
 
 private:
-    std::size_t pickInBucket(const std::vector<std::size_t>& bucket, std::size_t start) const noexcept {
-        const std::size_t n = bucket.size();
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t slot = bucket[(start + i) % n];
-            if (loops_[slot]->hasCapacity()) return slot;
-        }
-        return loops_.size();
+    unsigned callerCluster() const noexcept {
+        if (!pinned_) return 0; // Explicit portable/test mode uses one logical domain.
+        const auto cpu = currentCpuId();
+        const auto* info = cpu < 0 ? nullptr : multi_platforms::getCPUCoreInfo(static_cast<unsigned>(cpu));
+        return info ? info->clusterId : std::numeric_limits<unsigned>::max();
     }
 
-    bool tryInBucket(const std::vector<std::size_t>& bucket, std::size_t start,
-                     Task& task, std::size_t skipSlot) {
-        const std::size_t n = bucket.size();
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t slot = bucket[(start + i) % n];
-            if (slot == skipSlot) continue;
-            if (loops_[slot]->tryDispatch(task)) return true;
-        }
-        return false;
-    }
-
-    std::size_t selectCandidateWorker(std::size_t start) const {
-        const std::size_t count = loops_.size();
-        if (count == 0) return 0;
-
+    std::size_t selectCandidateWorker(const WorkerTieredBucket& bucket, unsigned cluster,
+                                      std::size_t start) const {
+        const auto none = loops_.size();
         if (dispatchSelector_) {
-            const unsigned callerCluster = multi_platforms::getCurrentCPUClusterId();
-            const unsigned callerNuma = multi_platforms::getCurrentCPUNumaNode();
-            const std::size_t chosen = dispatchSelector_(callerCluster, callerNuma, workerTopologies_);
-            if (chosen < count && loops_[chosen]->hasCapacity()) {
-                return chosen;
+            const auto chosen = dispatchSelector_(cluster, pinned_ ?
+                multi_platforms::getCurrentCPUNumaNode() : 0, workerTopologies_);
+            if (chosen < none && workerTopologies_[chosen].clusterId == cluster &&
+                loops_[chosen]->hasCapacity()) return chosen;
+        }
+        // A suspended coroutine counts toward capacity but consumes no CPU.
+        // Prefer idle primaries, then compare ready work before queueing.
+        std::size_t best = none, load = std::numeric_limits<std::size_t>::max();
+        for (const auto* list : {&bucket.primary, &bucket.smt}) {
+            for (std::size_t i = 0; i < list->size(); ++i) {
+                const auto slot = (*list)[(start + i) % list->size()];
+                if (!loops_[slot]->hasCapacity()) continue;
+                const auto ready = loops_[slot]->runnable();
+                if (!ready) return slot;
+                if (ready < load) { best = slot; load = ready; }
             }
+            if (load <= 1) return best;
         }
-
-        if (locality_ == DispatchLocality::ClusterPreferred) {
-            const unsigned callerCluster = multi_platforms::getCurrentCPUClusterId();
-            if (callerCluster < workersByCluster_.size() && !workersByCluster_[callerCluster].empty()) {
-                const std::size_t slot = pickInBucket(workersByCluster_[callerCluster], start);
-                if (slot < count) return slot;
-            }
-        }
-        if (locality_ == DispatchLocality::ClusterPreferred ||
-            locality_ == DispatchLocality::NumaPreferred) {
-            const unsigned callerNuma = multi_platforms::getCurrentCPUNumaNode();
-            if (callerNuma < workersByNuma_.size() && !workersByNuma_[callerNuma].empty()) {
-                const std::size_t slot = pickInBucket(workersByNuma_[callerNuma], start);
-                if (slot < count) return slot;
-            }
-        }
-
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto slot = (start + index) % count;
-            if (loops_[slot]->hasCapacity()) return slot;
-        }
-        return count;
-    }
-
-    bool tryDispatchWithLocality(Task& task, std::size_t start, std::size_t skipSlot) {
-        const std::size_t count = loops_.size();
-        if (count == 0) return false;
-
-        if (dispatchSelector_) {
-            const unsigned callerCluster = multi_platforms::getCurrentCPUClusterId();
-            const unsigned callerNuma = multi_platforms::getCurrentCPUNumaNode();
-            const std::size_t chosen = dispatchSelector_(callerCluster, callerNuma, workerTopologies_);
-            if (chosen < count && chosen != skipSlot && loops_[chosen]->tryDispatch(task)) {
-                return true;
-            }
-        }
-
-        if (locality_ == DispatchLocality::ClusterPreferred) {
-            const unsigned callerCluster = multi_platforms::getCurrentCPUClusterId();
-            if (callerCluster < workersByCluster_.size() && !workersByCluster_[callerCluster].empty()) {
-                if (tryInBucket(workersByCluster_[callerCluster], start, task, skipSlot)) return true;
-            }
-        }
-        if (locality_ == DispatchLocality::ClusterPreferred ||
-            locality_ == DispatchLocality::NumaPreferred) {
-            const unsigned callerNuma = multi_platforms::getCurrentCPUNumaNode();
-            if (callerNuma < workersByNuma_.size() && !workersByNuma_[callerNuma].empty()) {
-                if (tryInBucket(workersByNuma_[callerNuma], start, task, skipSlot)) return true;
-            }
-        }
-
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto slot = (start + index) % count;
-            if (slot == skipSlot) continue;
-            if (loops_[slot]->tryDispatch(task)) return true;
-        }
-        return false;
+        return best;
     }
 
     std::vector<std::unique_ptr<EventLoop>> loops_;
     std::vector<WorkerLoopTopology> workerTopologies_;
-    std::vector<std::vector<std::size_t>> workersByCluster_;
-    std::vector<std::vector<std::size_t>> workersByNuma_;
-    DispatchLocality locality_ = DispatchLocality::ClusterPreferred;
+    WorkerDispatchTable dispatchTable_;
+    bool pinned_;
     WorkerDispatchSelector dispatchSelector_;
-    std::atomic<std::size_t> next_{0};
 };
 
 }  // namespace bh_net

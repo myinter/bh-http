@@ -1,6 +1,8 @@
 #include "Http3Server.hpp"
 #include "Exchange.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include "CancellableStream.hpp"
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
@@ -44,7 +46,8 @@ struct Listener final : Http3Server {
                         QuicResources::zeroed, QuicResources::resize};
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> tls{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
     bh_net::UdpPeer local;
-    std::unordered_map<std::string, std::weak_ptr<Session>> routes;
+    // Listener 与所有 Session 均创建/销毁在主事件循环线程，路由表与流表使用无锁线程私有池。
+    PooledHashMap<PooledString, std::weak_ptr<Session>, PooledStringHash, PooledStringEqual> routes{BlockMemPool::threadLocal()};
     std::unordered_set<std::shared_ptr<Session>> connections;
     bool draining = false;
     bh_net::UdpEndpoint socket;
@@ -94,7 +97,7 @@ struct Session : std::enable_shared_from_this<Session> {
     std::unordered_set<std::string> ids;
     // Remember partial early HEADERS even if QPACK completes after the handshake.
     std::unordered_set<int64_t> earlyStreams;
-    std::unordered_map<int64_t, std::shared_ptr<Stream>> streams;
+    PooledHashMap<int64_t, std::shared_ptr<Stream>> streams{BlockMemPool::threadLocal()};
     std::string ip;
     ngtcp2_crypto_conn_ref ref{};
     ngtcp2_crypto_ossl_ctx* crypto = nullptr;
@@ -128,8 +131,9 @@ struct Session : std::enable_shared_from_this<Session> {
 
     bool remember(const ngtcp2_cid& cid) {
         auto key = keyOf(cid);
-        if (!server.routes.emplace(key, weak_from_this()).second) return false;
-        ids.insert(key);
+        if (!server.routes.try_emplace(PooledString(key, BlockMemPool::threadLocal()), weak_from_this()).second)
+            return false;
+        ids.insert(std::move(key));
         return true;
     }
 
@@ -139,7 +143,7 @@ struct Session : std::enable_shared_from_this<Session> {
         server.resources->retire(ip, handshaking);
         if (timer) server.loop->invalidateTimer(timer);
         for (auto& [id, stream] : streams) stream->cancel();
-        for (const auto& key : ids) server.routes.erase(key);
+        for (const auto& key : ids) server.routes.erase(std::string_view(key));
         server.connections.erase(shared_from_this());
     }
 
@@ -591,7 +595,7 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
     ngtcp2_path path{{reinterpret_cast<sockaddr*>(&local.storage), local.length},
                      {reinterpret_cast<sockaddr*>(&addr), peer.length}, nullptr};
     std::shared_ptr<Session> session;
-    auto it = routes.find({reinterpret_cast<const char*>(header.dcid), header.dcidlen});
+    auto it = routes.find(std::string_view(reinterpret_cast<const char*>(header.dcid), header.dcidlen));
     if (it != routes.end()) session = it->second.lock();
     if (!session) {
         if (draining) return;

@@ -65,6 +65,26 @@ UdpPeer UdpPeer::fromIpPort(std::string_view ip, std::uint16_t port) {
     return result;
 }
 
+// Do not hash sockaddr padding or IPv6 traffic class / flow label.
+std::uint64_t UdpPeer::shardKey(std::uint16_t localPort) const noexcept {
+    std::uint64_t key = localPort;
+    auto mix = [&](const auto& value) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&value);
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            key = (key ^ bytes[i]) * 1099511628211ULL;
+    };
+    mix(storage.ss_family);
+    mix(port());
+    if (storage.ss_family == AF_INET6) {
+        const auto& addr = reinterpret_cast<const sockaddr_in6&>(storage);
+        mix(addr.sin6_addr);
+        mix(addr.sin6_scope_id);
+    } else {
+        mix(reinterpret_cast<const sockaddr_in&>(storage).sin_addr);
+    }
+    return key ^ (key >> 32);
+}
+
 std::string UdpPeer::ip() const {
     char buf[INET6_ADDRSTRLEN]{};
     if (storage.ss_family == AF_INET)
@@ -194,7 +214,7 @@ void UdpEndpoint::start() {
     impl_->loop->runInLoop([ch = impl_->channel.get()] { ch->enableReading(); });
 }
 
-void UdpEndpoint::stop() {
+void UdpEndpoint::stopReading() {
     if (!impl_ || !impl_->started) return;
     impl_->started = false;
     if (impl_->channel && impl_->loop) {
@@ -213,6 +233,11 @@ void UdpEndpoint::stop() {
             done.get_future().wait();
         }
     }
+}
+
+void UdpEndpoint::stop() {
+    if (!impl_) return;
+    stopReading();
     if (impl_->fd != kInvalidFd) {
         closeSocket(impl_->fd);
         impl_->fd = kInvalidFd;

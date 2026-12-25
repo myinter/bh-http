@@ -31,6 +31,7 @@ struct UdpPeer {
     std::string ip() const;
     std::string toIpPort() const;
     std::uint16_t port() const noexcept;
+    std::uint64_t shardKey(std::uint16_t localPort) const noexcept;
 };
 
 class UdpEndpoint;
@@ -57,6 +58,7 @@ public:
     UdpEndpoint& operator=(const UdpEndpoint&) = delete;
 
     void start();
+    void stopReading();
     void stop();
 
     bool sendTo(const UdpPeer& peer, std::string_view payload) noexcept;

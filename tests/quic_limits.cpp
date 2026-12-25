@@ -115,6 +115,9 @@ int serve(char** argv) {
     cfg.tlsCertPath = argv[2];
     cfg.tlsKeyPath = argv[3];
     cfg.ioThreads = cfg.workers = 1;
+#ifdef __APPLE__
+    cfg.pinThreadsToCpu = false; // loopback protocol fixture
+#endif
     cfg.enableHttp3 = true;
     cfg.maxPendingQuicHandshakes = 1;
     cfg.quicHandshakeTimeoutMs = 600;
