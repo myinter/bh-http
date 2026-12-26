@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.25 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.26 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,7 @@ option(BH_NET_ENABLE_CLUSTER "Build optional bh-net-cluster distributed RPC/rout
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 if(NOT TARGET BHCppHPToolKit::BHCppHPToolKit)
-  find_package(BHCppHPToolKit 0.2.19 CONFIG REQUIRED)
+  find_package(BHCppHPToolKit 0.2.20 CONFIG REQUIRED)
 endif()
 function(bh_add_transport)
   set(BH_HTTP_EMBEDDED_TRANTOR ON)
