@@ -27,23 +27,33 @@ cmake --build build/release-addons --target obs-test web-ext-test -j 4
 
 ### 1.2 在应用中链接
 
-`bh::http-web-ext` 已 `PUBLIC` 传递依赖 `bh::http`；若系统存在 zlib（`ZLIB::ZLIB`），会自动启用 `gzip` 压缩支持：
+`bh::http-web-ext` 已 `PUBLIC` 传递依赖 `bh::http`；实时 `gzip` 压缩后端在配置期按 **libdeflate → ISA-L → zlib** 自动选择（三者均为可选依赖，全部未找到时仍可正常编译，仅关闭实时 `gzip`，`hasGzipSupport() == false`）：
 
 ```cmake
 target_link_libraries(my-server PRIVATE bh::http-web-ext)
 ```
 
-> **`ZLIB::ZLIB` 安装说明（可选依赖）**：`find_package(ZLIB)` 为非强制依赖；未找到时仍可正常编译，仅关闭实时 `gzip`（`hasGzipSupport() == false`）。如需启用：
-> - **macOS**：Xcode SDK 自带，无需额外安装。
-> - **Ubuntu / Debian**：`sudo apt install zlib1g-dev`
-> - **CentOS / Alibaba Linux / RHEL**：`sudo dnf install zlib-devel`
-> - **Alpine**：`apk add zlib-dev`
-> - **Windows（vcpkg）**：`vcpkg install zlib`
+| 后端 | 探测方式 | 说明 |
+| --- | --- | --- |
+| libdeflate | `find_package(libdeflate CONFIG)` / pkg-config `libdeflate` / 头文件+库 | 首选，整块压缩吞吐最高，线程局部复用 compressor |
+| ISA-L | `find_package(unofficial-isal CONFIG)` / pkg-config `libisal` / 头文件+库 | 次选，Intel ISA-L `igzip_lib.h` |
+| zlib | `find_package(ZLIB)` | 兜底，macOS SDK 自带 |
 
-### 1.3 运行单元测试
+可用 `-DBH_WEB_EXT_GZIP_BACKEND=AUTO|libdeflate|isal|zlib|none` 强制指定后端（`none` 关闭实时 gzip；显式指定的后端未找到时配置阶段直接报错）。使用 vcpkg 时改用特性组合 `bh-http[web-ext,gzip-libdeflate]` 或 `bh-http[web-ext,gzip-isal]`。
+
+> **可选依赖安装说明**：
+> - **macOS**：zlib 由 Xcode SDK 自带；`brew install libdeflate`（或 vcpkg）
+> - **Ubuntu / Debian**：`sudo apt install zlib1g-dev libdeflate-dev libisal-dev`
+> - **CentOS / Alibaba Linux / RHEL**：`sudo dnf install zlib-devel libdeflate-devel isa-l-devel`
+> - **Alpine**：`apk add zlib-dev libdeflate-dev`
+> - **Windows（vcpkg）**：`vcpkg install zlib libdeflate isal`
+
+### 1.3 运行单元测试与 gzip 基准
 
 ```bash
 ./build/release-web-ext/framework/bh_http/addons/web_ext/web-ext-test
+# 16 KiB / 64 KiB JSON 的 gzipCompressInto 基准（打印当前后端与 avg/best µs）
+./build/release-web-ext/framework/bh_http/addons/web_ext/web-ext-bench --rounds 3
 ```
 
 ---
@@ -54,7 +64,7 @@ target_link_libraries(my-server PRIVATE bh::http-web-ext)
 | --- | --- | --- |
 | `bh_web_ext/RateLimiter.hpp` | `RateLimiter` / `RateLimitConfig` | 64 分片 `alignas(64)` 令牌桶限流（单 IP + 全局双层、有界淘汰、`429 Retry-After`） |
 | `bh_web_ext/SecurityMiddleware.hpp` | `makeCorsMiddleware` / `makeSecurityHeadersMiddleware` / `makeTrustedProxyMiddleware` / `parseProxyProtocolV2` | 多 Origin CORS（含通配子域与预检）、安全响应头、可信代理 CIDR 防伪造真实 IP 解析、PROXY Protocol v2 解析 |
-| `bh_web_ext/Compression.hpp` | `makeCompressionMiddleware` / `gzipCompress` / `acceptsGzip` | zlib `gzip` 响应压缩中间件（`q=0` 拒绝、字节阈值、MIME 白名单） |
+| `bh_web_ext/Compression.hpp` | `makeCompressionMiddleware` / `gzipCompress` / `acceptsGzip` | `gzip` 响应压缩中间件（libdeflate / ISA-L / zlib 后端、`q=0` 拒绝、字节阈值、MIME 白名单） |
 | `bh_web_ext/StaticFiles.hpp` | `makeStaticFilesHandler` / `mimeTypeForPath` | 静态文件服务（防路径穿越/点文件、`ETag`/`304`、`Range`/`206`、预压缩 `.gz` 直出、零拷贝 `sendFile`） |
 | `bh_web_ext/Multipart.hpp` | `parseMultipartFormData` / `extractMultipartBoundary` | 零拷贝 `multipart/form-data` 解析器（字段 + 文件、数量/大小上限） |
 | `bh_web_ext/Sse.hpp` | `SseEvent` / `appendSseEvent` / `makeSseResponse` | WHATWG SSE（`text/event-stream`）事件格式化助手 |
@@ -189,8 +199,8 @@ int main() {
   ```
 
 ### 4.3 `gzip` 压缩（`Compression`）
-- 仅在同时满足以下条件时压缩：已链接 zlib、请求非 `HEAD`、状态码非 `204/304`、非 `sendFile` 响应、未设置 `Content-Encoding`、`body.size() >= minBytes`、`Accept-Encoding` 允许 `gzip`（正确处理 `gzip;q=0`）、`Content-Type` 属于可压缩类型（排除图片/视频/`text/event-stream`），且**压缩后严格小于原文**。
-- **性能建议**：高并发大响应压缩应运行在 `Dispatch::Worker` 线程，避免在 `Dispatch::Inline` 的 I/O 线程上执行 zlib 计算。
+- 仅在同时满足以下条件时压缩：已编译任一 gzip 后端、请求非 `HEAD`、状态码非 `204/304`、非 `sendFile` 响应、未设置 `Content-Encoding`、`body.size() >= minBytes`、`Accept-Encoding` 允许 `gzip`（正确处理 `gzip;q=0`）、`Content-Type` 属于可压缩类型（排除图片/视频/`text/event-stream`），且**压缩后严格小于原文**。
+- **后端与性能**：`gzipCompressInto()` 按线程复用压缩状态（libdeflate compressor / ISA-L level_buf / zlib `z_stream`），并把结果**直接写入 `PooledString`**，压缩后 `std::move` 进 `Response` 零拷贝返回。`level` 统一为 1..9，ISA-L 后端按 `0..3` 档位映射（默认 5 → 1）。高并发大响应压缩仍建议运行在 `Dispatch::Worker` 线程，避免占用 `Dispatch::Inline` 的 I/O 线程。
 
 ### 4.4 静态文件服务（`StaticFiles`）
 - 使用 `std::filesystem::weakly_canonical` 校验最终路径必须位于 `rootDir` 内部，拒绝 `\0`、`\`、`..` 及（当 `blockDotfiles = true` 时）任何以 `.` 开头的路径段。

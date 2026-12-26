@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -24,7 +25,11 @@
 #include <ws2tcpip.h>
 #endif
 
-#ifdef BH_WEB_EXT_HAS_ZLIB
+#if defined(BH_WEB_EXT_GZIP_LIBDEFLATE)
+#include <libdeflate.h>
+#elif defined(BH_WEB_EXT_GZIP_ISAL)
+#include <igzip_lib.h>
+#elif defined(BH_WEB_EXT_HAS_ZLIB)
 #include <zlib.h>
 #endif
 
@@ -562,10 +567,22 @@ ProxyProtocolResult parseProxyProtocolV2(std::string_view bytes) {
 // ---------- Compression ----------
 
 bool hasGzipSupport() noexcept {
-#ifdef BH_WEB_EXT_HAS_ZLIB
+#ifdef BH_WEB_EXT_HAS_GZIP
     return true;
 #else
     return false;
+#endif
+}
+
+std::string_view gzipBackendName() noexcept {
+#if defined(BH_WEB_EXT_GZIP_LIBDEFLATE)
+    return "libdeflate";
+#elif defined(BH_WEB_EXT_GZIP_ISAL)
+    return "isa-l";
+#elif defined(BH_WEB_EXT_HAS_ZLIB)
+    return "zlib";
+#else
+    return "none";
 #endif
 }
 
@@ -613,7 +630,124 @@ bool isCompressibleContentType(std::string_view contentType) noexcept {
            iequals(mime, "image/svg+xml");
 }
 
-#ifdef BH_WEB_EXT_HAS_ZLIB
+// gzip 压缩后端 / gzip compression backend
+//
+// 编译期只启用一个后端（优先级 libdeflate > ISA-L > zlib）：
+//   - 线程局部复用压缩状态，避免每次请求重新分配 compressor / z_stream；
+//   - gzipCompressBound() 给出输出上界，gzipCompressRaw() 一次写入调用方
+//     提供的连续缓冲区，gzipCompressInto() 因此直接写进 PooledString，
+//     不经过临时 std::string 与二次拷贝。
+#if defined(BH_WEB_EXT_GZIP_LIBDEFLATE)
+namespace {
+// libdeflate compressor 在同一线程内可反复使用（每次调用内部自动重置），
+// 按线程缓存一个实例；仅在压缩级别变化时重建。
+struct LibdeflateThreadCompressor {
+    libdeflate_compressor* compressor = nullptr;
+    int level = 0;
+
+    ~LibdeflateThreadCompressor() {
+        if (compressor) libdeflate_free_compressor(compressor);
+    }
+
+    libdeflate_compressor* prepare(int effectiveLevel) {
+        if (compressor && level == effectiveLevel) return compressor;
+        if (compressor) libdeflate_free_compressor(compressor);
+        compressor = libdeflate_alloc_compressor(effectiveLevel);
+        level = compressor ? effectiveLevel : 0;
+        return compressor;
+    }
+};
+
+std::size_t gzipCompressBound(std::size_t inputSize, int level) {
+    thread_local LibdeflateThreadCompressor state;
+    libdeflate_compressor* c = state.prepare(level);
+    if (!c) return 0;
+    return libdeflate_gzip_compress_bound(c, inputSize);
+}
+
+std::size_t gzipCompressRaw(std::string_view input, int level, char* out, std::size_t outCap) {
+    thread_local LibdeflateThreadCompressor state;
+    libdeflate_compressor* c = state.prepare(level);
+    if (!c) return 0;
+    return libdeflate_gzip_compress(c, input.data(), input.size(), out, outCap);
+}
+}  // namespace
+#elif defined(BH_WEB_EXT_GZIP_ISAL)
+namespace {
+// ISA-L 压缩级别范围 0..3（0 最快、3 压缩率最高）；将 zlib 1..9 映射过去，
+// 默认 level=5 落在 1（快速档）。
+int isalLevelFor(int level) noexcept {
+    if (level <= 3) return 0;
+    if (level <= 6) return 1;
+    if (level <= 8) return 2;
+    return 3;
+}
+
+// ISA-L 2/3 级需要外部 level_buf，大小由库内宏给出；按线程复用并按需扩容。
+struct IsalThreadLevelBuf {
+    std::unique_ptr<std::uint8_t[]> buffer;
+    std::size_t capacity = 0;
+
+    std::uint8_t* ensure(std::size_t need) {
+        if (need > capacity) {
+            buffer.reset();
+            buffer = std::make_unique<std::uint8_t[]>(need);
+            capacity = buffer ? need : 0;
+        }
+        return buffer.get();
+    }
+};
+
+std::size_t isalLevelBufSize(int isalLevel) noexcept {
+    switch (isalLevel) {
+    case 1: return ISAL_DEF_LVL1_DEFAULT;
+    case 2: return ISAL_DEF_LVL2_DEFAULT;
+    case 3: return ISAL_DEF_LVL3_DEFAULT;
+    default: return 0;
+    }
+}
+
+std::size_t gzipCompressBound(std::size_t inputSize, int /*level*/) {
+    if (inputSize > std::numeric_limits<std::uint32_t>::max()) return 0;
+    // 最坏情况为 stored block：每 65535 字节增加 5 字节块头，外加 gzip 头 10B
+    // 与尾部 8B；再留 16B 余量，确保 isal_deflate_stateless 的 stored_len
+    // 检查必然通过。
+    const std::size_t blocks = inputSize == 0 ? 1 : (inputSize + 65534u) / 65535u;
+    const std::size_t bound = inputSize + blocks * 5u + 18u + 16u;
+    if (bound > std::numeric_limits<std::uint32_t>::max()) return 0;
+    return bound;
+}
+
+std::size_t gzipCompressRaw(std::string_view input, int level, char* out, std::size_t outCap) {
+    if (input.size() > std::numeric_limits<std::uint32_t>::max() ||
+        outCap > std::numeric_limits<std::uint32_t>::max()) {
+        return 0;
+    }
+    const int isalLevel = isalLevelFor(level);
+    thread_local IsalThreadLevelBuf levelBuf;
+    const std::size_t needed = isalLevelBufSize(isalLevel);
+
+    isal_zstream stream;
+    isal_deflate_stateless_init(&stream);
+    stream.next_in = reinterpret_cast<std::uint8_t*>(const_cast<char*>(input.data()));
+    stream.avail_in = static_cast<std::uint32_t>(input.size());
+    stream.next_out = reinterpret_cast<std::uint8_t*>(out);
+    stream.avail_out = static_cast<std::uint32_t>(outCap);
+    stream.level = static_cast<std::uint32_t>(isalLevel);
+    stream.gzip_flag = IGZIP_GZIP;
+    stream.flush = NO_FLUSH;
+    stream.end_of_stream = 1;
+    if (needed > 0) {
+        std::uint8_t* buf = levelBuf.ensure(needed);
+        if (!buf) return 0;
+        stream.level_buf = buf;
+        stream.level_buf_size = static_cast<std::uint32_t>(needed);
+    }
+    if (isal_deflate_stateless(&stream) != COMP_OK) return 0;
+    return stream.total_out;
+}
+}  // namespace
+#elif defined(BH_WEB_EXT_HAS_ZLIB)
 namespace {
 // Per-thread zlib stream: deflateInit2/deflateEnd happens once per thread
 // (unless the level changes); each request only calls deflateReset.
@@ -626,10 +760,8 @@ struct GzipThreadStream {
         if (initialized) deflateEnd(&zs);
     }
 
-    bool prepare(int effectiveLevel) {
-        if (initialized && level == effectiveLevel) {
-            return deflateReset(&zs) == Z_OK;
-        }
+    bool ensure(int effectiveLevel) {
+        if (initialized && level == effectiveLevel) return true;
         if (initialized) {
             deflateEnd(&zs);
             initialized = false;
@@ -642,28 +774,51 @@ struct GzipThreadStream {
         level = effectiveLevel;
         return true;
     }
+
+    bool prepare(int effectiveLevel) {
+        return ensure(effectiveLevel) && deflateReset(&zs) == Z_OK;
+    }
 };
+
+std::size_t gzipCompressBound(std::size_t inputSize, int level) {
+    if (inputSize > std::numeric_limits<uInt>::max()) return 0;
+    thread_local GzipThreadStream state;
+    // deflateBound 只查询压缩器配置，不需要 deflateReset；随后的 raw 压缩会重置状态。
+    if (!state.ensure(level)) return 0;
+    const uLong bound = deflateBound(&state.zs, static_cast<uLong>(inputSize));
+    if (bound > std::numeric_limits<uInt>::max()) return 0;
+    return static_cast<std::size_t>(bound);
+}
+
+std::size_t gzipCompressRaw(std::string_view input, int level, char* out, std::size_t outCap) {
+    if (input.size() > std::numeric_limits<uInt>::max() ||
+        outCap > std::numeric_limits<uInt>::max()) {
+        return 0;
+    }
+    thread_local GzipThreadStream state;
+    if (!state.prepare(level)) return 0;
+    state.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    state.zs.avail_in = static_cast<uInt>(input.size());
+    state.zs.next_out = reinterpret_cast<Bytef*>(out);
+    state.zs.avail_out = static_cast<uInt>(outCap);
+    const int rc = deflate(&state.zs, Z_FINISH);
+    if (rc != Z_STREAM_END) return 0;
+    return static_cast<std::size_t>(state.zs.total_out);
+}
 }  // namespace
 #endif
 
 std::string gzipCompress(std::string_view input, int level) {
-#ifdef BH_WEB_EXT_HAS_ZLIB
-    if (input.empty() || input.size() > std::numeric_limits<uInt>::max()) return {};
+#ifdef BH_WEB_EXT_HAS_GZIP
+    if (input.empty()) return {};
     const int effectiveLevel = std::clamp(level, 1, 9);
-    thread_local GzipThreadStream state;
-    if (!state.prepare(effectiveLevel)) return {};
-    const uLong bound = deflateBound(&state.zs, static_cast<uLong>(input.size()));
-    if (bound > std::numeric_limits<uInt>::max()) return {};
+    const std::size_t bound = gzipCompressBound(input.size(), effectiveLevel);
+    if (bound == 0) return {};
     std::string out;
-    out.resize(static_cast<std::size_t>(bound));
-    state.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    state.zs.avail_in = static_cast<uInt>(input.size());
-    state.zs.next_out = reinterpret_cast<Bytef*>(out.data());
-    state.zs.avail_out = static_cast<uInt>(bound);
-    const int rc = deflate(&state.zs, Z_FINISH);
-    const std::size_t outBytes = state.zs.total_out;
-    if (rc != Z_STREAM_END) return {};
-    out.resize(outBytes);
+    out.resize(bound);
+    const std::size_t written = gzipCompressRaw(input, effectiveLevel, out.data(), bound);
+    if (written == 0) return {};
+    out.resize(written);
     return out;
 #else
     (void)input;
@@ -673,30 +828,22 @@ std::string gzipCompress(std::string_view input, int level) {
 }
 
 bool gzipCompressInto(std::string_view input, PooledString& out, int level) {
-#ifdef BH_WEB_EXT_HAS_ZLIB
     out.clear();
-    if (input.empty() || input.size() > std::numeric_limits<uInt>::max()) return false;
+#ifdef BH_WEB_EXT_HAS_GZIP
+    if (input.empty()) return false;
     const int effectiveLevel = std::clamp(level, 1, 9);
-    thread_local GzipThreadStream state;
-    if (!state.prepare(effectiveLevel)) return false;
-    const uLong bound = deflateBound(&state.zs, static_cast<uLong>(input.size()));
-    if (bound > std::numeric_limits<uInt>::max()) return false;
-    out.resizeForOverwrite(static_cast<std::size_t>(bound));
-    state.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    state.zs.avail_in = static_cast<uInt>(input.size());
-    state.zs.next_out = reinterpret_cast<Bytef*>(out.data());
-    state.zs.avail_out = static_cast<uInt>(bound);
-    const int rc = deflate(&state.zs, Z_FINISH);
-    const std::size_t outBytes = state.zs.total_out;
-    if (rc != Z_STREAM_END) {
+    const std::size_t bound = gzipCompressBound(input.size(), effectiveLevel);
+    if (bound == 0) return false;
+    out.resizeForOverwrite(bound);
+    const std::size_t written = gzipCompressRaw(input, effectiveLevel, out.data(), bound);
+    if (written == 0) {
         out.clear();
         return false;
     }
-    out.resize(outBytes);
+    out.resize(written);
     return true;
 #else
     (void)input;
-    (void)out;
     (void)level;
     return false;
 #endif

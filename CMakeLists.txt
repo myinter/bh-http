@@ -147,6 +147,8 @@ if(BH_HTTP_ENABLE_OBS)
 endif()
 
 set(BH_HTTP_WEB_EXT_HAS_ZLIB OFF)
+set(BH_HTTP_WEB_EXT_HAS_LIBDEFLATE OFF)
+set(BH_HTTP_WEB_EXT_HAS_ISAL OFF)
 if(BH_HTTP_ENABLE_WEB_EXT)
   add_subdirectory(addons/web_ext)
 endif()

@@ -182,9 +182,11 @@ void testCompression() {
     check(!bh_web_ext::isCompressibleContentType("text/event-stream"), "sse not compressible");
 
     if (!bh_web_ext::hasGzipSupport()) {
-        std::cout << "[web-ext] zlib disabled, skipping gzip roundtrip\n";
+        check(bh_web_ext::gzipBackendName() == "none", "gzip backend name is none");
+        std::cout << "[web-ext] gzip backend disabled, skipping gzip roundtrip\n";
         return;
     }
+    check(bh_web_ext::gzipBackendName() != "none", "gzip backend name reported");
 
     bh_http::Router router;
     bh_web_ext::CompressionConfig cfg;
@@ -203,6 +205,53 @@ void testCompression() {
 #ifdef BH_WEB_EXT_HAS_ZLIB
     check(gzipDecompress(res.body()) == big, "gzip roundtrip intact");
 #endif
+
+    // 直接调用两个公开入口并覆盖多个压缩级别，确保各后端（libdeflate / ISA-L /
+    // zlib）在级别切换、thread_local 状态重建时输出都是合法 gzip 流。
+    check(bh_web_ext::gzipCompress("").empty(), "empty input produces empty gzip");
+    PooledString pooled;
+    check(!bh_web_ext::gzipCompressInto("", pooled, 5), "empty input into PooledString fails");
+    for (int level : {1, 5, 9}) {
+        const auto gz = bh_web_ext::gzipCompress(big, level);
+        check(!gz.empty() && gz.size() < big.size(), "direct gzipCompress shrank body");
+        check(bh_web_ext::gzipCompressInto(big, pooled, level), "gzipCompressInto succeeds");
+        check(!pooled.empty() && pooled.size() < big.size(), "PooledString output shrank body");
+#ifdef BH_WEB_EXT_HAS_ZLIB
+        check(gzipDecompress(gz) == big, "direct gzipCompress roundtrip intact");
+        check(gzipDecompress(std::string_view(pooled.data(), pooled.size())) == big,
+              "gzipCompressInto roundtrip intact");
+#endif
+    }
+
+    // 多线程并发压缩：每个线程独立持有并复用 thread_local compressor，线程退出时
+    // 正常释放，输出互不干扰。
+    std::atomic<bool> threadOk{true};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            std::string payload;
+            payload.reserve(4096);
+            for (int i = 0; i < 4096; ++i) {
+                payload.push_back(static_cast<char>('a' + (i % 26)));
+            }
+            PooledString local;
+            for (int i = 0; i < 100; ++i) {
+                const int level = (i % 3 == 0) ? 1 : (i % 3 == 1 ? 5 : 9);
+                if (!bh_web_ext::gzipCompressInto(payload, local, level) || local.empty()) {
+                    threadOk.store(false);
+                    return;
+                }
+#ifdef BH_WEB_EXT_HAS_ZLIB
+                if (gzipDecompress(std::string_view(local.data(), local.size())) != payload) {
+                    threadOk.store(false);
+                    return;
+                }
+#endif
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    check(threadOk.load(), "concurrent thread_local gzip roundtrip intact");
 }
 
 void testStaticFiles() {
