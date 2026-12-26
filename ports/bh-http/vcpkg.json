@@ -1,6 +1,6 @@
 {
   "name": "bh-http",
-  "version-semver": "0.1.25",
+  "version-semver": "0.1.26",
   "description": "Lightweight high-performance C++20 HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and Raw TCP/UDP server framework with built-in CPU-pinned coroutine pool.",
   "homepage": "https://github.com/myinter/bh-http",
   "license": "MIT",
@@ -51,6 +51,18 @@
       "description": "Build optional bh-http-web-ext addon (rate limiter, CORS, security headers, PROXY v2, static files, multipart, SSE, optional gzip via zlib)",
       "dependencies": [
         "zlib"
+      ]
+    },
+    "gzip-libdeflate": {
+      "description": "Prefer libdeflate as the web-ext gzip backend (use together with the web-ext feature)",
+      "dependencies": [
+        "libdeflate"
+      ]
+    },
+    "gzip-isal": {
+      "description": "Prefer Intel ISA-L as the web-ext gzip backend (use together with the web-ext feature)",
+      "dependencies": [
+        "isal"
       ]
     },
     "cluster": {

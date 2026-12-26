@@ -8,5 +8,7 @@ Optional features and targets:
     bh-http[http2]    (HTTP/2 over TLS via nghttp2)
     bh-http[http3]    (HTTP/3 over QUIC via ngtcp2 + nghttp3 + OpenSSL 3.5+)
     bh-http[obs]      (target: bh::http-obs — lock-free TLS metrics, SPSC async logger, /metrics)
-    bh-http[web-ext]  (target: bh::http-web-ext — rate limiter, CORS, security headers, PROXY v2, static files, multipart, SSE, gzip via zlib)
+    bh-http[web-ext]  (target: bh::http-web-ext — rate limiter, CORS, security headers, PROXY v2, static files, multipart, SSE, gzip via zlib/libdeflate/ISA-L)
+    bh-http[web-ext,gzip-libdeflate] (prefer libdeflate for web-ext gzip compression)
+    bh-http[web-ext,gzip-isal]       (prefer Intel ISA-L for web-ext gzip compression)
     bh-http[cluster]  (target: bh::net-cluster — Gateway/Logic RPC, consistent hash ring, session router)
