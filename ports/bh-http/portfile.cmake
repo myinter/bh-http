@@ -1,7 +1,7 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/bh-http.git"
-    REF "c385161e31ebeee884339d970f009f5d9d5e7c12"
+    REF "3b6fbb7a251723e413c6fe05237365db6a4f44b0"
     HEAD_REF main
 )
 
@@ -14,6 +14,7 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         obs     BH_HTTP_ENABLE_OBS
         web-ext BH_HTTP_ENABLE_WEB_EXT
         cluster BH_NET_ENABLE_CLUSTER
+        lto     BH_HTTP_ENABLE_LTO
 )
 
 vcpkg_cmake_configure(
