@@ -1,7 +1,7 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/bh-http.git"
-    REF "3b6fbb7a251723e413c6fe05237365db6a4f44b0"
+    REF "5606e2c6bb92ed26289a31dacc28d03f38c9277f"
     HEAD_REF main
 )
 
@@ -16,6 +16,12 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         cluster BH_NET_ENABLE_CLUSTER
         lto     BH_HTTP_ENABLE_LTO
 )
+
+if("gzip-libdeflate" IN_LIST FEATURES)
+    list(APPEND FEATURE_OPTIONS "-DBH_WEB_EXT_GZIP_BACKEND=libdeflate")
+elseif("gzip-isal" IN_LIST FEATURES)
+    list(APPEND FEATURE_OPTIONS "-DBH_WEB_EXT_GZIP_BACKEND=isal")
+endif()
 
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
