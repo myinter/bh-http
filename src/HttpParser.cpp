@@ -314,7 +314,14 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (contentLength_ >= kZeroCopyBodyMinBytes &&
                 buffer.readableBytes() == contentLength_) {
                 auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
-                current_.borrowBody(std::string_view(owner->peek(), contentLength_), std::move(owner));
+                // 先在移交 owner 之前取出视图：函数实参求值顺序未指定，
+                // 若在同一个调用里同时 `owner->peek()` 与 `std::move(owner)`，
+                // shared_ptr 转换移动后 owner 可能已为空导致空指针解引用。
+                // Take the view before moving the owner: argument evaluation
+                // order is unspecified, and moving `owner` into the parameter
+                // first would leave `owner->peek()` dereferencing null.
+                const std::string_view bodyView(owner->peek(), contentLength_);
+                current_.borrowBody(bodyView, std::move(owner));
                 // The moved-from MsgBuffer is already empty with its initial capacity
                 // preserved; the next read lazily reallocates its storage.
             } else {

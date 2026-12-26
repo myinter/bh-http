@@ -1,0 +1,138 @@
+#include "bh_http/HttpParser.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+using namespace bh_http;
+
+#define check(ok)                                                                                  \
+    do {                                                                                           \
+        if (!(ok)) {                                                                               \
+            std::cerr << "body check failed at " << __FILE__ << ":" << __LINE__ << ": " #ok       \
+                      << '\n';                                                                     \
+            std::abort();                                                                          \
+        }                                                                                          \
+    } while (false)
+
+namespace {
+
+std::string makePayload(std::size_t size) {
+    std::string out(size, '\0');
+    for (std::size_t i = 0; i < size; ++i) {
+        out[i] = static_cast<char>('a' + (i % 26));
+    }
+    return out;
+}
+
+void verifyBody(std::string_view body, std::size_t expectedSize) {
+    check(body.size() == expectedSize);
+    for (std::size_t i = 0; i < expectedSize; ++i) {
+        check(body[i] == static_cast<char>('a' + (i % 26)));
+    }
+}
+
+Request parseContentLength(std::size_t size, bool splitBody, bool closeConnection) {
+    const std::string payload = makePayload(size);
+    const std::string head =
+        "POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: " +
+        std::to_string(size) + "\r\nConnection: " +
+        (closeConnection ? "close" : "keep-alive") + "\r\n\r\n";
+
+    HttpParser parser;
+    ParsedRequest item;
+    trantor::MsgBuffer buffer;
+    buffer.append(head.data(), head.size());
+    ParseStatus status = parser.parseOne(buffer, item);
+    check(status == ParseStatus::NeedMore);
+
+    if (splitBody && size > 1) {
+        const std::size_t first = size / 2;
+        buffer.append(payload.data(), first);
+        check(parser.parseOne(buffer, item) == ParseStatus::NeedMore);
+        buffer.append(payload.data() + first, size - first);
+    } else if (size > 0) {
+        buffer.append(payload.data(), payload.size());
+    }
+    if (size == 0) {
+        // Empty Content-Length requests complete at the header boundary.
+        status = ParseStatus::Complete;
+    } else {
+        status = parser.parseOne(buffer, item);
+    }
+    check(status == ParseStatus::Complete);
+    // The zero-copy branch moves the whole MsgBuffer storage into the Request;
+    // the connection-side buffer must be empty and reusable afterwards.
+    check(buffer.readableBytes() == 0);
+
+    Request out = std::move(item.request);
+    verifyBody(out.body(), size);
+    check(out.body() == std::string_view(payload));
+
+    // Reuse the moved-from MsgBuffer for the next request on the connection.
+    const std::string next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    buffer.append(next.data(), next.size());
+    ParsedRequest nextItem;
+    check(parser.parseOne(buffer, nextItem) == ParseStatus::Complete);
+    check(nextItem.request.method() == Method::Get);
+    check(nextItem.request.path() == "/next");
+
+    return out;
+}
+
+void testZeroCopyBodyLifetimeAndReuse() {
+    for (std::size_t size : {std::size_t{4095}, std::size_t{4096}, std::size_t{4097},
+                             std::size_t{5000}, std::size_t{10000}, std::size_t{131072}}) {
+        // Keep the parsed Request alive after parseOne's local MsgBuffer is gone.
+        Request kept = parseContentLength(size, false, false);
+        verifyBody(kept.body(), size);
+        Request keptSplit = parseContentLength(size, true, true);
+        verifyBody(keptSplit.body(), size);
+    }
+}
+
+void testChunkedBodyUnaffected() {
+    std::string wire =
+        "POST /chunked HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string payload = makePayload(10000);
+    std::size_t offset = 0;
+    while (offset < payload.size()) {
+        const std::size_t chunk = std::min<std::size_t>(1024, payload.size() - offset);
+        char sizeHex[32];
+        const int n = std::snprintf(sizeHex, sizeof(sizeHex), "%zx\r\n", chunk);
+        wire.append(sizeHex, static_cast<std::size_t>(n));
+        wire.append(payload, offset, chunk);
+        wire.append("\r\n");
+        offset += chunk;
+    }
+    wire.append("0\r\n\r\n");
+
+    HttpParser parser;
+    ParsedRequest item;
+    trantor::MsgBuffer buffer;
+    buffer.append(wire.data(), wire.size());
+    check(parser.parseOne(buffer, item) == ParseStatus::Complete);
+    check(item.request.body() == std::string_view(payload));
+}
+
+void testBorrowedBodyDetach() {
+    Request req;
+    std::string ownerBytes = makePayload(5000);
+    req.borrowBody(ownerBytes);
+    verifyBody(req.body(), ownerBytes.size());
+    PooledString& materialized = req.mutableBody();
+    check(materialized.view() == std::string_view(ownerBytes));
+    ownerBytes.assign(ownerBytes.size(), 'X');
+    verifyBody(req.body(), materialized.size()); // detached copy remains intact
+}
+
+}  // namespace
+
+int main() {
+    testZeroCopyBodyLifetimeAndReuse();
+    testChunkedBodyUnaffected();
+    testBorrowedBodyDetach();
+    std::cout << "http body parser tests passed\n";
+    return 0;
+}
