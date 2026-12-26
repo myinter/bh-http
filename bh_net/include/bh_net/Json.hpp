@@ -1,5 +1,6 @@
 #pragma once
 
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <yyjson.h>
 
@@ -95,44 +96,126 @@ inline MutableDocument makeMutable(BlockMemPool& pool = BlockMemPool::global()) 
     return MutableDocument(yyjson_mut_doc_new(&alc));
 }
 
-// The writer buffer lives until the synchronous consumer copies or frames it.
+// Serialized JSON buffer backed directly by a PooledString. The writer uses a
+// PooledString-aware yyjson allocator so no temporary heap/ByteBlock buffer or
+// Response body copy is needed: an Encoded can be released/moved into
+// Response::setPooledBody (or Response::setJsonBody) zero-copy.
+// 序列化结果直接存放在 PooledString 中（yyjson 分配器直写），可零拷贝移入
+// Response::setPooledBody / setJsonBody，避免中间的临时缓冲与一次拷贝。
 class Encoded {
-    std::size_t size_ = 0;
-    std::unique_ptr<char, FreeBuffer> data_;
+    struct PooledWriter {
+        PooledString* out = nullptr;
+    };
 
-    static char* writeVal(const yyjson_val* value, yyjson_write_flag flags,
-                          BlockMemPool& pool, std::size_t* len) noexcept {
-        const auto alc = allocator(pool);
-        return yyjson_val_write_opts(value, flags, &alc, len, nullptr);
+    static void* writerMalloc(void* ctx, std::size_t size) noexcept {
+        auto* writer = static_cast<PooledWriter*>(ctx);
+        if (!writer || !writer->out || size == 0) return nullptr;
+        try {
+            writer->out->clear();
+            writer->out->resizeForOverwrite(size);
+            return writer->out->data();
+        } catch (...) {
+            return nullptr;
+        }
     }
 
-    static char* writeMutVal(const yyjson_mut_val* value, yyjson_write_flag flags,
-                             BlockMemPool& pool, std::size_t* len) noexcept {
-        const auto alc = allocator(pool);
-        return yyjson_mut_val_write_opts(value, flags, &alc, len, nullptr);
+    static void* writerRealloc(void* ctx, void* ptr, std::size_t oldSize,
+                               std::size_t size) noexcept {
+        auto* writer = static_cast<PooledWriter*>(ctx);
+        if (!writer || !writer->out) return nullptr;
+        if (!ptr) return writerMalloc(ctx, size);
+        if (size == 0) {
+            writer->out->clear();
+            return nullptr;
+        }
+        if (ptr != writer->out->data()) return nullptr;
+        try {
+            // Keep the previous buffer bytes intact up to oldSize; yyjson moves its
+            // writer context to the tail after a successful realloc.
+            (void)oldSize;
+            writer->out->resizeForOverwrite(size);
+            return writer->out->data();
+        } catch (...) {
+            return nullptr;
+        }
     }
 
-    static char* writeMutDoc(const yyjson_mut_doc* doc, yyjson_write_flag flags,
-                             BlockMemPool& pool, std::size_t* len) noexcept {
-        const auto alc = allocator(pool);
-        return yyjson_mut_write_opts(doc, flags, &alc, len, nullptr);
+    static void writerFree(void* ctx, void* ptr) noexcept {
+        auto* writer = static_cast<PooledWriter*>(ctx);
+        if (writer && writer->out && ptr == writer->out->data()) {
+            writer->out->clear();
+        }
+    }
+
+    template <typename WriteFn>
+    void encode(WriteFn&& writeFn) noexcept {
+        PooledWriter writer{&data_};
+        yyjson_alc alc{writerMalloc, writerRealloc, writerFree, &writer};
+        std::size_t len = 0;
+        char* result = nullptr;
+        try {
+            result = writeFn(&alc, &len);
+        } catch (...) {
+            result = nullptr;
+        }
+        if (result != nullptr && result == data_.data()) {
+            data_.resize(len);
+            valid_ = true;
+        } else {
+            data_.clear();
+            valid_ = false;
+        }
     }
 
 public:
     explicit Encoded(const yyjson_val* value,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::threadLocal())
-        : data_(writeVal(value, flags, pool, &size_)) {}
+                     BlockMemPool& pool = BlockMemPool::global())
+        : data_(pool) {
+        encode([&](yyjson_alc* alc, std::size_t* len) {
+            return yyjson_val_write_opts(value, flags, alc, len, nullptr);
+        });
+    }
     explicit Encoded(const yyjson_mut_val* value,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::threadLocal())
-        : data_(writeMutVal(value, flags, pool, &size_)) {}
+                     BlockMemPool& pool = BlockMemPool::global())
+        : data_(pool) {
+        encode([&](yyjson_alc* alc, std::size_t* len) {
+            return yyjson_mut_val_write_opts(value, flags, alc, len, nullptr);
+        });
+    }
     explicit Encoded(const yyjson_mut_doc* doc,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::threadLocal())
-        : data_(writeMutDoc(doc, flags, pool, &size_)) {}
-    explicit operator bool() const noexcept { return data_ != nullptr; }
-    std::string_view view() const noexcept { return data_ ? std::string_view(data_.get(), size_) : std::string_view{}; }
+                     BlockMemPool& pool = BlockMemPool::global())
+        : data_(pool) {
+        encode([&](yyjson_alc* alc, std::size_t* len) {
+            return yyjson_mut_write_opts(doc, flags, alc, len, nullptr);
+        });
+    }
+    Encoded(const Encoded&) = delete;
+    Encoded& operator=(const Encoded&) = delete;
+    Encoded(Encoded&& other) noexcept
+        : data_(std::move(other.data_)), valid_(std::exchange(other.valid_, false)) {}
+    Encoded& operator=(Encoded&& other) noexcept {
+        if (this != &other) {
+            data_ = std::move(other.data_);
+            valid_ = std::exchange(other.valid_, false);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return valid_; }
+    std::string_view view() const noexcept {
+        return valid_ ? data_.view() : std::string_view{};
+    }
+    // Transfer the underlying PooledString (used by Response::setJsonBody).
+    PooledString release() noexcept {
+        valid_ = false;
+        return std::move(data_);
+    }
+private:
+    PooledString data_;
+    bool valid_ = false;
 };
 
 } // namespace bh_net::json

@@ -679,17 +679,38 @@ public:
     }
 
     void setBody(std::string_view text) {
-        sharedBody_.reset();
+        clearOwners();
         body_.assign(text);
     }
     void setPooledBody(PooledString&& body) {
-        sharedBody_.reset();
+        clearOwners();
         body_.takePooled(std::move(body));
     }
     void setSharedBody(std::shared_ptr<const PooledString> body) {
+        clearOwners();
         body_.clear();
         sharedBody_ = std::move(body);
     }
+    // Adopt an externally owned body buffer without copying. `view` must stay
+    // valid while `owner` is alive.
+    void setOwnedBody(std::shared_ptr<const void> owner, std::string_view view) {
+        clearOwners();
+        body_.clear();
+        bodyOwner_ = std::move(owner);
+        bodyOwnerView_ = view;
+    }
+#ifdef BH_HTTP_ENABLE_JSON
+    // Move a serialized JSON buffer (already backed by a PooledString) into the
+    // Response without copying.
+    void setJsonBody(bh_net::json::Encoded&& encoded) {
+        if (!encoded) {
+            clearOwners();
+            body_.clear();
+            return;
+        }
+        setPooledBody(encoded.release());
+    }
+#endif
     void sendFile(std::string_view path, std::size_t size, std::size_t offset = 0) {
         filePath_ = path;
         fileOffset_ = offset;
@@ -697,10 +718,22 @@ public:
     }
 
     std::string_view body() const noexcept {
+        if (bodyOwner_) return bodyOwnerView_;
         return sharedBody_ ? sharedBody_->view() : body_.view();
     }
-    PooledString& mutableBody() noexcept { return body_.materialize(); }
+    PooledString& mutableBody() noexcept {
+        if (bodyOwner_) {
+            body_.assign(bodyOwnerView_);
+            bodyOwner_.reset();
+            bodyOwnerView_ = {};
+        } else if (sharedBody_) {
+            body_.assign(sharedBody_->view());
+            sharedBody_.reset();
+        }
+        return body_.materialize();
+    }
     const std::shared_ptr<const PooledString>& sharedBody() const noexcept { return sharedBody_; }
+    const std::shared_ptr<const void>& bodyOwner() const noexcept { return bodyOwner_; }
     std::string_view filePath() const noexcept { return filePath_.view(); }
     std::size_t fileOffset() const noexcept { return fileOffset_; }
     std::size_t fileSize() const noexcept { return fileSize_; }
@@ -716,16 +749,27 @@ public:
 #ifdef BH_HTTP_ENABLE_JSON
     template<class Value>
     static Response json(Status status, const Value* value) {
-        bh_net::json::Encoded bytes(value);
+        bh_net::json::Encoded bytes(value, YYJSON_WRITE_NOFLAG, BlockMemPool::global());
         if (!bytes) return Response::text(Status::InternalServerError, "JSON encoding failed");
-        return Response::text(status, bytes.view(), "application/json; charset=utf-8");
+        Response res(status);
+        res.setContentType("application/json; charset=utf-8");
+        res.setPooledBody(bytes.release());
+        return res;
     }
 #endif
 
 private:
+    void clearOwners() noexcept {
+        bodyOwner_.reset();
+        bodyOwnerView_ = {};
+        sharedBody_.reset();
+    }
+
     Status status_;
     InlineString64 body_;
     std::shared_ptr<const PooledString> sharedBody_;
+    std::shared_ptr<const void> bodyOwner_;
+    std::string_view bodyOwnerView_{};
     PooledString filePath_{BlockMemPool::global()};
     std::size_t fileOffset_ = 0;
     std::size_t fileSize_ = 0;

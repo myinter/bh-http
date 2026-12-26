@@ -154,9 +154,11 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
         conn->sendFile(filePathStr.c_str(),
                        static_cast<long long>(res.fileOffset()),
                        static_cast<long long>(res.fileSize()));
-    } else if (res.sharedBody()) {
-        auto owner = res.sharedBody();
-        const auto view = owner->view();
+    } else if (res.bodyOwner() || res.sharedBody()) {
+        std::shared_ptr<const void> owner = res.bodyOwner()
+            ? res.bodyOwner()
+            : std::shared_ptr<const void>(res.sharedBody());
+        const auto view = res.body();
         conn->sendBuffers(headerBuf, std::move(owner), view);
     } else if (!res.body().empty()) {
         const auto view = res.body();

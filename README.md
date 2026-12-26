@@ -101,6 +101,10 @@ curl -H 'Content-Type: application/json' -d '{"ok":true}' http://127.0.0.1:8080/
 
 For a `bh_http::Response res`, copy text with `res.setBody(text)`, move a pooled string with `res.setPooledBody(std::move(body))` or share an immutable body with `res.setSharedBody(shared)`. Use `res.sendFile(path, size, offset)` with a server-selected path. HTTP/2 and HTTP/3 currently buffer file contents within the response budget.
 
+JSON 序列化支持零拷贝移交池化缓冲：`bh_net::json::Encoded` 通过 `PooledString` 感知的 yyjson 分配器直接写入 `PooledString`（默认全局池），再用 `res.setJsonBody(std::move(encoded))` 无拷贝移入 `Response`（`Response::json(status, value)` 同样走此路径）。响应体之后直接被压缩中间件读取并写入新的 `PooledString`，链路中不再存在临时序列化缓冲与二次拷贝。
+
+JSON encoding supports zero-copy pooled buffers: `bh_net::json::Encoded` writes through a `PooledString`-aware yyjson allocator directly into a `PooledString` (global pool by default), and `res.setJsonBody(std::move(encoded))` adopts it without copying (`Response::json(status, value)` uses the same path). Compression middleware then reads that body and writes the compressed `PooledString` directly, removing the intermediate serialization buffer and extra copy.
+
 响应元数据可用 `res.setContentType("text/plain")`、`res.setCacheControl("no-store")` 和 `res.setCookie(cookie)` 设置。通过 `req.header("cookie")` 读取原始 Cookie 请求头。
 
 Use `res.setContentType("text/plain")`, `res.setCacheControl("no-store")` and `res.setCookie(cookie)` for response metadata. Read the raw Cookie header with `req.header("cookie")`.
@@ -539,7 +543,7 @@ For non-Debug release builds, **LTO (Link-Time Optimization)** and **PGO (Profil
   JOBS=6 EXTRA_CMAKE_ARGS="-DBH_HTTP_ENABLE_WEB_EXT=ON" scripts/build-release-pgo.sh bh-bench framework-test web-ext-bench
   ```
   脚本执行“Release 插桩构建 → 训练运行 → `llvm-profdata merge`（GCC 使用 `.gcda` 目录）→ Release LTO+PGO 构建”，默认训练 `bh-bench` 与 `framework-test`（检测到 `web-ext-bench` 时一并训练），产物默认位于 `build/release-pgo/`，profile 位于 `build/pgo-profile/`。也可使用 CMake preset：`cmake --preset release`（LTO+PGO）或 `cmake --preset release-tuned`（另加 `-march=x86-64-v3`）。
-- **可选项**：`-DBH_HTTP_PGO_PROFILE=<file>` 指定已训练的 profile；`-DBH_HTTP_PGO_GENERATE=ON` 手动构建插桩版本；`-DBH_HTTP_ENABLE_X86_64_V3=ON` 在 x86_64 release 启用 `-march=x86-64-v3`（默认关闭以保持可移植二进制）。
+- **可选项**：`-DBH_HTTP_PGO_PROFILE=<file>` 指定已训练的 profile；`-DBH_HTTP_PGO_GENERATE=ON` 手动构建插桩版本；`-DBH_HTTP_ENABLE_X86_64_V3=ON` 在 x86_64 release 启用 `-march=x86-64-v3`（默认关闭以保持可移植二进制；vcpkg 对应特性为 `tuned`）。启用 `BH_HTTP_ENABLE_WEB_EXT=ON` 时脚本会自动附加 `web-ext-bench` 训练目标，使 PGO 覆盖 gzip 压缩路径；vcpkg 安装默认只开启 LTO，需要 PGO 时请使用 `scripts/build-release-pgo.sh` 产出 tuned 构建。
 - **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；训练 profile 与编译器版本/源码版本绑定，升级编译器或大改源码后请重新运行脚本。profile 内容摘要会写入编译参数并登记 configure 依赖，重新生成 profile 后下一次构建会自动全量重编译，避免 ThinLTO `ProfileSummary` 冲突。
   - Always collect PGO profiles using **production-representative traffic**. PGO profiles are tied to the compiler and source revision; re-run the script after major compiler or source changes.
 

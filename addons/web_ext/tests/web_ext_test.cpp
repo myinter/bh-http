@@ -223,6 +223,32 @@ void testCompression() {
 #endif
     }
 
+    // Zero-copy JSON Response (setJsonBody / Response::json) feeds compression middleware.
+    {
+        bh_http::Router jsonRouter;
+        jsonRouter.use(bh_web_ext::makeCompressionMiddleware(cfg));
+        jsonRouter.get("/json", [](const bh_http::Request&) {
+            std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(
+                yyjson_mut_doc_new(nullptr), &yyjson_mut_doc_free);
+            auto* root = yyjson_mut_obj(doc.get());
+            yyjson_mut_doc_set_root(doc.get(), root);
+            const std::string payload(4096, 'Q');
+            yyjson_mut_obj_add_strn(doc.get(), root, "data", payload.data(), payload.size());
+            return bh_http::Response::json(bh_http::Status::Ok, root);
+        });
+        bh_http::Request jsonReq(bh_http::Method::Get, "/json");
+        jsonReq.setHeader("accept-encoding", "gzip");
+        const auto jsonRes = jsonRouter.dispatchLocal(jsonReq);
+        check(findExtraHeader(jsonRes, "Content-Encoding") == "gzip",
+              "json response compressed");
+        check(jsonRes.body().size() < 8192, "json response compressed size");
+#ifdef BH_WEB_EXT_HAS_ZLIB
+        const auto decompressed = gzipDecompress(jsonRes.body());
+        check(decompressed.find(std::string(4096, 'Q')) != std::string::npos,
+              "json response compressed roundtrip");
+#endif
+    }
+
     // 多线程并发压缩：每个线程独立持有并复用 thread_local compressor，线程退出时
     // 正常释放，输出互不干扰。
     std::atomic<bool> threadOk{true};
