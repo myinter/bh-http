@@ -92,11 +92,34 @@ elseif(BH_HTTP_ENABLE_PGO)
 
   if(_bh_http_pgo_use)
     if(_bh_http_pgo_family STREQUAL "clang")
-      add_compile_options("$<$<NOT:$<CONFIG:Debug>>:-fprofile-use=${_bh_http_pgo_use}>")
+      add_compile_options(
+        "$<$<NOT:$<CONFIG:Debug>>:-fprofile-use=${_bh_http_pgo_use}>"
+        # Stale-profile function hash mismatches are expected after source edits
+        # until the profile is retrained; do not let them fail -Werror builds.
+        "$<$<NOT:$<CONFIG:Debug>>:-Wno-backend-plugin>")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bh_http_pgo_use}")
+      file(SHA256 "${_bh_http_pgo_use}" _bh_pgo_digest_input)
     else()
       add_compile_options(
         "$<$<NOT:$<CONFIG:Debug>>:-fprofile-use=${_bh_http_pgo_use}>"
         "$<$<NOT:$<CONFIG:Debug>>:-fprofile-correction>")
+      file(GLOB_RECURSE _bh_pgo_files "${_bh_http_pgo_use}/*.gcda")
+      list(SORT _bh_pgo_files)
+      set(_bh_pgo_digest_input "")
+      foreach(_bh_pgo_file IN LISTS _bh_pgo_files)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bh_pgo_file}")
+        file(SHA256 "${_bh_pgo_file}" _bh_pgo_file_hash)
+        string(APPEND _bh_pgo_digest_input "${_bh_pgo_file}:${_bh_pgo_file_hash};")
+      endforeach()
+    endif()
+    if(_bh_pgo_digest_input)
+      string(SHA256 _bh_pgo_digest "${_bh_pgo_digest_input}")
+      # The PGO profile is an implicit compiler input. Bake its content digest
+      # into the command line so replacing/regenerating the profile forces every
+      # TU to rebuild; otherwise incremental ThinLTO links stale objects
+      # (compiled with an older profile) with new ones and aborts with
+      # "ProfileSummary: IDs have conflicting values".
+      add_compile_options("$<$<NOT:$<CONFIG:Debug>>:-DBH_HTTP_PGO_DIGEST=${_bh_pgo_digest}>")
     endif()
     message(STATUS "bh-http: PGO enabled (${_bh_http_pgo_use})")
   else()

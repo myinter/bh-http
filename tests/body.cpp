@@ -127,11 +127,35 @@ void testBorrowedBodyDetach() {
     verifyBody(req.body(), materialized.size()); // detached copy remains intact
 }
 
+
+void testPipelinedZeroCopyBody() {
+    const std::string payload = makePayload(5000);
+    const std::string next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    std::string wire =
+        "POST /pipelined HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5000\r\n\r\n";
+    wire += payload;
+    wire += next;
+
+    HttpParser parser;
+    trantor::MsgBuffer buffer;
+    buffer.append(wire.data(), wire.size());
+    ParsedRequest first;
+    check(parser.parseOne(buffer, first) == ParseStatus::Complete);
+    check(first.request.body() == std::string_view(payload));
+    // The trailing next request is preserved in the (fresh) connection buffer.
+    check(buffer.readableBytes() == next.size());
+    ParsedRequest second;
+    check(parser.parseOne(buffer, second) == ParseStatus::Complete);
+    check(second.request.method() == Method::Get && second.request.path() == "/next");
+    verifyBody(first.request.body(), payload.size());
+}
+
 }  // namespace
 
 int main() {
     testZeroCopyBodyLifetimeAndReuse();
     testChunkedBodyUnaffected();
+    testPipelinedZeroCopyBody();
     testBorrowedBodyDetach();
     std::cout << "http body parser tests passed\n";
     return 0;

@@ -72,6 +72,8 @@ struct ServerConfig {
     std::string allowedOrigin;
     std::string tlsCertPath;
     std::string tlsKeyPath;
+    bool tlsEnableKtls = true;            // Linux kTLS offload when the kernel/cipher supports it
+    bool tlsEnableSessionTickets = true;  // Stateless server session tickets (static certificate path)
     std::size_t maxPipelineDepth = 32;
     std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;
     bool enableHttp2 = false;
@@ -87,6 +89,13 @@ struct ServerConfig {
     std::size_t maxQuicStreamsPerConnection = 128;
     std::size_t maxQuicMemoryBytes = 256 * 1024 * 1024;
     bool forceHeaderMap = false;
+    // Thread scheduling applied after CPU pinning: nice 0 leaves it unchanged.
+    // WorkerSchedPolicy::Batch/Idle map to Linux SCHED_BATCH/SCHED_IDLE.
+    int workerNice = 0;
+    int ioNice = 0;
+    bh_net::WorkerSchedPolicy workerSchedPolicy = bh_net::WorkerSchedPolicy::Inherit;
+    // Runs on every Worker thread after pinning/nice/policy and before its loop starts.
+    bh_net::WorkerStartCallback workerStartHook;
     // Every pinned role must select an allowed CPU. Negative IDs fail startup.
     ThreadAffinitySelector threadAffinitySelector;
     DispatchLocality dispatchLocality = DispatchLocality::ClusterStrict;

@@ -722,6 +722,8 @@ struct Server::Impl {
     unsigned bindIo(trantor::EventLoop* loop, ThreadRole role, unsigned index,
                     unsigned count, bool pinned) {
         return onLoop(loop, [&] {
+            if (!bh_net::setCurrentThreadNice(owner->config_.ioNice))
+                throw std::runtime_error("Failed to apply I/O thread nice value");
             if (!affinity) return 0u;
             const auto& cpus = bh_net::availableCpus();
             const auto name = std::string(bh_net::threadRoleName(role)) + "#" + std::to_string(index);
@@ -941,8 +943,10 @@ struct Server::Impl {
                 srv->kickoffIdleConnections(config.idleTimeoutSeconds);
             if (!spec.tlsCertPath.empty() && !spec.tlsKeyPath.empty()) {
                 auto policy = trantor::TLSPolicy::defaultServerPolicy(spec.tlsCertPath, spec.tlsKeyPath);
-                policy->setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
-                                                          : std::vector<std::string>{"http/1.1"});
+                policy->setEnableKtls(config.tlsEnableKtls)
+                    .setEnableSessionTickets(config.tlsEnableSessionTickets)
+                    .setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
+                                                       : std::vector<std::string>{"http/1.1"});
                 srv->enableSSL(std::move(policy));
             }
             srv->setConnectionCallback(onConnection);
@@ -1237,6 +1241,10 @@ void Server::onShutdown(std::function<void()> callback) {
 void Server::prepareRuntime() {
     if (impl_->runtimeReady) return;
     if (impl_->stopped) throw std::logic_error("Server stopped");
+    if (!bh_net::isValidNiceValue(config_.workerNice) ||
+        !bh_net::isValidNiceValue(config_.ioNice)) {
+        throw std::invalid_argument("Thread nice values must be in [-20, 19]");
+    }
     bh_net::CoroutinePool::configureHugePages(config_.hugePages);
     if (!impl_->mainCoroutineLoop) {
         impl_->mainCoroutineLoop = std::make_unique<IoCoroutineLoop>(impl_->mainLoop);
@@ -1285,7 +1293,8 @@ void Server::prepareRuntime() {
     auto makePool = [&](ThreadRole role, unsigned count, std::size_t capacity) {
         return std::make_unique<bh_net::CoroutinePool>(count, std::max<std::size_t>(1, capacity),
             pinned, 0, impl_->affinity, role, config_.dispatchLocality, config_.workerDispatchSelector,
-            0, config_.workerIdleSpinCount);
+            0, config_.workerIdleSpinCount, config_.workerNice, config_.workerSchedPolicy,
+            config_.workerStartHook);
     };
     impl_->pool = makePool(ThreadRole::Worker, workers, config_.coroutinesPerWorker);
     auto dedicated = [&](ThreadRole role, const RolePoolConfig& cfg) {

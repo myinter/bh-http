@@ -352,13 +352,6 @@ struct SSLContext
         if (ctx_ == nullptr)
             throw std::runtime_error("Failed to create SSL context");
 
-#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
-        // kTLS: let OpenSSL offload record encryption/decryption to the Linux
-        // kernel when the cipher and kernel support it; otherwise it silently
-        // falls back to userspace TLS.
-        SSL_CTX_set_options(ctx_.get(), SSL_OP_ENABLE_KTLS);
-#endif
-
         // Establish Trantor's defaults first. Explicit SSL configuration
         // commands below are the final override.
         if (SSL_CTX_set_cipher_list(ctx_.get(),
@@ -1495,6 +1488,16 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
     auto ctx = make_segmented_shared<SSLContext>(policy.getUseOldTLS(),
                                             policy.getConfCmds(),
                                             isServer);
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
+    if (policy.getEnableKtls()) {
+        // kTLS: let OpenSSL offload record encryption/decryption to the Linux
+        // kernel when the cipher and kernel support it; otherwise it silently
+        // falls back to userspace TLS.
+        SSL_CTX_set_options(ctx->ctx(), SSL_OP_ENABLE_KTLS);
+    }
+#else
+    (void)policy.getEnableKtls();
+#endif
     // Everything used by a connection is captured in the shared context.
     // TcpServer snapshots this context in enableSSL(), just like Botan does.
     ctx->certificateProvider = policy.getServerCertificateProvider();
@@ -1652,7 +1655,7 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
         SSL_CTX_set_session_cache_mode(ctx->ctx(), SSL_SESS_CACHE_OFF);
 #endif
     }
-    else if (!ctx->certificateProvider)
+    else if (!ctx->certificateProvider && policy.getEnableSessionTickets())
     {
         // Stateless server-side session tickets only: tickets are issued and
         // resumed without keeping per-connection sessions in the internal
@@ -1664,6 +1667,11 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
         SSL_CTX_set_num_tickets(ctx->ctx(), 2);
 #endif
+    }
+    else if (isServer && !policy.getEnableSessionTickets() && !ctx->certificateProvider)
+    {
+        SSL_CTX_set_session_cache_mode(ctx->ctx(), SSL_SESS_CACHE_OFF);
+        SSL_CTX_set_options(ctx->ctx(), SSL_OP_NO_TICKET);
     }
 
     return ctx;

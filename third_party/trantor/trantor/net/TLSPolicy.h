@@ -208,9 +208,27 @@ struct TRANTOR_EXPORT TLSPolicy final
     {
         return caPath_;
     }
+    TLSPolicy &setEnableKtls(bool enable)
+    {
+        enableKtls_ = enable;
+        return *this;
+    }
+    TLSPolicy &setEnableSessionTickets(bool enable)
+    {
+        enableSessionTickets_ = enable;
+        return *this;
+    }
     bool getUseOldTLS() const
     {
         return useOldTLS_;
+    }
+    bool getEnableKtls() const
+    {
+        return enableKtls_;
+    }
+    bool getEnableSessionTickets() const
+    {
+        return enableSessionTickets_;
     }
     bool getValidate() const
     {
@@ -286,6 +304,8 @@ struct TRANTOR_EXPORT TLSPolicy final
     std::string caPath_ = "";
     std::vector<std::string> alpnProtocols_ = {};
     bool useOldTLS_ = false;  // turn into specific version
+    bool enableKtls_ = true;
+    bool enableSessionTickets_ = true;
     bool validate_ = true;
     bool allowBrokenChain_ = false;
     bool useSystemCertStore_ = true;

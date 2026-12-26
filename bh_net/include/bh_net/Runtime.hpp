@@ -34,6 +34,9 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/resource.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/resource.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #endif
@@ -77,6 +80,66 @@ inline const char* threadRoleName(ThreadRole role) noexcept {
         case ThreadRole::BlockingIo: return "BlockingIo";
     }
     return "Worker";
+}
+
+// Per-thread scheduling policy applied after CPU pinning for worker threads.
+// Inherit leaves the OS default untouched; Batch/Idle map to Linux SCHED_BATCH/SCHED_IDLE.
+enum class WorkerSchedPolicy : std::uint8_t {
+    Inherit = 0,
+    Other,
+    Batch,
+    Idle
+};
+
+struct WorkerStartInfo {
+    ThreadRole role = ThreadRole::Worker;
+    unsigned roleIndex = 0;
+    unsigned roleTotal = 1;
+    int cpuId = -1;
+};
+
+using WorkerStartCallback = std::function<void(const WorkerStartInfo&)>;
+
+inline bool isValidNiceValue(int niceValue) noexcept {
+    return niceValue >= -20 && niceValue <= 19;
+}
+
+// Apply a nice value to the calling thread (Linux/BSD/macOS) or map it onto
+// Windows thread priority. Must be called on the target thread after pinning.
+inline bool setCurrentThreadNice(int niceValue) noexcept {
+    if (niceValue == 0) return true;
+    if (!isValidNiceValue(niceValue)) return false;
+#if defined(_WIN32)
+    int pri = THREAD_PRIORITY_NORMAL;
+    if (niceValue <= -10) pri = THREAD_PRIORITY_HIGHEST;
+    else if (niceValue < 0) pri = THREAD_PRIORITY_ABOVE_NORMAL;
+    else if (niceValue >= 10) pri = THREAD_PRIORITY_LOWEST;
+    else pri = THREAD_PRIORITY_BELOW_NORMAL;
+    return SetThreadPriority(GetCurrentThread(), pri) != 0;
+#elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    return ::setpriority(PRIO_PROCESS, 0, niceValue) == 0;
+#else
+    return false;
+#endif
+}
+
+// Apply a scheduling policy to the calling thread. Only Linux implements
+// Batch/Idle; other platforms accept Inherit/Other as no-ops.
+inline bool applyCurrentThreadSchedPolicy(WorkerSchedPolicy policy) noexcept {
+    if (policy == WorkerSchedPolicy::Inherit) return true;
+#if defined(__linux__)
+    sched_param param{};
+    int linuxPolicy = SCHED_OTHER;
+    switch (policy) {
+        case WorkerSchedPolicy::Other: linuxPolicy = SCHED_OTHER; break;
+        case WorkerSchedPolicy::Batch: linuxPolicy = SCHED_BATCH; break;
+        case WorkerSchedPolicy::Idle: linuxPolicy = SCHED_IDLE; break;
+        default: return false;
+    }
+    return ::sched_setscheduler(0, linuxPolicy, &param) == 0;
+#else
+    return policy == WorkerSchedPolicy::Other;
+#endif
 }
 
 // Server dispatch is always cluster-local, including sharded and retry paths.
@@ -460,9 +523,20 @@ public:
               unsigned roleIndex = 0, unsigned roleTotal = 1, unsigned totalCpus = 1,
               ThreadRole role = ThreadRole::Worker,
               unsigned workerCoresPerIo = 0,
-              unsigned idleSpinCount = kDefaultIdleSpinCount)
+              unsigned idleSpinCount = kDefaultIdleSpinCount,
+              int niceValue = 0,
+              WorkerSchedPolicy schedPolicy = WorkerSchedPolicy::Inherit,
+              WorkerStartCallback startHook = nullptr)
         : maxPending_(maxPending),
-          idleSpinCount_(idleSpinCount) {
+          idleSpinCount_(idleSpinCount),
+          niceValue_(niceValue),
+          schedPolicy_(schedPolicy),
+          startHook_(std::move(startHook)),
+          role_(role),
+          roleIndex_(roleIndex),
+          roleTotal_(roleTotal) {
+        if (!isValidNiceValue(niceValue_))
+            throw std::invalid_argument("Thread nice value must be in [-20, 19]");
         ringCapacity_ = nextRingCapacity(maxPending);
         ringMask_ = ringCapacity_ - 1;
         ring_ = std::make_unique<RingSlot[]>(ringCapacity_);
@@ -490,6 +564,13 @@ public:
         worker_ = std::thread([this, signal = std::move(ready)]() mutable {
             try {
                 if (boundCpu_ >= 0) pinCurrentThread(boundCpu_);
+                if (!applyCurrentThreadSchedPolicy(schedPolicy_))
+                    throw std::runtime_error("Failed to apply worker scheduling policy");
+                if (!setCurrentThreadNice(niceValue_))
+                    throw std::runtime_error("Failed to apply worker nice value");
+                if (startHook_) {
+                    startHook_(WorkerStartInfo{role_, roleIndex_, roleTotal_, boundCpu_});
+                }
             } catch (...) {
                 signal.set_exception(std::current_exception());
                 return;
@@ -900,6 +981,12 @@ private:
     unsigned boundClusterId_ = 0;
     unsigned boundNumaNode_ = 0;
     bool boundIsHyperThread_ = false;
+    int niceValue_ = 0;
+    WorkerSchedPolicy schedPolicy_ = WorkerSchedPolicy::Inherit;
+    WorkerStartCallback startHook_;
+    ThreadRole role_ = ThreadRole::Worker;
+    unsigned roleIndex_ = 0;
+    unsigned roleTotal_ = 1;
     inline static thread_local EventLoop* current_ = nullptr;
     std::thread worker_;
 };
@@ -964,7 +1051,10 @@ public:
                   DispatchLocality locality = DispatchLocality::ClusterStrict,
                   WorkerDispatchSelector dispatchSelector = nullptr,
                   unsigned workerCoresPerIo = 0,
-                  unsigned idleSpinCount = EventLoop::kDefaultIdleSpinCount)
+                  unsigned idleSpinCount = EventLoop::kDefaultIdleSpinCount,
+                  int niceValue = 0,
+                  WorkerSchedPolicy schedPolicy = WorkerSchedPolicy::Inherit,
+                  WorkerStartCallback startHook = nullptr)
         : pinned_(pinToCpu),
           dispatchSelector_(std::move(dispatchSelector)) {
         setDispatchLocality(locality);
@@ -975,7 +1065,8 @@ public:
         for (unsigned index = 0; index < count; ++index) {
             const unsigned cpu = availableCpus()[(firstCpu + index) % cpus].index;
             loops_.push_back(std::make_unique<EventLoop>(
-                cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo, idleSpinCount));
+                cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo,
+                idleSpinCount, niceValue, schedPolicy, startHook));
             const auto& loop = *loops_.back();
             const WorkerLoopTopology topo{
                 index, loop.boundCpu(), loop.boundClusterId(), loop.boundNumaNode(), loop.boundIsHyperThread()};

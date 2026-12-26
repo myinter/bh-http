@@ -307,12 +307,14 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (buffer.readableBytes() < contentLength_) {
                 return ParseStatus::NeedMore;
             }
-            // Zero-copy body handoff: when the body occupies the whole buffer (no
-            // pipelined bytes follow), move the MsgBuffer storage into a shared
+            // Zero-copy body handoff: move the MsgBuffer storage into a shared
             // owner referenced by the Request instead of copying the body bytes.
+            // Pipelined trailing bytes stay in the connection buffer; when they
+            // are smaller than the body we only copy those trailing bytes.
             static constexpr std::size_t kZeroCopyBodyMinBytes = 4 * 1024;
-            if (contentLength_ >= kZeroCopyBodyMinBytes &&
-                buffer.readableBytes() == contentLength_) {
+            const std::size_t readable = buffer.readableBytes();
+            const std::size_t trailing = readable - contentLength_;
+            if (contentLength_ >= kZeroCopyBodyMinBytes && trailing <= contentLength_) {
                 auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
                 // 先在移交 owner 之前取出视图：函数实参求值顺序未指定，
                 // 若在同一个调用里同时 `owner->peek()` 与 `std::move(owner)`，
@@ -321,9 +323,12 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 // order is unspecified, and moving `owner` into the parameter
                 // first would leave `owner->peek()` dereferencing null.
                 const std::string_view bodyView(owner->peek(), contentLength_);
+                if (trailing > 0) {
+                    // The moved-from MsgBuffer is empty; append allocates fresh
+                    // storage and copies only the following pipelined bytes.
+                    buffer.append(owner->peek() + contentLength_, trailing);
+                }
                 current_.borrowBody(bodyView, std::move(owner));
-                // The moved-from MsgBuffer is already empty with its initial capacity
-                // preserved; the next read lazily reallocates its storage.
             } else {
                 current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
                 buffer.retrieve(contentLength_);

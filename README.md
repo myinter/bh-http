@@ -207,7 +207,7 @@ Call `server.quicStats()` for connection, handshake, memory and rejection counte
 
 **Concurrency, timers and shutdown**
 
-`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。
+`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。`workerNice` / `ioNice` 在绑核后通过 `setpriority` 调整 Worker/I/O 线程优先级（0 不改动），`workerSchedPolicy` 支持 `Inherit/Other/Batch/Idle`（Linux 映射 `SCHED_OTHER/SCHED_BATCH/SCHED_IDLE`），`workerStartHook` 在每个 Worker 线程完成绑核与调度设置后、进入事件循环前回调 `WorkerStartInfo{role, roleIndex, roleTotal, cpuId}`。TLS 可通过 `tlsEnableKtls`（Linux kTLS，默认开启）与 `tlsEnableSessionTickets`（静态证书服务端无状态会话票据，默认开启）单独控制。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。
 
 Use `ioThreads` for network threads, `workers` for application threads and `coroutinesPerWorker` for per-worker concurrency. Limit request bodies and queued bytes per connection with `maxBodyBytes` and `maxQueuedResponseBytes`. Most routes default to `Dispatch::Worker`. Keep `Dispatch::Inline` handlers, socket callbacks and timers nonblocking. Async routes (`getAsync`, `postAsync`, ...) accept `Dispatch::Inline` as an optional argument to run the coroutine on the owning I/O loop: `co_await bh_net::sleepFor(duration)` uses a per-I/O-loop coroutine timer heap backed by a single trantor timer, and `co_await offload(...)` / async client continuations post back to the same I/O thread. The default remains the Worker pool.
 
@@ -536,11 +536,11 @@ For non-Debug release builds, **LTO (Link-Time Optimization)** and **PGO (Profil
 - **完整 PGO+LTO 发布构建**：直接使用仓库脚本（默认训练负载为 `bh-bench`，可追加 CMake 目标）：
   ```bash
   scripts/build-release-pgo.sh              # 输出 build/release-pgo/
-  JOBS=6 EXTRA_CMAKE_ARGS="-DBH_HTTP_ENABLE_WEB_EXT=ON" scripts/build-release-pgo.sh bh-bench
+  JOBS=6 EXTRA_CMAKE_ARGS="-DBH_HTTP_ENABLE_WEB_EXT=ON" scripts/build-release-pgo.sh bh-bench framework-test web-ext-bench
   ```
-  脚本执行“Release 插桩构建 → 训练运行 → `llvm-profdata merge`（GCC 使用 `.gcda` 目录）→ Release LTO+PGO 构建”，产物默认位于 `build/release-pgo/`，profile 位于 `build/pgo-profile/`。
+  脚本执行“Release 插桩构建 → 训练运行 → `llvm-profdata merge`（GCC 使用 `.gcda` 目录）→ Release LTO+PGO 构建”，默认训练 `bh-bench` 与 `framework-test`（检测到 `web-ext-bench` 时一并训练），产物默认位于 `build/release-pgo/`，profile 位于 `build/pgo-profile/`。也可使用 CMake preset：`cmake --preset release`（LTO+PGO）或 `cmake --preset release-tuned`（另加 `-march=x86-64-v3`）。
 - **可选项**：`-DBH_HTTP_PGO_PROFILE=<file>` 指定已训练的 profile；`-DBH_HTTP_PGO_GENERATE=ON` 手动构建插桩版本；`-DBH_HTTP_ENABLE_X86_64_V3=ON` 在 x86_64 release 启用 `-march=x86-64-v3`（默认关闭以保持可移植二进制）。
-- **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；训练 profile 与编译器版本/源码版本绑定，升级编译器或大改源码后请重新运行脚本。
+- **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；训练 profile 与编译器版本/源码版本绑定，升级编译器或大改源码后请重新运行脚本。profile 内容摘要会写入编译参数并登记 configure 依赖，重新生成 profile 后下一次构建会自动全量重编译，避免 ThinLTO `ProfileSummary` 冲突。
   - Always collect PGO profiles using **production-representative traffic**. PGO profiles are tied to the compiler and source revision; re-run the script after major compiler or source changes.
 
 ---
