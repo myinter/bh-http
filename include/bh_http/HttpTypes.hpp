@@ -518,6 +518,121 @@ private:
     }
 };
 
+// Small inline string used by Response: values <= 64 bytes stay in the
+// Response object itself (no global BlockMemPool allocation per request);
+// longer values fall back to a PooledString.
+class InlineString64 {
+public:
+    static constexpr std::size_t kCapacity = 64;
+
+    InlineString64() noexcept { storage_.buf[0] = '\0'; }
+
+    InlineString64(const InlineString64& other) { assign(other.view()); }
+
+    InlineString64(InlineString64&& other) noexcept {
+        moveFrom(std::move(other));
+    }
+
+    InlineString64& operator=(const InlineString64& other) {
+        if (this != &other) assign(other.view());
+        return *this;
+    }
+
+    InlineString64& operator=(InlineString64&& other) noexcept {
+        if (this != &other) {
+            clear();
+            moveFrom(std::move(other));
+        }
+        return *this;
+    }
+
+    ~InlineString64() { releaseHeap(); }
+
+    void assign(std::string_view text) {
+        if (text.size() <= kCapacity) {
+            releaseHeap();
+            len_ = static_cast<std::uint8_t>(text.size());
+            if (!text.empty()) std::memcpy(storage_.buf, text.data(), len_);
+            storage_.buf[len_] = '\0';
+        } else {
+            if (usingHeap_) {
+                storage_.heap = text;
+            } else {
+                new (&storage_.heap) PooledString(text, BlockMemPool::global());
+                usingHeap_ = true;
+            }
+            len_ = 0;
+        }
+    }
+
+    void clear() noexcept {
+        if (usingHeap_) {
+            storage_.heap.~PooledString();
+            usingHeap_ = false;
+        }
+        len_ = 0;
+        storage_.buf[0] = '\0';
+    }
+
+    std::string_view view() const noexcept {
+        return usingHeap_ ? storage_.heap.view()
+                          : std::string_view(storage_.buf, static_cast<std::size_t>(len_));
+    }
+
+    void takePooled(PooledString&& value) {
+        if (value.size() <= kCapacity) {
+            assign(value.view());
+            return;
+        }
+        clear();
+        new (&storage_.heap) PooledString(std::move(value));
+        usingHeap_ = true;
+    }
+
+    PooledString& materialize() {
+        if (!usingHeap_) {
+            PooledString temp(view(), BlockMemPool::global());
+            new (&storage_.heap) PooledString(std::move(temp));
+            usingHeap_ = true;
+            len_ = 0;
+        }
+        return storage_.heap;
+    }
+
+private:
+    void releaseHeap() noexcept {
+        if (usingHeap_) {
+            storage_.heap.~PooledString();
+            usingHeap_ = false;
+        }
+    }
+
+    void moveFrom(InlineString64&& other) noexcept {
+        if (other.usingHeap_) {
+            new (&storage_.heap) PooledString(std::move(other.storage_.heap));
+            usingHeap_ = true;
+            other.usingHeap_ = false;
+            other.len_ = 0;
+            other.storage_.buf[0] = '\0';
+        } else {
+            len_ = other.len_;
+            std::memcpy(storage_.buf, other.storage_.buf, static_cast<std::size_t>(len_) + 1);
+            usingHeap_ = false;
+            other.len_ = 0;
+            other.storage_.buf[0] = '\0';
+        }
+    }
+
+    union Storage {
+        Storage() noexcept {}
+        ~Storage() noexcept {}
+        char buf[kCapacity + 1];
+        PooledString heap;
+    } storage_;
+    std::uint8_t len_ = 0;
+    bool usingHeap_ = false;
+};
+
 class Response {
 public:
     explicit Response(Status status = Status::Ok) : status_(status) {}
@@ -527,7 +642,7 @@ public:
 
     void setContentType(std::string_view type) {
         defaultContentType_ = false;
-        contentType_ = type;
+        contentType_.assign(type);
     }
     std::string_view contentType() const noexcept {
         return defaultContentType_ ? std::string_view("application/octet-stream") : contentType_.view();
@@ -555,11 +670,11 @@ public:
 
     void setBody(std::string_view text) {
         sharedBody_.reset();
-        body_ = text;
+        body_.assign(text);
     }
     void setPooledBody(PooledString&& body) {
         sharedBody_.reset();
-        body_ = std::move(body);
+        body_.takePooled(std::move(body));
     }
     void setSharedBody(std::shared_ptr<const PooledString> body) {
         body_.clear();
@@ -574,7 +689,7 @@ public:
     std::string_view body() const noexcept {
         return sharedBody_ ? sharedBody_->view() : body_.view();
     }
-    PooledString& mutableBody() noexcept { return body_; }
+    PooledString& mutableBody() noexcept { return body_.materialize(); }
     const std::shared_ptr<const PooledString>& sharedBody() const noexcept { return sharedBody_; }
     std::string_view filePath() const noexcept { return filePath_.view(); }
     std::size_t fileOffset() const noexcept { return fileOffset_; }
@@ -599,12 +714,12 @@ public:
 
 private:
     Status status_;
-    PooledString body_{BlockMemPool::global()};
+    InlineString64 body_;
     std::shared_ptr<const PooledString> sharedBody_;
     PooledString filePath_{BlockMemPool::global()};
     std::size_t fileOffset_ = 0;
     std::size_t fileSize_ = 0;
-    PooledString contentType_{BlockMemPool::global()};
+    InlineString64 contentType_;
     PooledString cacheControl_{BlockMemPool::global()};
     bool defaultContentType_ = true;
     bool defaultCacheControl_ = true;

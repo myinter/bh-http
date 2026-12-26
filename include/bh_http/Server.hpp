@@ -18,6 +18,8 @@
 
 namespace bh_http {
 
+using bh_net::sleepFor;
+
 using CPUCoreType = multi_platforms::CPUCoreType;
 using CPUCoreInfo = multi_platforms::CPUCoreInfo;
 using ThreadRole = bh_net::ThreadRole;
@@ -27,6 +29,16 @@ using DispatchLocality = bh_net::DispatchLocality;
 using WorkerLoopTopology = bh_net::WorkerLoopTopology;
 using WorkerDispatchSelector = bh_net::WorkerDispatchSelector;
 using TopologyThreadPlan = bh_net::TopologyThreadPlan;
+
+// Additional HTTP/HTTPS listener sharing the same Server runtime/thread pools.
+// 同一 Server 上追加的 HTTP/HTTPS 监听配置，复用 I/O/Worker/BlockingIo 线程池。
+struct HttpListenerConfig {
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 0;
+    std::string tlsCertPath;
+    std::string tlsKeyPath;
+    bool enableHttp2 = false;
+};
 
 // Per-role CoroutinePool sizing: threads=0 falls back to the general workers pool.
 // 按协议角色独立配置的协程工作池：threads=0 时回退复用通用 workers 池；默认每线程 4 个协程。
@@ -43,6 +55,7 @@ struct ServerConfig {
     unsigned blockingIoThreads = 0; // 0 -> auto-sized dedicated BlockingIo threads (scales with workers)
     unsigned workerCoresPerIoThread = 0; // 0 -> default 6-8 worker physical cores per I/O thread
     std::size_t coroutinesPerWorker = 4;  // Default 4 coroutines per worker thread | 默认每线程 4 个协程
+    unsigned workerIdleSpinCount = bh_net::EventLoop::kDefaultIdleSpinCount; // Idle spin iterations before parking (0 disables) | 空闲自旋次数，0 表示直接休眠
     RolePoolConfig httpPool;      // Dedicated HTTP/1.1+2+3 worker pool | HTTP 专用工作池
     RolePoolConfig wsPool;        // Dedicated WebSocket worker pool    | WebSocket 专用工作池
     RolePoolConfig tcpPool;       // Dedicated Raw TCP worker pool      | Raw TCP 专用工作池
@@ -151,6 +164,16 @@ public:
     // Timers hosted on the main EventLoop.
     void scheduleAfter(double delaySeconds, std::function<void()> task);
     void scheduleEvery(double intervalSeconds, std::function<void()> task);
+
+    // Additional HTTP/HTTPS listeners on the same Server. May be called before
+    // start()/run() or after start(); returns the bound port (handles port 0).
+    // 同一 Server 多监听端口：在共享运行时线程池上启动额外 HTTP/TLS 监听。
+    std::uint16_t listen(const HttpListenerConfig& listener);
+
+    // Stop accepting new connections on a listener identified by its bound port.
+    // Existing accepted connections continue to be served until they close.
+    // 取消指定端口的侦听（关闭 acceptor）；已建立的连接继续服务直到关闭。
+    bool stopListener(std::uint16_t port);
 
     // Lifecycle
     void onShutdown(std::function<void()> callback);

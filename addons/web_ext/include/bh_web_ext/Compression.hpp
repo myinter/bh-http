@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bh_http/Router.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #include <cstddef>
 #include <string>
@@ -24,6 +25,11 @@ bool isCompressibleContentType(std::string_view contentType) noexcept;
 
 // Compress input bytes using RFC 1952 gzip format. Returns empty string on failure or no zlib.
 std::string gzipCompress(std::string_view input, int level = 5);
+
+// Compress directly into a PooledString (reusable z_stream per thread, no
+// intermediate std::string copy). Returns false on failure or when zlib is
+// unavailable. On success `out` can be moved into Response zero-copy.
+bool gzipCompressInto(std::string_view input, PooledString& out, int level = 5);
 
 // Middleware: transparently gzip-compresses eligible responses when client sends Accept-Encoding: gzip.
 // Note: run on Dispatch::Worker for heavy payloads to avoid blocking I/O threads.

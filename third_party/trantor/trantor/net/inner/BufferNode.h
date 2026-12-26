@@ -80,6 +80,12 @@ class BufferNode : public NonCopyable
                                              std::shared_ptr<const void> bodyOwner,
                                              std::string_view body);
 
+    // Inline small-body node: header + <=64B body live in the pooled node itself,
+    // avoiding a separate PooledString/heap allocation per small response.
+    static constexpr std::size_t kInlineBodyCapacity = 64;
+    static BufferNodePtr newInlineBufferNode(std::shared_ptr<MsgBuffer> header,
+                                             std::string_view body);
+
     static BufferNodePtr newStreamBufferNode(StreamCallback &&cb);
 #ifdef _WIN32
     static BufferNodePtr newFileBufferNode(const wchar_t *fileName,

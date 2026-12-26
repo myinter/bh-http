@@ -72,6 +72,14 @@ class TRANTOR_EXPORT TcpConnection
         send(body.data(), body.size());
     }
 
+    // Header + small inline body (<=64B) without an owning body allocation.
+    virtual void sendBuffers(std::shared_ptr<MsgBuffer> header,
+                             std::string_view inlineBody)
+    {
+        send(header);
+        send(inlineBody.data(), inlineBody.size());
+    }
+
     /**
      * @brief Send a file to the peer.
      *

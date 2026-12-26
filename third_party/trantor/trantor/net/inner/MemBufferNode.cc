@@ -1,4 +1,6 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <array>
+#include <cstring>
 #include <trantor/net/inner/BufferNode.h>
 namespace trantor
 {
@@ -79,6 +81,62 @@ BufferNodePtr BufferNode::newSharedBufferNode(std::shared_ptr<MsgBuffer> header,
 {
     return make_segmented_shared<SharedBufferNode>(
         std::move(header), std::move(bodyOwner), body);
+}
+
+class InlineBufferNode : public BufferNode
+{
+  public:
+    InlineBufferNode(std::shared_ptr<MsgBuffer> header, std::string_view body)
+        : header_(std::move(header)), bodySize_(body.size())
+    {
+        if (bodySize_ > kInlineBodyCapacity) bodySize_ = kInlineBodyCapacity;
+        if (bodySize_ != 0) std::memcpy(body_.data(), body.data(), bodySize_);
+    }
+
+    void getData(const char *&data, size_t &len) override
+    {
+        if (header_->readableBytes() != 0) {
+            data = header_->peek();
+            len = header_->readableBytes();
+        } else {
+            data = body_.data() + bodyOffset_;
+            len = bodySize_ - bodyOffset_;
+        }
+    }
+
+    std::string_view nextData() const override
+    {
+        return header_->readableBytes() != 0
+                   ? std::string_view(body_.data() + bodyOffset_, bodySize_ - bodyOffset_)
+                   : std::string_view{};
+    }
+
+    void retrieve(size_t len) override
+    {
+        const auto headerBytes = std::min(len, header_->readableBytes());
+        header_->retrieve(headerBytes);
+        const auto bodyBytes = len - headerBytes;
+        bodyOffset_ += std::min(bodyBytes, bodySize_ - bodyOffset_);
+    }
+
+    long long remainingBytes() const override
+    {
+        return static_cast<long long>(header_->readableBytes() + (bodySize_ - bodyOffset_));
+    }
+
+  private:
+    std::shared_ptr<MsgBuffer> header_;
+    std::array<char, kInlineBodyCapacity> body_{};
+    size_t bodySize_ = 0;
+    size_t bodyOffset_ = 0;
+};
+
+BufferNodePtr BufferNode::newInlineBufferNode(std::shared_ptr<MsgBuffer> header,
+                                              std::string_view body)
+{
+    if (body.size() > kInlineBodyCapacity) return {};
+    return make_segmented_shared<InlineBufferNode>(
+        std::move(header), body);
 }
 
 BufferNodePtr BufferNode::newMemBufferNode()

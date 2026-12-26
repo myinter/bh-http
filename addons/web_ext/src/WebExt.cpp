@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -612,23 +613,55 @@ bool isCompressibleContentType(std::string_view contentType) noexcept {
            iequals(mime, "image/svg+xml");
 }
 
+#ifdef BH_WEB_EXT_HAS_ZLIB
+namespace {
+// Per-thread zlib stream: deflateInit2/deflateEnd happens once per thread
+// (unless the level changes); each request only calls deflateReset.
+struct GzipThreadStream {
+    z_stream zs{};
+    bool initialized = false;
+    int level = 0;
+
+    ~GzipThreadStream() {
+        if (initialized) deflateEnd(&zs);
+    }
+
+    bool prepare(int effectiveLevel) {
+        if (initialized && level == effectiveLevel) {
+            return deflateReset(&zs) == Z_OK;
+        }
+        if (initialized) {
+            deflateEnd(&zs);
+            initialized = false;
+        }
+        zs = z_stream{};
+        if (deflateInit2(&zs, effectiveLevel, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            return false;
+        }
+        initialized = true;
+        level = effectiveLevel;
+        return true;
+    }
+};
+}  // namespace
+#endif
+
 std::string gzipCompress(std::string_view input, int level) {
 #ifdef BH_WEB_EXT_HAS_ZLIB
-    if (input.empty()) return {};
+    if (input.empty() || input.size() > std::numeric_limits<uInt>::max()) return {};
     const int effectiveLevel = std::clamp(level, 1, 9);
-    z_stream zs{};
-    if (deflateInit2(&zs, effectiveLevel, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        return {};
-    }
+    thread_local GzipThreadStream state;
+    if (!state.prepare(effectiveLevel)) return {};
+    const uLong bound = deflateBound(&state.zs, static_cast<uLong>(input.size()));
+    if (bound > std::numeric_limits<uInt>::max()) return {};
     std::string out;
-    out.resize(deflateBound(&zs, static_cast<uLong>(input.size())));
-    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    zs.avail_in = static_cast<uInt>(input.size());
-    zs.next_out = reinterpret_cast<Bytef*>(out.data());
-    zs.avail_out = static_cast<uInt>(out.size());
-    const int rc = deflate(&zs, Z_FINISH);
-    const std::size_t outBytes = zs.total_out;
-    deflateEnd(&zs);
+    out.resize(static_cast<std::size_t>(bound));
+    state.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    state.zs.avail_in = static_cast<uInt>(input.size());
+    state.zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    state.zs.avail_out = static_cast<uInt>(bound);
+    const int rc = deflate(&state.zs, Z_FINISH);
+    const std::size_t outBytes = state.zs.total_out;
     if (rc != Z_STREAM_END) return {};
     out.resize(outBytes);
     return out;
@@ -636,6 +669,36 @@ std::string gzipCompress(std::string_view input, int level) {
     (void)input;
     (void)level;
     return {};
+#endif
+}
+
+bool gzipCompressInto(std::string_view input, PooledString& out, int level) {
+#ifdef BH_WEB_EXT_HAS_ZLIB
+    out.clear();
+    if (input.empty() || input.size() > std::numeric_limits<uInt>::max()) return false;
+    const int effectiveLevel = std::clamp(level, 1, 9);
+    thread_local GzipThreadStream state;
+    if (!state.prepare(effectiveLevel)) return false;
+    const uLong bound = deflateBound(&state.zs, static_cast<uLong>(input.size()));
+    if (bound > std::numeric_limits<uInt>::max()) return false;
+    out.resizeForOverwrite(static_cast<std::size_t>(bound));
+    state.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    state.zs.avail_in = static_cast<uInt>(input.size());
+    state.zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    state.zs.avail_out = static_cast<uInt>(bound);
+    const int rc = deflate(&state.zs, Z_FINISH);
+    const std::size_t outBytes = state.zs.total_out;
+    if (rc != Z_STREAM_END) {
+        out.clear();
+        return false;
+    }
+    out.resize(outBytes);
+    return true;
+#else
+    (void)input;
+    (void)out;
+    (void)level;
+    return false;
 #endif
 }
 
@@ -654,10 +717,14 @@ bh_http::Middleware makeCompressionMiddleware(CompressionConfig cfg) {
         if (!acceptsGzip(req.header("accept-encoding"))) return res;
         if (!isCompressibleContentType(res.contentType())) return res;
 
-        std::string compressed = gzipCompress(res.body(), cfg.level);
-        if (compressed.empty() || compressed.size() >= res.body().size()) return res;
-
-        res.setBody(compressed);
+        // Keep the compressed buffer reusable per worker thread; a successful
+        // response moves the PooledString into Response without an extra copy.
+        thread_local PooledString compressed(BlockMemPool::global());
+        if (!gzipCompressInto(res.body(), compressed, cfg.level) ||
+            compressed.empty() || compressed.size() >= res.body().size()) {
+            return res;
+        }
+        res.setPooledBody(std::move(compressed));
         res.addHeader("Content-Encoding", "gzip");
         res.addHeader("Vary", "Accept-Encoding");
         return res;

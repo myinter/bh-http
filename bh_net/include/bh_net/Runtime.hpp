@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,7 @@
 #include <limits>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -33,6 +36,14 @@
 #include <sched.h>
 #elif defined(_WIN32)
 #include <windows.h>
+#endif
+
+// Default short idle spin iterations before a worker parks. ARM64's YIELD hint is
+// much weaker than x86 PAUSE, so use a larger iteration budget on ARM.
+#if defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64) || defined(_M_ARM)
+#define BH_WORKER_IDLE_SPIN_DEFAULT 150u
+#else
+#define BH_WORKER_IDLE_SPIN_DEFAULT 50u
 #endif
 
 namespace bh_net {
@@ -328,6 +339,16 @@ inline int defaultThreadAffinity(const ThreadAffinityInfo& info,
 
 class EventLoop;
 
+namespace detail {
+// Pre-face header for pooled coroutine frames: the frame body itself stays
+// 16-byte aligned right after the header.
+struct alignas(16) TaskFrameHeader {
+    BlockMemPool::ByteBlock block;
+    std::uint32_t magic = 0;
+};
+inline constexpr std::uint32_t kTaskFrameMagic = 0x54464D31u;
+}  // namespace detail
+
 // Coroutine task owned and resumed exclusively on its assigned EventLoop thread.
 class Task {
 public:
@@ -335,11 +356,22 @@ public:
         std::exception_ptr error;
 
         static void* operator new(std::size_t size) {
-            return ::operator new(size);
+            const std::size_t total = size + sizeof(detail::TaskFrameHeader);
+            auto block = BlockMemPool::global().allocate(total);
+            auto* header = reinterpret_cast<detail::TaskFrameHeader*>(block.data());
+            new (header) detail::TaskFrameHeader{std::move(block), detail::kTaskFrameMagic};
+            return static_cast<void*>(header + 1);
+        }
+
+        static void operator delete(void* ptr) noexcept {
+            if (!ptr) return;
+            auto* header = reinterpret_cast<detail::TaskFrameHeader*>(ptr) - 1;
+            auto block = std::move(header->block);
+            header->~TaskFrameHeader();
         }
 
         static void operator delete(void* ptr, std::size_t) noexcept {
-            ::operator delete(ptr);
+            promise_type::operator delete(ptr);
         }
 
         Task get_return_object() noexcept {
@@ -375,13 +407,22 @@ private:
 // Single-threaded bounded coroutine event loop with optional CPU affinity pinning.
 class EventLoop {
 public:
+    static constexpr unsigned kDefaultIdleSpinCount = BH_WORKER_IDLE_SPIN_DEFAULT;
+
     EventLoop(unsigned cpu, std::size_t maxPending = 4096, bool pinToCpu = true,
               ThreadAffinitySelector selector = nullptr,
               unsigned roleIndex = 0, unsigned roleTotal = 1, unsigned totalCpus = 1,
               ThreadRole role = ThreadRole::Worker,
-              unsigned workerCoresPerIo = 0)
+              unsigned workerCoresPerIo = 0,
+              unsigned idleSpinCount = kDefaultIdleSpinCount)
         : maxPending_(maxPending),
-          queue_(BlockMemPool::global(), maxPending) {
+          idleSpinCount_(idleSpinCount) {
+        ringCapacity_ = nextRingCapacity(maxPending);
+        ringMask_ = ringCapacity_ - 1;
+        ring_ = std::make_unique<RingSlot[]>(ringCapacity_);
+        for (std::size_t i = 0; i < ringCapacity_; ++i) {
+            ring_[i].sequence.store(i, std::memory_order_relaxed);
+        }
         const auto& topo = availableCpus();
         totalCpus = static_cast<unsigned>(topo.size());
         int targetCpu = -1;
@@ -398,7 +439,6 @@ public:
             boundNumaNode_ = c.numaNode;
             boundIsHyperThread_ = c.type == CPUCoreType::HyperThread;
         }
-        // Never publish a worker with just a requested (unverified) affinity.
         std::promise<void> ready;
         auto started = ready.get_future();
         worker_ = std::thread([this, signal = std::move(ready)]() mutable {
@@ -424,7 +464,6 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
     ~EventLoop() { stop(); }
 
-    // Fast lock-free pre-check to reject overload before allocating a coroutine frame.
     bool hasCapacity() const noexcept {
         return acceptingAtomic_.load(std::memory_order_relaxed) &&
                pendingAtomic_.load(std::memory_order_relaxed) < maxPending_;
@@ -432,41 +471,41 @@ public:
 
     bool dispatch(Task task) { return tryDispatch(task); }
 
-    // Approximate runnable work for dispatch load balancing. Only the owning
-    // worker thread writes loadAtomic_ (once per batch / idle transition), while
-    // dispatchers read it with relaxed ordering. A stale value only affects the
-    // best-effort placement heuristic, never queue ordering or capacity checks.
     std::size_t runnable() const noexcept {
         return static_cast<std::size_t>(loadAtomic_.load(std::memory_order_relaxed));
     }
 
     bool tryDispatch(Task& task, bool closing = false) {
-        SmartLock::Guard lock(queueLock_);
-        // Completion callbacks must follow earlier messages even under overload.
-        if (!task.valid() || !accepting_ || queue_.empty() ||
-            (!closing && (pending_ >= queue_.size() || overflowCount_ != 0))) {
+        if (!task.valid() || !acceptingAtomic_.load(std::memory_order_acquire)) return false;
+        // Reserve capacity first, then re-check stop: if stop races after the
+        // reservation, pending keeps the worker alive until this task is drained.
+        if (closing) {
+            pendingAtomic_.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            std::size_t p = pendingAtomic_.load(std::memory_order_relaxed);
+            for (;;) {
+                if (p >= maxPending_) return false;
+                if (pendingAtomic_.compare_exchange_weak(
+                        p, p + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) break;
+            }
+        }
+        if (!acceptingAtomic_.load(std::memory_order_acquire)) {
+            pendingAtomic_.fetch_sub(1, std::memory_order_acq_rel);
+            // A stop() may have already checked pending before our rollback;
+            // wake the worker so it can re-check the exit condition.
+            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+            notifyWorker();
             return false;
         }
-        const bool needWake = waiting_;
-        enqueue(task.handle_);
+        const Task::Handle handle = task.handle_;
+        enqueueHandle(handle);
         task.release();
-        ++pending_;
-        pendingAtomic_.store(pending_, std::memory_order_relaxed);
-        if (needWake) {
-            waiting_ = false;
-            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
-            lock.unlock();
-            wakeEpoch_.notify_one();
-        }
         return true;
     }
 
-    // Reserve capacity before invoking factory() to avoid allocating coroutine frames on overload.
     template <typename TaskFactory>
     bool tryDispatchLazy(TaskFactory&& factory) {
-        if (!hasCapacity()) {
-            return false;
-        }
+        if (!hasCapacity()) return false;
         Task task = factory();
         return tryDispatch(task);
     }
@@ -475,9 +514,7 @@ public:
         EventLoop& loop;
         bool await_ready() const noexcept { return false; }
         void await_suspend(Task::Handle handle) {
-            if (!loop.onThread()) {
-                throw std::logic_error("Task cannot yield to another EventLoop");
-            }
+            if (!loop.onThread()) throw std::logic_error("Task cannot yield to another EventLoop");
             loop.requeue(handle);
         }
         void await_resume() const noexcept {}
@@ -487,48 +524,203 @@ public:
     bool onThread() const noexcept { return current_ == this; }
     static EventLoop* current() noexcept { return current_; }
 
-    // Resume a suspended Task belonging to this EventLoop from any I/O thread.
-    // 从任意 I/O 线程唤醒归属于本 EventLoop 的已挂起协程（不重复增加 pending_ 计数）。
+    void addTimer(Task::Handle handle, std::chrono::steady_clock::time_point deadline) {
+        if (!handle) return;
+        bool needWake = false;
+        {
+            SmartLock::Guard lock(queueLock_);
+            timerPushLocked(TimerEntry{deadline, handle});
+            if (waiting_.load(std::memory_order_seq_cst) &&
+                waiting_.exchange(false, std::memory_order_seq_cst)) {
+                wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+                needWake = true;
+            }
+        }
+        if (needWake) notifyWorker();
+    }
+
     void resume(Task::Handle h) {
         if (!h) return;
-        SmartLock::Guard lock(queueLock_);
-        const bool needWake = waiting_;
-        enqueue(h);
-        if (needWake) {
-            waiting_ = false;
-            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
-            lock.unlock();
-            wakeEpoch_.notify_one();
-        }
+        enqueueHandle(h);
     }
 
     void stop() noexcept {
         {
             SmartLock::Guard lock(queueLock_);
             accepting_ = false;
-            acceptingAtomic_.store(false, std::memory_order_relaxed);
+            acceptingAtomic_.store(false, std::memory_order_release);
+            while (!timers_.empty()) pushLocked(timerPopLocked().handle);
+            waiting_.store(false, std::memory_order_seq_cst);
             wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
         }
-        wakeEpoch_.notify_one();
-        if (worker_.joinable() && !onThread()) {
-            worker_.join();
-        }
+        notifyWorker();
+        if (worker_.joinable() && !onThread()) worker_.join();
     }
 
 private:
-    void requeue(Task::Handle h) {
-        SmartLock::Guard lock(queueLock_);
-        enqueue(h);
+    struct RingSlot {
+        RingSlot() noexcept : sequence(0) {}
+        std::atomic<std::uint64_t> sequence;
+        Task::Handle handle{};
+    };
+
+    static std::size_t nextRingCapacity(std::size_t maxPending) noexcept {
+        std::size_t cap = 64;
+        const std::size_t want = maxPending + 1;
+        while (cap < want) {
+            if (cap > (std::numeric_limits<std::size_t>::max() >> 1)) return want + 1;
+            cap <<= 1;
+        }
+        return cap;
     }
 
-    void enqueue(Task::Handle handle) {
-        if (queued_ == queue_.size() || overflowCount_ != 0) {
+    bool tryPushRing(Task::Handle handle) noexcept {
+        std::size_t pos = enqueuePos_.load(std::memory_order_relaxed);
+        for (;;) {
+            RingSlot& slot = ring_[pos & ringMask_];
+            const std::uint64_t seq = slot.sequence.load(std::memory_order_acquire);
+            const std::intptr_t diff = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos);
+            if (diff == 0) {
+                if (enqueuePos_.compare_exchange_weak(
+                        pos, pos + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    slot.handle = handle;
+                    slot.sequence.store(static_cast<std::uint64_t>(pos + 1), std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                return false;  // ring full
+            } else {
+                pos = enqueuePos_.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    Task::Handle tryPopRing() noexcept {
+        RingSlot& slot = ring_[dequeuePos_.load(std::memory_order_relaxed) & ringMask_];
+        const std::uint64_t seq = slot.sequence.load(std::memory_order_acquire);
+        if (seq != dequeueSeqExpected()) return {};
+        Task::Handle handle = slot.handle;
+        const std::size_t pos = dequeuePos_.load(std::memory_order_relaxed);
+        dequeuePos_.store(pos + 1, std::memory_order_relaxed);
+        slot.sequence.store(static_cast<std::uint64_t>(pos + ringCapacity_), std::memory_order_release);
+        return handle;
+    }
+
+    std::uint64_t dequeueSeqExpected() const noexcept {
+        return static_cast<std::uint64_t>(dequeuePos_.load(std::memory_order_relaxed)) + 1;
+    }
+
+    bool ringHasPending() const noexcept {
+        return enqueuePos_.load(std::memory_order_acquire) !=
+               dequeuePos_.load(std::memory_order_relaxed);
+    }
+
+    std::size_t ringApproxQueued() const noexcept {
+        return enqueuePos_.load(std::memory_order_relaxed) -
+               dequeuePos_.load(std::memory_order_relaxed);
+    }
+
+    void pushLocked(Task::Handle handle) {
+        if (overflowCount_ != 0 || overflowFlag_.load(std::memory_order_relaxed) || !tryPushRing(handle)) {
             overflow_.push_back(handle);
             ++overflowCount_;
-        } else {
-            queue_[(head_ + queued_) % queue_.size()] = handle;
-            ++queued_;
+            overflowFlag_.store(true, std::memory_order_release);
         }
+    }
+
+    void enqueueHandle(Task::Handle handle) {
+        bool queued = false;
+        if (!overflowFlag_.load(std::memory_order_acquire)) queued = tryPushRing(handle);
+        if (!queued) {
+            SmartLock::Guard lock(queueLock_);
+            pushLocked(handle);
+        }
+        if (!hasWork_.load(std::memory_order_relaxed)) {
+            hasWork_.store(true, std::memory_order_seq_cst);
+        }
+        if (waiting_.load(std::memory_order_seq_cst) &&
+            waiting_.exchange(false, std::memory_order_seq_cst)) {
+            wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+            notifyWorker();
+        }
+    }
+
+    void requeue(Task::Handle h) {
+        enqueueHandle(h);
+    }
+
+    void notifyWorker() noexcept {
+        std::lock_guard<std::mutex> lock(waitMutex_);
+        waitCv_.notify_one();
+    }
+
+    struct TimerEntry {
+        std::chrono::steady_clock::time_point deadline;
+        Task::Handle handle;
+    };
+
+    void timerPushLocked(const TimerEntry& entry) {
+        timers_.push_back(entry);
+        std::size_t i = timers_.size() - 1;
+        while (i > 0) {
+            const std::size_t parent = (i - 1) / 2;
+            if (!(timers_[i].deadline < timers_[parent].deadline)) break;
+            std::swap(timers_[i], timers_[parent]);
+            i = parent;
+        }
+    }
+
+    TimerEntry timerPopLocked() {
+        TimerEntry top = timers_[0];
+        const TimerEntry last = timers_.back();
+        timers_.pop_back();
+        if (!timers_.empty()) {
+            timers_[0] = last;
+            std::size_t i = 0;
+            const std::size_t n = timers_.size();
+            for (;;) {
+                const std::size_t left = i * 2 + 1;
+                if (left >= n) break;
+                const std::size_t right = left + 1;
+                std::size_t smallest = left;
+                if (right < n && timers_[right].deadline < timers_[left].deadline) smallest = right;
+                if (!(timers_[smallest].deadline < timers_[i].deadline)) break;
+                std::swap(timers_[i], timers_[smallest]);
+                i = smallest;
+            }
+        }
+        return top;
+    }
+
+    void processExpiredTimersLocked(std::chrono::steady_clock::time_point now) {
+        while (!timers_.empty() && timers_[0].deadline <= now) {
+            const TimerEntry entry = timerPopLocked();
+            pushLocked(entry.handle);
+        }
+    }
+
+    void waitForWork(std::uint64_t observed, bool hasDeadline,
+                     std::chrono::steady_clock::time_point deadline) noexcept {
+        std::unique_lock<std::mutex> lock(waitMutex_);
+        const auto ready = [&] {
+            return wakeEpoch_.load(std::memory_order_relaxed) != observed;
+        };
+        if (hasDeadline) waitCv_.wait_until(lock, deadline, ready);
+        else waitCv_.wait(lock, ready);
+    }
+
+    static inline void idlePause() noexcept {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#if defined(_MSC_VER)
+        YieldProcessor();
+#else
+        __builtin_ia32_pause();
+#endif
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        asm volatile("yield" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
     }
 
     void run() noexcept {
@@ -536,49 +728,85 @@ private:
         constexpr std::size_t kBatchMax = 32;
         Task::Handle batch[kBatchMax];
         std::size_t completed = 0;
+        using Clock = std::chrono::steady_clock;
         for (;;) {
             std::size_t count = 0;
+            bool waitHasDeadline = false;
+            Clock::time_point waitDeadline{};
+            std::uint64_t observedEpoch = 0;
             {
                 SmartLock::Guard lock(queueLock_);
-                waiting_ = false;
+                waiting_.store(false, std::memory_order_seq_cst);
                 if (completed > 0) {
-                    pending_ -= completed;
-                    pendingAtomic_.store(pending_, std::memory_order_relaxed);
+                    pendingAtomic_.fetch_sub(completed, std::memory_order_acq_rel);
                     completed = 0;
                 }
-                if (queued_ == 0 && overflowCount_ == 0) {
-                    loadAtomic_.store(0, std::memory_order_relaxed);
-                    if (!accepting_ && pending_ == 0) {
-                        return;
-                    }
-                    waiting_ = true;
-                    const auto observed = wakeEpoch_.load(std::memory_order_relaxed);
-                    lock.unlock();
-                    wakeEpoch_.wait(observed, std::memory_order_relaxed);
-                    continue;
+                processExpiredTimersLocked(Clock::now());
+                while (count < kBatchMax) {
+                    Task::Handle h = tryPopRing();
+                    if (!h) break;
+                    batch[count++] = h;
                 }
-                const std::size_t qsize = queue_.size();
-                const std::size_t take = std::min(queued_, kBatchMax);
-                for (std::size_t i = 0; i < take; ++i) {
-                    batch[i] = std::exchange(queue_[head_], Task::Handle{});
-                    if (++head_ == qsize) head_ = 0;
-                }
-                queued_ -= take;
-                count = take;
                 while (count < kBatchMax && overflowCount_ != 0) {
                     batch[count++] = overflow_.front();
                     overflow_.pop_front();
-                    --overflowCount_;
+                    if (--overflowCount_ == 0) overflowFlag_.store(false, std::memory_order_release);
                 }
-                // Export this batch + remaining ready work for dispatchers once
-                // per batch (worker is the sole writer; relaxed store is enough).
-                // overflowCount_ is 32-bit: pending/overflow counts cannot exceed
-                // real memory limits, and the final store still saturates to uint32.
-                const std::size_t readyWork = queued_ + count + overflowCount_;
-                loadAtomic_.store(
-                    static_cast<std::uint32_t>(
-                        std::min<std::size_t>(readyWork, std::numeric_limits<std::uint32_t>::max())),
-                    std::memory_order_relaxed);
+                if (count > 0) {
+                    const std::size_t readyWork = ringApproxQueued() + count + overflowCount_;
+                    loadAtomic_.store(
+                        static_cast<std::uint32_t>(
+                            std::min<std::size_t>(readyWork, std::numeric_limits<std::uint32_t>::max())),
+                        std::memory_order_relaxed);
+                } else {
+                    loadAtomic_.store(0, std::memory_order_relaxed);
+                    hasWork_.store(false, std::memory_order_relaxed);
+                    if (!accepting_ && pendingAtomic_.load(std::memory_order_acquire) == 0) return;
+                    const unsigned spins = accepting_ ? idleSpinCount_ : 0;
+                    if (spins > 0) {
+                        lock.unlock();
+                        bool foundWork = false;
+                        for (unsigned i = 0; i < spins; ++i) {
+                            if (hasWork_.load(std::memory_order_acquire)) {
+                                foundWork = true;
+                                break;
+                            }
+                            idlePause();
+                        }
+                        if (foundWork) continue;
+                        SmartLock::Guard relock(queueLock_);
+                        processExpiredTimersLocked(Clock::now());
+                        if (overflowCount_ != 0 || ringHasPending()) continue;
+                        if (!accepting_ && pendingAtomic_.load(std::memory_order_acquire) == 0) return;
+                        hasWork_.store(false, std::memory_order_relaxed);
+                        // Snapshot epoch BEFORE announcing waiting, then re-check
+                        // the lock-free ring: a producer that enqueues after the
+                        // re-check must observe waiting_ and bump the epoch.
+                        observedEpoch = wakeEpoch_.load(std::memory_order_relaxed);
+                        waiting_.store(true, std::memory_order_seq_cst);
+                        if (overflowCount_ != 0 || ringHasPending()) {
+                            waiting_.store(false, std::memory_order_seq_cst);
+                            continue;
+                        }
+                        waitHasDeadline = !timers_.empty();
+                        if (waitHasDeadline) waitDeadline = timers_[0].deadline;
+                        relock.unlock();
+                        waitForWork(observedEpoch, waitHasDeadline, waitDeadline);
+                        continue;
+                    }
+                    hasWork_.store(false, std::memory_order_relaxed);
+                    observedEpoch = wakeEpoch_.load(std::memory_order_relaxed);
+                    waiting_.store(true, std::memory_order_seq_cst);
+                    if (overflowCount_ != 0 || ringHasPending()) {
+                        waiting_.store(false, std::memory_order_seq_cst);
+                        continue;
+                    }
+                    waitHasDeadline = !timers_.empty();
+                    if (waitHasDeadline) waitDeadline = timers_[0].deadline;
+                    lock.unlock();
+                    waitForWork(observedEpoch, waitHasDeadline, waitDeadline);
+                    continue;
+                }
             }
 
             for (std::size_t i = 0; i < count; ++i) {
@@ -602,19 +830,26 @@ private:
     }
 
     const std::size_t maxPending_;
+    std::size_t ringCapacity_ = 0;
+    std::size_t ringMask_ = 0;
+    std::unique_ptr<RingSlot[]> ring_;
+    alignas(64) std::atomic<std::size_t> enqueuePos_{0};
+    alignas(64) std::atomic<std::size_t> dequeuePos_{0};
     alignas(64) std::atomic<std::size_t> pendingAtomic_{0};
     std::atomic<bool> acceptingAtomic_{true};
-    alignas(64) SmartLock queueLock_;
+    alignas(64) SmartLock queueLock_{false};
     alignas(64) std::atomic<std::uint32_t> loadAtomic_{0};
+    alignas(64) std::atomic<bool> hasWork_{false};
+    alignas(64) std::atomic<bool> waiting_{false};
+    std::atomic<bool> overflowFlag_{false};
     std::atomic<std::uint64_t> wakeEpoch_{0};
-    PooledVector<Task::Handle> queue_;
+    std::mutex waitMutex_;
+    std::condition_variable waitCv_;
+    PooledVector<TimerEntry> timers_{BlockMemPool::global()};
     std::deque<Task::Handle> overflow_;
     std::uint32_t overflowCount_ = 0;
-    std::size_t head_ = 0;
-    std::size_t queued_ = 0;
     bool accepting_ = true;
-    bool waiting_ = false;
-    std::size_t pending_ = 0;
+    std::uint32_t idleSpinCount_ = kDefaultIdleSpinCount;
     int boundCpu_ = -1;
     unsigned boundClusterId_ = 0;
     unsigned boundNumaNode_ = 0;
@@ -622,6 +857,41 @@ private:
     inline static thread_local EventLoop* current_ = nullptr;
     std::thread worker_;
 };
+
+// Coroutine timer awaitable: co_await bh_net::sleepFor(10ms) inside a Worker
+// EventLoop coroutine. Timers live on the owning worker's heap; each worker
+// wakes only at its own nearest deadline.
+class SleepAwaitable {
+public:
+    SleepAwaitable(EventLoop* loop, std::chrono::steady_clock::duration duration) noexcept
+        : loop_(loop), duration_(duration) {}
+
+    bool await_ready() const noexcept {
+        return duration_ <= std::chrono::steady_clock::duration::zero();
+    }
+
+    void await_suspend(Task::Handle handle) {
+        EventLoop* loop = loop_ ? loop_ : EventLoop::current();
+        if (!loop) throw std::logic_error("sleepFor requires a Worker EventLoop thread");
+        loop->addTimer(handle, std::chrono::steady_clock::now() + duration_);
+    }
+
+    void await_resume() const noexcept {}
+
+private:
+    EventLoop* loop_;
+    std::chrono::steady_clock::duration duration_;
+};
+
+template <typename Rep, typename Period>
+inline SleepAwaitable sleepFor(EventLoop& loop, std::chrono::duration<Rep, Period> duration) {
+    return SleepAwaitable(&loop, std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration));
+}
+
+template <typename Rep, typename Period>
+inline SleepAwaitable sleepFor(std::chrono::duration<Rep, Period> duration) {
+    return SleepAwaitable(nullptr, std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration));
+}
 
 template <typename Fn>
 inline Task makeTask(Fn job) {
@@ -638,7 +908,8 @@ public:
                   ThreadRole role = ThreadRole::Worker,
                   DispatchLocality locality = DispatchLocality::ClusterStrict,
                   WorkerDispatchSelector dispatchSelector = nullptr,
-                  unsigned workerCoresPerIo = 0)
+                  unsigned workerCoresPerIo = 0,
+                  unsigned idleSpinCount = EventLoop::kDefaultIdleSpinCount)
         : pinned_(pinToCpu),
           dispatchSelector_(std::move(dispatchSelector)) {
         setDispatchLocality(locality);
@@ -649,7 +920,7 @@ public:
         for (unsigned index = 0; index < count; ++index) {
             const unsigned cpu = availableCpus()[(firstCpu + index) % cpus].index;
             loops_.push_back(std::make_unique<EventLoop>(
-                cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo));
+                cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo, idleSpinCount));
             const auto& loop = *loops_.back();
             const WorkerLoopTopology topo{
                 index, loop.boundCpu(), loop.boundClusterId(), loop.boundNumaNode(), loop.boundIsHyperThread()};

@@ -27,6 +27,7 @@
 #include <trantor/net/InetAddress.h>
 #include <trantor/net/TcpConnection.h>
 #include <trantor/net/TcpServer.h>
+#include <trantor/net/inner/BufferNode.h>
 #include <trantor/utils/MsgBuffer.h>
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -156,9 +157,14 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
         const auto view = owner->view();
         conn->sendBuffers(headerBuf, std::move(owner), view);
     } else if (!res.body().empty()) {
-        auto bodyOwner = make_segmented_shared<PooledString>(std::move(res.mutableBody()));
-        const auto view = bodyOwner->view();
-        conn->sendBuffers(headerBuf, std::move(bodyOwner), view);
+        const auto view = res.body();
+        if (view.size() <= trantor::BufferNode::kInlineBodyCapacity) {
+            conn->sendBuffers(headerBuf, view);
+        } else {
+            auto bodyOwner = make_segmented_shared<PooledString>(std::move(res.mutableBody()));
+            const auto v = bodyOwner->view();
+            conn->sendBuffers(headerBuf, std::move(bodyOwner), v);
+        }
     } else {
         conn->send(headerBuf);
     }
@@ -375,10 +381,10 @@ struct RequestRecycler {
 
 // All parameters are taken by value so C++20 stores them inside the coroutine frame
 // rather than dangling on a temporary lambda closure.
-bh_net::Task runWorkerRequest(bh_net::BlockingPool& blocking, HttpStreamPtr stream, Request request, RouteMatch matched,
+bh_net::Task runWorkerRequest(bh_net::BlockingPool& blocking, HttpStreamPtr stream, Request request, RouteRef matched,
                               std::size_t maxQueuedResponseBytes, std::size_t maxQuicMemoryBytes) {
     RequestRecycler recycler{request};
-    auto res = executeRoute(matched, request);
+    auto res = executeRouteRef(matched, request);
     const std::size_t maxFileBudget = stream->protocol() == HttpProtocol::Http3
         ? std::min(maxQueuedResponseBytes, maxQuicMemoryBytes)
         : maxQueuedResponseBytes;
@@ -446,24 +452,9 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool, bh_net::
     } else {
         recycler.active = false;
         if (!pool.dispatchLazy([&] {
-            RouteMatch copy;
-            copy.found = true;
-            copy.dispatch = matched.dispatch;
-            if (matched.handler) copy.handler = *matched.handler;
-            const std::size_t gSize =
-                matched.globalMiddlewares ? matched.globalMiddlewares->size() : 0;
-            const std::size_t rSize =
-                matched.routeMiddlewares ? matched.routeMiddlewares->size() : 0;
-            if (gSize + rSize > 0) {
-                copy.middlewares.reserve(gSize + rSize);
-                if (matched.globalMiddlewares) {
-                    for (const auto& mw : *matched.globalMiddlewares) copy.middlewares.push_back(mw);
-                }
-                if (matched.routeMiddlewares) {
-                    for (const auto& mw : *matched.routeMiddlewares) copy.middlewares.push_back(mw);
-                }
-            }
-            return runWorkerRequest(blocking, stream, std::move(request), std::move(copy),
+            // RouteRef is a cheap borrowed view into the immutable Router; copying
+            // it (six pointers/flags) avoids per-request std::function/vector copies.
+            return runWorkerRequest(blocking, stream, std::move(request), matched,
                                     maxQueuedResponseBytes, maxQuicMemoryBytes);
         })) {
             recycler.active = true;
@@ -600,6 +591,211 @@ struct Server::Impl {
     std::thread controller;
     std::atomic<std::uint16_t> port{0};
 
+    struct HttpListenerRecord {
+        std::uint16_t port = 0;
+        bool isDefault = false;
+        std::atomic<bool> active{true};
+        std::vector<trantor::TcpServer*> servers;
+        std::vector<trantor::EventLoop*> loops;
+    };
+    Server* owner = nullptr;
+    std::atomic<std::size_t> timerCursor{0};
+    std::mutex listenerMutex;
+    std::vector<std::unique_ptr<HttpListenerRecord>> listeners;
+
+    std::function<void(Request&&, HttpStreamPtr)> makeDispatch() {
+        return [this](Request&& req, HttpStreamPtr stream) {
+            if (stopped) {
+                stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
+                return;
+            }
+            dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker), *blockingPool,
+                            owner->config_.allowedOrigin, owner->config_.maxQueuedResponseBytes,
+                            owner->config_.maxQuicMemoryBytes, std::move(req), std::move(stream));
+        };
+    }
+
+    std::uint16_t startHttpListener(const HttpListenerConfig& spec, bool isDefault) {
+        if (spec.tlsCertPath.empty() != spec.tlsKeyPath.empty())
+            throw std::invalid_argument("TLS requires both certificate and key");
+        if (spec.enableHttp2 && spec.tlsCertPath.empty())
+            throw std::invalid_argument("HTTP/2 requires TLS");
+#ifndef BH_HTTP_ENABLE_H2
+        if (spec.enableHttp2) throw std::invalid_argument("Rebuild with BH_HTTP_ENABLE_H2=ON");
+#endif
+        const bool isIpv6 = spec.host.find(':') != std::string::npos;
+        trantor::InetAddress addr(spec.host, spec.port, isIpv6);
+        if (addr.isUnspecified()) throw std::invalid_argument("Invalid TCP bind address");
+        auto ioLoops = ioLoopPool->getLoops();
+        auto dispatch = makeDispatch();
+        const auto& config = owner->config_;
+
+        auto onConnection = [this, dispatch, &config](const trantor::TcpConnectionPtr& conn) {
+            if (conn->connected()) {
+                auto ctx = make_segmented_shared<ConnectionContext>(config);
+                conn->setContext(ctx);
+#ifdef BH_HTTP_ENABLE_H2
+                if (conn->applicationProtocol() == "h2") {
+                    ctx->h2 = Http2Session::create(conn, config, dispatch);
+                    if (!ctx->h2) return conn->forceClose();
+                    ctx->h2->flush();
+                }
+#endif
+            } else {
+                if (auto ctx = conn->getContext<ConnectionContext>()) {
+#ifdef BH_HTTP_ENABLE_H2
+                    if (ctx->h2) ctx->h2->disconnect();
+#endif
+                    for (std::size_t i = ctx->pendingHead; i < ctx->pending.size(); ++i) {
+                        ctx->pending[i]->cancel();
+                    }
+                    ctx->pending.clear();
+                    ctx->pendingHead = 0;
+                    if (ctx->ws) ctx->ws->onDisconnected();
+                }
+                conn->clearContext();
+            }
+        };
+        auto onWriteComplete = [](const trantor::TcpConnectionPtr& conn) {
+            if (auto ctx = conn->getContext<ConnectionContext>()) {
+#ifdef BH_HTTP_ENABLE_H2
+                if (ctx->h2) return ctx->h2->flush();
+#endif
+                ctx->flushReady(conn);
+            }
+        };
+        auto onRecvMessage = [this, dispatch, &config](const trantor::TcpConnectionPtr& conn,
+                                                       trantor::MsgBuffer* buf) {
+            auto ctx = conn->getContext<ConnectionContext>();
+#ifdef BH_HTTP_ENABLE_H2
+            if (ctx && ctx->h2) {
+                if (stopped) ctx->h2->drain();
+                return ctx->h2->receive(*buf);
+            }
+#endif
+            if (!ctx || ctx->closing || stopped) {
+                buf->retrieveAll();
+                return;
+            }
+            if (ctx->ws) {
+                if (stopped) return;
+                if (!ctx->ws->onData(*buf)) conn->forceClose();
+                return;
+            }
+            auto fail = [&](Status code) {
+                buf->retrieveAll();
+                ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
+            };
+            if (ctx->remoteIp.empty()) ctx->remoteIp = conn->peerAddr().toIp();
+            while (!ctx->closing && buf->readableBytes() && !stopped) {
+                if (ctx->pending.size() - ctx->pendingHead >= config.maxPipelineDepth) {
+                    fail(Status::ServiceUnavailable);
+                    return;
+                }
+                ParsedRequest item;
+                const auto status = ctx->parser.parseOne(*buf, item);
+                if (status == ParseStatus::BadRequest) return fail(Status::BadRequest);
+                if (status == ParseStatus::PayloadTooLarge) return fail(Status::PayloadTooLarge);
+                if (status != ParseStatus::Complete) return;
+                item.request.setRemoteIp(ctx->remoteIp.view());
+
+                if (item.isWebSocketUpgrade && item.request.method() == Method::Get) {
+                    const auto wsIt = wsRoutes.find(item.request.path());
+                    if (wsIt != wsRoutes.end()) {
+                        const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request);
+                        if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
+                            return fail(Status::BadRequest);
+                        conn->send(handshake);
+                        auto wsConn = make_segmented_shared<WebSocketConnection>(
+                            nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
+                            conn, wsIt->second, config.maxWsMessageBytes);
+                        ctx->ws = wsConn;
+                        if (wsIt->second.onOpen) wsIt->second.onOpen(wsConn, item.request);
+                        if (buf->readableBytes() > 0 && !wsConn->onData(*buf)) conn->forceClose();
+                        return;
+                    }
+                }
+                const bool isHead = item.request.method() == Method::Head;
+                auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"), isHead);
+                dispatch(std::move(item.request), std::move(stream));
+            }
+        };
+        auto configureTcpServer = [&](trantor::EventLoop* acceptLoop,
+                                      const trantor::InetAddress& bindAddr,
+                                      const std::string& name,
+                                      bool attachIoPool) {
+            auto srv = std::make_unique<trantor::TcpServer>(
+                acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
+            if (attachIoPool) srv->setIoLoops(ioLoops);
+            if (config.idleTimeoutSeconds > 0)
+                srv->kickoffIdleConnections(config.idleTimeoutSeconds);
+            if (!spec.tlsCertPath.empty() && !spec.tlsKeyPath.empty()) {
+                auto policy = trantor::TLSPolicy::defaultServerPolicy(spec.tlsCertPath, spec.tlsKeyPath);
+                policy->setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
+                                                          : std::vector<std::string>{"http/1.1"});
+                srv->enableSSL(std::move(policy));
+            }
+            srv->setConnectionCallback(onConnection);
+            srv->setWriteCompleteCallback(onWriteComplete);
+            srv->setRecvMessageCallback(onRecvMessage);
+            return srv;
+        };
+
+        std::uint16_t actualPort = spec.port;
+        std::vector<trantor::TcpServer*> createdServers;
+        std::vector<trantor::EventLoop*> createdLoops;
+#ifdef SO_REUSEPORT
+        const bool usePerIoAcceptor = config.perIoThreadAcceptor && ioLoops.size() > 1;
+#else
+        const bool usePerIoAcceptor = false;
+#endif
+        if (usePerIoAcceptor) {
+            httpServers.reserve(httpServers.size() + ioLoops.size());
+            httpServerLoops.reserve(httpServerLoops.size() + ioLoops.size());
+            createdServers.reserve(ioLoops.size());
+            createdLoops.reserve(ioLoops.size());
+            auto firstSrv = configureTcpServer(ioLoops[0], addr,
+                isDefault ? std::string("bh-http-0") : "bh-http-extra-0", false);
+            firstSrv->start();
+            onLoop(ioLoops[0], [&] { actualPort = firstSrv->address().toPort(); });
+            createdServers.push_back(firstSrv.get());
+            createdLoops.push_back(ioLoops[0]);
+            httpServers.push_back(std::move(firstSrv));
+            httpServerLoops.push_back(ioLoops[0]);
+            const trantor::InetAddress sharedAddr(spec.host, actualPort, isIpv6);
+            for (std::size_t i = 1; i < ioLoops.size(); ++i) {
+                auto srv = configureTcpServer(ioLoops[i], sharedAddr,
+                    (isDefault ? "bh-http-" : "bh-http-extra-") + std::to_string(i), false);
+                srv->start();
+                createdServers.push_back(srv.get());
+                createdLoops.push_back(ioLoops[i]);
+                httpServers.push_back(std::move(srv));
+                httpServerLoops.push_back(ioLoops[i]);
+            }
+            for (std::size_t i = 1; i < ioLoops.size(); ++i) onLoop(ioLoops[i], [] {});
+        } else {
+            auto srv = configureTcpServer(mainLoop, addr,
+                isDefault ? std::string("bh-http") : "bh-http-extra", true);
+            srv->start();
+            onLoop(mainLoop, [&] { actualPort = srv->address().toPort(); });
+            createdServers.push_back(srv.get());
+            createdLoops.push_back(mainLoop);
+            httpServers.push_back(std::move(srv));
+            httpServerLoops.push_back(mainLoop);
+        }
+        {
+            auto record = std::make_unique<HttpListenerRecord>();
+            record->port = actualPort;
+            record->isDefault = isDefault;
+            record->servers = std::move(createdServers);
+            record->loops = std::move(createdLoops);
+            std::lock_guard<std::mutex> lock(listenerMutex);
+            listeners.push_back(std::move(record));
+        }
+        if (isDefault && !stopped) port.store(actualPort);
+        return actualPort;
+    }
+
     Impl() : stopFuture(stopSignal.get_future().share()) {
         mainLoopThread.run();
         mainLoop = mainLoopThread.getLoop();
@@ -608,6 +804,7 @@ struct Server::Impl {
 
 Server::Server(ServerConfig config)
     : config_(std::move(config)), impl_(std::make_unique<Impl>()) {
+    impl_->owner = this;
 #ifdef BH_HTTP_ENABLE_H3
     if (config_.enableHttp3)
         impl_->quicResources = std::make_shared<detail::QuicResources>(config_);
@@ -765,12 +962,62 @@ std::uint16_t Server::listenUdp(std::string host,
 
 void Server::scheduleAfter(double delaySeconds, std::function<void()> task) {
     prepareRuntime();
-    impl_->mainLoop->runAfter(delaySeconds, std::move(task));
+    auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
+                                   : std::vector<trantor::EventLoop*>{};
+    if (loops.empty()) {
+        impl_->mainLoop->runAfter(delaySeconds, std::move(task));
+        return;
+    }
+    // Shard one-shot timers across I/O loops instead of piling every delay
+    // route onto the single mainLoop timer queue.
+    for (auto* loop : loops) {
+        if (loop->isInLoopThread()) {
+            loop->runAfter(delaySeconds, std::move(task));
+            return;
+        }
+    }
+    const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % loops.size();
+    loops[idx]->runAfter(delaySeconds, std::move(task));
 }
 
 void Server::scheduleEvery(double intervalSeconds, std::function<void()> task) {
     prepareRuntime();
-    impl_->mainLoop->runEvery(intervalSeconds, std::move(task));
+    auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
+                                   : std::vector<trantor::EventLoop*>{};
+    if (loops.empty()) {
+        impl_->mainLoop->runEvery(intervalSeconds, std::move(task));
+        return;
+    }
+    const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % loops.size();
+    loops[idx]->runEvery(intervalSeconds, std::move(task));
+}
+
+std::uint16_t Server::listen(const HttpListenerConfig& listener) {
+    if (impl_->stopped) throw std::logic_error("Server stopped");
+    prepareRuntime();
+    return impl_->startHttpListener(listener, false);
+}
+
+bool Server::stopListener(std::uint16_t port) {
+    std::vector<std::pair<trantor::TcpServer*, trantor::EventLoop*>> targets;
+    bool wasDefault = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->listenerMutex);
+        for (auto& record : impl_->listeners) {
+            if (record->port != port || !record->active.exchange(false)) continue;
+            wasDefault = record->isDefault;
+            for (std::size_t i = 0; i < record->servers.size(); ++i) {
+                targets.emplace_back(record->servers[i], record->loops[i]);
+            }
+            break;
+        }
+    }
+    if (targets.empty()) return false;
+    for (auto& [srv, loop] : targets) {
+        onLoop(loop, [srv] { (void)srv->stopAccepting(); });
+    }
+    if (wasDefault && !impl_->stopped) impl_->port.store(0);
+    return true;
 }
 
 void Server::onShutdown(std::function<void()> callback) {
@@ -821,7 +1068,8 @@ void Server::prepareRuntime() {
     }
     auto makePool = [&](ThreadRole role, unsigned count, std::size_t capacity) {
         return std::make_unique<bh_net::CoroutinePool>(count, std::max<std::size_t>(1, capacity),
-            pinned, 0, impl_->affinity, role, config_.dispatchLocality, config_.workerDispatchSelector);
+            pinned, 0, impl_->affinity, role, config_.dispatchLocality, config_.workerDispatchSelector,
+            0, config_.workerIdleSpinCount);
     };
     impl_->pool = makePool(ThreadRole::Worker, workers, config_.coroutinesPerWorker);
     auto dedicated = [&](ThreadRole role, const RolePoolConfig& cfg) {
@@ -909,203 +1157,22 @@ void Server::start() {
     if (impl_->stopped || impl_->started.exchange(true)) return;
 
     prepareRuntime();
-    auto ioLoops = impl_->ioLoopPool->getLoops();
-
-    const bool isIpv6 = config_.host.find(':') != std::string::npos;
-    trantor::InetAddress addr(config_.host, config_.port, isIpv6);
-    if (addr.isUnspecified()) throw std::invalid_argument("Invalid TCP bind address");
-
-    auto dispatch = [this](Request&& req, HttpStreamPtr stream) {
-        if (impl_->stopped) {
-            stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
-            return;
-        }
-        dispatchRequest(router_, impl_->poolFor(ThreadRole::HttpWorker), *impl_->blockingPool, config_.allowedOrigin,
-                        config_.maxQueuedResponseBytes, config_.maxQuicMemoryBytes,
-                        std::move(req), std::move(stream));
-    };
-
-    auto onConnection = [this, dispatch](const trantor::TcpConnectionPtr& conn) {
-        if (conn->connected()) {
-            auto ctx = make_segmented_shared<ConnectionContext>(config_);
-            conn->setContext(ctx);
-#ifdef BH_HTTP_ENABLE_H2
-            if (config_.enableHttp2 && conn->applicationProtocol() == "h2") {
-                ctx->h2 = Http2Session::create(conn, config_, dispatch);
-                if (!ctx->h2) return conn->forceClose();
-                ctx->h2->flush();
-            }
-#endif
-        } else {
-            if (auto ctx = conn->getContext<ConnectionContext>()) {
-#ifdef BH_HTTP_ENABLE_H2
-                if (ctx->h2) ctx->h2->disconnect();
-#endif
-                for (std::size_t i = ctx->pendingHead; i < ctx->pending.size(); ++i) {
-                    ctx->pending[i]->cancel();
-                }
-                ctx->pending.clear();
-                ctx->pendingHead = 0;
-                if (ctx->ws) ctx->ws->onDisconnected();
-            }
-            conn->clearContext();
-        }
-    };
-
-    auto onWriteComplete = [](const trantor::TcpConnectionPtr& conn) {
-        if (auto ctx = conn->getContext<ConnectionContext>()) {
-#ifdef BH_HTTP_ENABLE_H2
-            if (ctx->h2) return ctx->h2->flush();
-#endif
-            ctx->flushReady(conn);
-        }
-    };
-
-    auto onRecvMessage = [this, dispatch](const trantor::TcpConnectionPtr& conn,
-                                          trantor::MsgBuffer* buf) {
-        auto ctx = conn->getContext<ConnectionContext>();
-#ifdef BH_HTTP_ENABLE_H2
-        if (ctx && ctx->h2) {
-            if (impl_->stopped) ctx->h2->drain();
-            return ctx->h2->receive(*buf);
-        }
-#endif
-        if (!ctx || ctx->closing || impl_->stopped) {
-            buf->retrieveAll();
-            return;
-        }
-
-        // Already upgraded to WebSocket
-        if (ctx->ws) {
-            if (impl_->stopped) return;
-            if (!ctx->ws->onData(*buf)) {
-                conn->forceClose();
-            }
-            return;
-        }
-
-        auto fail = [&](Status code) {
-            buf->retrieveAll();
-            ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
-        };
-        if (ctx->remoteIp.empty()) {
-            ctx->remoteIp = conn->peerAddr().toIp();
-        }
-        while (!ctx->closing && buf->readableBytes() && !impl_->stopped) {
-            if (ctx->pending.size() - ctx->pendingHead >= config_.maxPipelineDepth) {
-                fail(Status::ServiceUnavailable);
-                return;
-            }
-            ParsedRequest item;
-            const auto status = ctx->parser.parseOne(*buf, item);
-            if (status == ParseStatus::BadRequest) return fail(Status::BadRequest);
-            if (status == ParseStatus::PayloadTooLarge) return fail(Status::PayloadTooLarge);
-            if (status != ParseStatus::Complete) return;
-            item.request.setRemoteIp(ctx->remoteIp.view());
-
-            // Check WebSocket upgrade
-            if (item.isWebSocketUpgrade && item.request.method() == Method::Get) {
-                const auto wsIt = impl_->wsRoutes.find(item.request.path());
-                if (wsIt != impl_->wsRoutes.end()) {
-                    const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request);
-                    if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
-                        return fail(Status::BadRequest);
-                    conn->send(handshake);
-                    auto wsConn = make_segmented_shared<WebSocketConnection>(
-                        nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
-                        conn, wsIt->second, config_.maxWsMessageBytes);
-                    ctx->ws = wsConn;
-                    if (wsIt->second.onOpen) {
-                        wsIt->second.onOpen(wsConn, item.request);
-                    }
-                    if (buf->readableBytes() > 0 && !wsConn->onData(*buf)) {
-                        conn->forceClose();
-                    }
-                    return;
-                }
-            }
-
-            const bool isHead = item.request.method() == Method::Head;
-            auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"), isHead);
-            dispatch(std::move(item.request), std::move(stream));
-        }
-    };
-
-    auto configureTcpServer = [&](trantor::EventLoop* acceptLoop,
-                                  const trantor::InetAddress& bindAddr,
-                                  const std::string& name,
-                                  bool attachIoPool) {
-        auto srv = std::make_unique<trantor::TcpServer>(
-            acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
-        if (attachIoPool) {
-            srv->setIoLoops(ioLoops);
-        }
-        if (config_.idleTimeoutSeconds > 0) {
-            srv->kickoffIdleConnections(config_.idleTimeoutSeconds);
-        }
-        if (!config_.tlsCertPath.empty() && !config_.tlsKeyPath.empty()) {
-            auto policy = trantor::TLSPolicy::defaultServerPolicy(
-                config_.tlsCertPath, config_.tlsKeyPath);
-            policy->setAlpnProtocols(config_.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
-                                                         : std::vector<std::string>{"http/1.1"});
-            srv->enableSSL(std::move(policy));
-        }
-        srv->setConnectionCallback(onConnection);
-        srv->setWriteCompleteCallback(onWriteComplete);
-        srv->setRecvMessageCallback(onRecvMessage);
-        return srv;
-    };
-
 #ifdef BH_HTTP_ENABLE_H3
     if (config_.enableHttp3) {
+        auto dispatch = impl_->makeDispatch();
         onLoop(impl_->mainLoop, [&] {
             impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch, impl_->quicResources);
         });
     }
 #endif
-
-#ifdef SO_REUSEPORT
-    const bool usePerIoAcceptor = config_.perIoThreadAcceptor && ioLoops.size() > 1;
-#else
-    const bool usePerIoAcceptor = false;
-#endif
-
-
-    if (usePerIoAcceptor) {
-        impl_->httpServers.reserve(ioLoops.size());
-        impl_->httpServerLoops.reserve(ioLoops.size());
-
-        // Start shard 0 first so ephemeral port 0 resolves to a concrete port shared by all acceptors.
-        auto firstSrv = configureTcpServer(ioLoops[0], addr, "bh-http-0", /*attachIoPool=*/false);
-        firstSrv->start();
-        std::uint16_t actualPort = config_.port;
-        onLoop(ioLoops[0], [&] {
-            actualPort = firstSrv->address().toPort();
-        });
-        impl_->httpServers.push_back(std::move(firstSrv));
-        impl_->httpServerLoops.push_back(ioLoops[0]);
-
-        const trantor::InetAddress sharedAddr(config_.host, actualPort, isIpv6);
-        for (std::size_t i = 1; i < ioLoops.size(); ++i) {
-            auto srv = configureTcpServer(
-                ioLoops[i], sharedAddr, "bh-http-" + std::to_string(i), /*attachIoPool=*/false);
-            srv->start();
-            impl_->httpServers.push_back(std::move(srv));
-            impl_->httpServerLoops.push_back(ioLoops[i]);
-        }
-        for (std::size_t i = 1; i < ioLoops.size(); ++i) {
-            onLoop(ioLoops[i], [] {});
-        }
-        if (!impl_->stopped) impl_->port = actualPort;
-    } else {
-        auto srv = configureTcpServer(impl_->mainLoop, addr, "bh-http", /*attachIoPool=*/true);
-        srv->start();
-        onLoop(impl_->mainLoop, [&] {
-            if (!impl_->stopped) impl_->port = srv->address().toPort();
-        });
-        impl_->httpServers.push_back(std::move(srv));
-        impl_->httpServerLoops.push_back(impl_->mainLoop);
-    }
+    HttpListenerConfig defaultListener;
+    defaultListener.host = config_.host;
+    defaultListener.port = config_.port;
+    defaultListener.tlsCertPath = config_.tlsCertPath;
+    defaultListener.tlsKeyPath = config_.tlsKeyPath;
+    defaultListener.enableHttp2 = config_.enableHttp2;
+    const auto port = impl_->startHttpListener(defaultListener, true);
+    if (!impl_->stopped && port != 0) impl_->port.store(port);
 }
 
 int Server::run() {

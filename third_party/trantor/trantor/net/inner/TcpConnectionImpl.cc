@@ -730,6 +730,18 @@ void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
         std::move(header), std::move(bodyOwner), body));
 }
 
+void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
+                                    std::string_view inlineBody)
+{
+    auto node = BufferNode::newInlineBufferNode(header, inlineBody);
+    if (!node) {
+        send(header);
+        send(inlineBody.data(), inlineBody.size());
+        return;
+    }
+    sendOwnedNode(std::move(node));
+}
+
 void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
 {
     if (!loop_->isInLoopThread())

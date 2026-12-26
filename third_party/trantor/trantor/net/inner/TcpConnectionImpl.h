@@ -81,6 +81,8 @@ class TcpConnectionImpl : public TcpConnection,
     void sendBuffers(std::shared_ptr<MsgBuffer> header,
                      std::shared_ptr<const void> bodyOwner,
                      std::string_view body) override;
+    void sendBuffers(std::shared_ptr<MsgBuffer> header,
+                     std::string_view inlineBody) override;
     void sendFile(const char *fileName,
                   long long offset,
                   long long length) override;
