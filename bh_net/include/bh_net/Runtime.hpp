@@ -104,6 +104,24 @@ inline bool isValidNiceValue(int niceValue) noexcept {
     return niceValue >= -20 && niceValue <= 19;
 }
 
+// Timer coalescing tick (200us): deadlines are rounded up to this grid so timers
+// arriving in the same window share one wakeup. Actual delay is >= requested
+// and at most +tick, avoiding per-deadline wakeups under high timer rates.
+inline constexpr std::chrono::microseconds kTimerCoalesceTick{200};
+
+inline std::chrono::steady_clock::time_point coalesceTimerDeadline(
+    std::chrono::steady_clock::time_point deadline,
+    std::chrono::steady_clock::time_point base,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (deadline <= now) return now;
+    using namespace std::chrono;
+    const auto tickNs = duration_cast<nanoseconds>(kTimerCoalesceTick).count();
+    const auto rel = duration_cast<nanoseconds>(deadline - base).count();
+    const auto rem = rel % tickNs;
+    const auto aligned = rem == 0 ? rel : rel + (tickNs - rem);
+    return base + nanoseconds(aligned);
+}
+
 // Apply a nice value to the calling thread (Linux/BSD/macOS) or map it onto
 // Windows thread priority. Must be called on the target thread after pinning.
 inline bool setCurrentThreadNice(int niceValue) noexcept {
@@ -417,6 +435,11 @@ class Task {
 public:
     struct promise_type {
         std::exception_ptr error;
+        // Intrusive membership links owned by a host coroutine executor (for
+        // example IoCoroutineLoop); avoids per-request hash-set allocations.
+        void* externalOwner = nullptr;
+        void* externalPrev = nullptr;
+        void* externalNext = nullptr;
 
         static void* operator new(std::size_t size) {
             const std::size_t total = size + sizeof(detail::TaskFrameHeader);
@@ -537,6 +560,7 @@ public:
           roleTotal_(roleTotal) {
         if (!isValidNiceValue(niceValue_))
             throw std::invalid_argument("Thread nice value must be in [-20, 19]");
+        timerBase_ = std::chrono::steady_clock::now();
         ringCapacity_ = nextRingCapacity(maxPending);
         ringMask_ = ringCapacity_ - 1;
         ring_ = std::make_unique<RingSlot[]>(ringCapacity_);
@@ -653,6 +677,7 @@ public:
 
     void addTimer(Task::Handle handle, std::chrono::steady_clock::time_point deadline) {
         if (!handle) return;
+        deadline = coalesceTimerDeadline(deadline, timerBase_, std::chrono::steady_clock::now());
         bool needWake = false;
         {
             SmartLock::Guard lock(queueLock_);
@@ -982,6 +1007,7 @@ private:
     unsigned boundNumaNode_ = 0;
     bool boundIsHyperThread_ = false;
     int niceValue_ = 0;
+    std::chrono::steady_clock::time_point timerBase_{};
     WorkerSchedPolicy schedPolicy_ = WorkerSchedPolicy::Inherit;
     WorkerStartCallback startHook_;
     ThreadRole role_ = ThreadRole::Worker;

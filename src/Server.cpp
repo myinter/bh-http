@@ -596,17 +596,53 @@ struct IoCoroutineLoop {
     trantor::EventLoop* loop = nullptr;
     bh_net::detail::CoroutineContext context{};
     std::vector<TimerNode> timers;
-    std::unordered_set<bh_net::Task::Handle> active;
+    bh_net::Task::Handle activeHead{};
     trantor::TimerId wakeupTimer = trantor::InvalidTimerId;
     std::chrono::steady_clock::time_point wakeupDeadline{};
+    std::chrono::steady_clock::time_point timerBase{};
     std::atomic<bool> stopping{false};
     std::atomic<std::size_t> activeCount{0};
 
     explicit IoCoroutineLoop(trantor::EventLoop* target) : loop(target) {
+        timerBase = std::chrono::steady_clock::now();
         context.owner = this;
         context.start = &IoCoroutineLoop::startThunk;
         context.resume = &IoCoroutineLoop::resumeThunk;
         context.timer = &IoCoroutineLoop::timerThunk;
+    }
+
+    bool isActive(bh_net::Task::Handle h) const noexcept {
+        return h && h.promise().externalOwner == this;
+    }
+
+    // Intrusive doubly-linked active list stored in the Task promise: no
+    // per-request hash-node allocation on the hot path.
+    void linkActive(bh_net::Task::Handle h) noexcept {
+        h.promise().externalOwner = this;
+        h.promise().externalPrev = nullptr;
+        h.promise().externalNext = activeHead ? activeHead.address() : nullptr;
+        if (activeHead) activeHead.promise().externalPrev = h.address();
+        activeHead = h;
+        activeCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void unlinkActive(bh_net::Task::Handle h) noexcept {
+        if (!isActive(h)) return;
+        void* prev = h.promise().externalPrev;
+        void* next = h.promise().externalNext;
+        if (prev) {
+            bh_net::Task::Handle::from_address(prev).promise().externalNext = next;
+        } else {
+            activeHead = next ? bh_net::Task::Handle::from_address(next)
+                              : bh_net::Task::Handle{};
+        }
+        if (next) {
+            bh_net::Task::Handle::from_address(next).promise().externalPrev = prev;
+        }
+        h.promise().externalOwner = nullptr;
+        h.promise().externalPrev = nullptr;
+        h.promise().externalNext = nullptr;
+        activeCount.fetch_sub(1, std::memory_order_relaxed);
     }
 
     static void startThunk(void* owner, bh_net::Task::Handle h) noexcept {
@@ -622,7 +658,7 @@ struct IoCoroutineLoop {
 
     void startHandle(bh_net::Task::Handle h) noexcept {
         if (stopping.load(std::memory_order_acquire) || !h) return;
-        if (active.insert(h).second) activeCount.fetch_add(1, std::memory_order_relaxed);
+        if (!isActive(h)) linkActive(h);
         resumeWithContext(h);
     }
 
@@ -634,7 +670,7 @@ struct IoCoroutineLoop {
     }
 
     void resumeWithContext(bh_net::Task::Handle h) noexcept {
-        if (stopping.load(std::memory_order_acquire) || !active.contains(h)) return;
+        if (stopping.load(std::memory_order_acquire) || !isActive(h)) return;
         bh_net::detail::CoroutineContextScope scope(&context);
         h.resume();
         if (h.done()) {
@@ -647,14 +683,15 @@ struct IoCoroutineLoop {
                     std::cerr << "bh_net::Task: unknown exception\n";
                 }
             }
-            active.erase(h);
-            activeCount.fetch_sub(1, std::memory_order_relaxed);
+            unlinkActive(h);
             h.destroy();
         }
     }
 
     void addTimer(bh_net::Task::Handle h, std::chrono::steady_clock::time_point deadline) {
-        if (stopping.load(std::memory_order_acquire) || !active.contains(h)) return;
+        if (stopping.load(std::memory_order_acquire) || !isActive(h)) return;
+        deadline = bh_net::coalesceTimerDeadline(deadline, timerBase,
+                                                 std::chrono::steady_clock::now());
         timers.push_back(TimerNode{deadline, h});
         std::push_heap(timers.begin(), timers.end(), TimerLater{});
         if (wakeupTimer == trantor::InvalidTimerId || deadline < wakeupDeadline) {
@@ -694,10 +731,16 @@ struct IoCoroutineLoop {
             wakeupTimer = trantor::InvalidTimerId;
         }
         timers.clear();
-        for (auto h : active) {
-            if (h && !h.done()) h.destroy();
+        while (activeHead) {
+            bh_net::Task::Handle h = activeHead;
+            void* next = h.promise().externalNext;
+            h.promise().externalOwner = nullptr;
+            h.promise().externalPrev = nullptr;
+            h.promise().externalNext = nullptr;
+            h.destroy();
+            activeHead = next ? bh_net::Task::Handle::from_address(next)
+                              : bh_net::Task::Handle{};
         }
-        active.clear();
         activeCount.store(0, std::memory_order_relaxed);
         if (bh_net::detail::currentCoroutineContext == &context) {
             bh_net::detail::currentCoroutineContext = nullptr;
