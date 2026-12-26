@@ -13,3 +13,4 @@ Optional features and targets:
     bh-http[web-ext,gzip-isal]       (prefer Intel ISA-L for web-ext gzip compression)
     bh-http[cluster]  (target: bh::net-cluster — Gateway/Logic RPC, consistent hash ring, session router)
     bh-http[lto]      (Link-Time Optimization, enabled by default; PGO via -DBH_HTTP_ENABLE_PGO / scripts/build-release-pgo.sh)
+    bh-http[tuned]    (Enable -march=x86-64-v3 on x86_64 release builds; for tuned/PGO builds use scripts/build-release-pgo.sh)

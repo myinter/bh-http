@@ -1,7 +1,7 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/bh-http.git"
-    REF "9540a0a827d91195b67e322c935c82aa41827307"
+    REF "e2faeb805071363d8336cb9a77c061494a4deb81"
     HEAD_REF main
 )
 
@@ -15,6 +15,7 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         web-ext BH_HTTP_ENABLE_WEB_EXT
         cluster BH_NET_ENABLE_CLUSTER
         lto     BH_HTTP_ENABLE_LTO
+        tuned   BH_HTTP_ENABLE_X86_64_V3
 )
 
 if("gzip-libdeflate" IN_LIST FEATURES)
