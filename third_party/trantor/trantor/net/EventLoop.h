@@ -167,6 +167,14 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     TimerId runAfter(double delay, Func &&cb);
 
     /**
+     * @brief Run a function at a steady-clock time point (used by coroutine timers).
+     */
+    TimerId runAtSteady(const std::chrono::steady_clock::time_point &when,
+                        const Func &cb);
+    TimerId runAtSteady(const std::chrono::steady_clock::time_point &when,
+                        Func &&cb);
+
+    /**
      * @brief Run a function after a period of time.
      * @note Users could use chrono literals to represent a time duration
      * For example:

@@ -7,6 +7,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+# 发布构建默认优化：LTO + PGO / Release optimization defaults.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/BhHttpOptimizations.cmake)
+
 option(BH_HTTP_ENABLE_JSON "Enable JSON support (yyjson)" ON)
 option(BH_HTTP_ENABLE_H2 "Enable HTTP/2 over TLS using nghttp2" OFF)
 option(BH_HTTP_ENABLE_H3 "Enable HTTP/3 over QUIC using ngtcp2 + nghttp3 + OpenSSL 3.5+" OFF)

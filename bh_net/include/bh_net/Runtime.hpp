@@ -404,6 +404,52 @@ private:
     Handle handle_;
 };
 
+namespace detail {
+// 非 Worker 线程（例如 trantor I/O loop）上的协程执行上下文：
+// 由宿主（Server）注册，bh_net 的 awaitable 通过它把恢复/定时投递回原循环线程，
+// 从而保持协程的线程亲和性而无需让 bh_net 直接依赖 trantor。
+// Coroutine execution context installed by the host on non-Worker threads (for
+// example a trantor I/O loop). Awaitables post resumption/timers back through these
+// hooks so coroutine thread affinity is preserved without a trantor dependency.
+struct CoroutineContext {
+    void* owner = nullptr;
+    void (*start)(void* owner, Task::Handle handle) noexcept = nullptr;
+    void (*resume)(void* owner, Task::Handle handle) noexcept = nullptr;
+    void (*timer)(void* owner, Task::Handle handle,
+                  std::chrono::steady_clock::time_point deadline) noexcept = nullptr;
+};
+
+inline thread_local CoroutineContext* currentCoroutineContext = nullptr;
+
+class CoroutineContextScope {
+public:
+    explicit CoroutineContextScope(CoroutineContext* context) noexcept
+        : previous_(currentCoroutineContext) {
+        currentCoroutineContext = context;
+    }
+    ~CoroutineContextScope() { currentCoroutineContext = previous_; }
+    CoroutineContextScope(const CoroutineContextScope&) = delete;
+    CoroutineContextScope& operator=(const CoroutineContextScope&) = delete;
+
+private:
+    CoroutineContext* previous_;
+};
+
+inline bool canStartCoroutineOnCurrentContext() noexcept {
+    auto* ctx = currentCoroutineContext;
+    return ctx != nullptr && ctx->start != nullptr;
+}
+
+// Transfer ownership of `task` to the current host context. Returns false when no
+// context is installed; in that case `task` keeps ownership.
+inline bool startCoroutineOnCurrentContext(Task& task) noexcept {
+    auto* ctx = currentCoroutineContext;
+    if (!ctx || !ctx->start || !task.valid()) return false;
+    ctx->start(ctx->owner, task.release());
+    return true;
+}
+}  // namespace detail
+
 // Single-threaded bounded coroutine event loop with optional CPU affinity pinning.
 class EventLoop {
 public:
@@ -872,8 +918,17 @@ public:
 
     void await_suspend(Task::Handle handle) {
         EventLoop* loop = loop_ ? loop_ : EventLoop::current();
-        if (!loop) throw std::logic_error("sleepFor requires a Worker EventLoop thread");
-        loop->addTimer(handle, std::chrono::steady_clock::now() + duration_);
+        const auto deadline = std::chrono::steady_clock::now() + duration_;
+        if (loop) {
+            loop->addTimer(handle, deadline);
+            return;
+        }
+        auto* ctx = detail::currentCoroutineContext;
+        if (ctx && ctx->timer) {
+            ctx->timer(ctx->owner, handle, deadline);
+            return;
+        }
+        throw std::logic_error("sleepFor requires a Worker EventLoop or I/O coroutine context");
     }
 
     void await_resume() const noexcept {}

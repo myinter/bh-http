@@ -230,10 +230,10 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
-    // 在剩余预算内预留 kMinReadSize（含 8B 头部偏移恰好落在 16 KiB 的块池桶内），
-    // 连接读缓冲的初始容量与此保持一致，普通大小的请求不会触发扩容；
+    // 在剩余预算内预留 kMinReadSize（含 8B 头部偏移恰好落在 2 KiB 的块池桶内），
+    // 连接读缓冲的初始容量与此保持一致：普通请求一次 readv 读完，大请求自动扩容，
     // 超过 retain 阈值的缓冲会在 retrieveAll 时回收到池中。
-    static constexpr size_t kMinReadSize = 16 * 1024 - kBufferOffset;
+    static constexpr size_t kMinReadSize = 2 * 1024 - kBufferOffset;
     if (maxBytes == 0)
     {
         if (offeredBytes)

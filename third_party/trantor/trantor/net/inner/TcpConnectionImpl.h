@@ -241,10 +241,10 @@ class TcpConnectionImpl : public TcpConnection,
     EventLoop *loop_;
     SegmentedUniquePtr<Channel> ioChannelPtr_;
     SegmentedUniquePtr<Socket> socketPtr_;
-    // 连接读缓冲初始保留 16 KiB（含 8B 头部偏移恰好为 16384B，落在块池 16 KiB 桶内），
-    // 与 MsgBuffer::readFd 的最小可读空间一致；常规 HTTP 请求可在一次 readv 中读完，
-    // 请求结束后保留这块块池内存复用，且连接建立阶段不再触发 std::vector 的堆分配。
-    MsgBuffer readBuffer_{16 * 1024 - MsgBuffer::kBufferOffset};
+    // 连接读缓冲按需增长：初始只保留 2 KiB（含 8B 头部偏移恰好落在块池 2 KiB 桶内），
+    // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，retrieveAll 时
+    // 回收到初始容量，显著降低百万长连接场景的常驻内存。
+    MsgBuffer readBuffer_{2 * 1024 - MsgBuffer::kBufferOffset};
     using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
     WriteQueue writeBufferList_;
     void readCallback();

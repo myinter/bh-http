@@ -1,6 +1,8 @@
 #include "bh_http/HttpParser.hpp"
 #include "SimdScan.hpp"
 
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cctype>
@@ -305,8 +307,20 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (buffer.readableBytes() < contentLength_) {
                 return ParseStatus::NeedMore;
             }
-            current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
-            buffer.retrieve(contentLength_);
+            // Zero-copy body handoff: when the body occupies the whole buffer (no
+            // pipelined bytes follow), move the MsgBuffer storage into a shared
+            // owner referenced by the Request instead of copying the body bytes.
+            static constexpr std::size_t kZeroCopyBodyMinBytes = 4 * 1024;
+            if (contentLength_ >= kZeroCopyBodyMinBytes &&
+                buffer.readableBytes() == contentLength_) {
+                auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
+                current_.borrowBody(std::string_view(owner->peek(), contentLength_), std::move(owner));
+                // The moved-from MsgBuffer is already empty with its initial capacity
+                // preserved; the next read lazily reallocates its storage.
+            } else {
+                current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
+                buffer.retrieve(contentLength_);
+            }
             const bool keepAlive =
                 http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
             out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};

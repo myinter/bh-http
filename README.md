@@ -207,9 +207,9 @@ Call `server.quicStats()` for connection, handshake, memory and rejection counte
 
 **Concurrency, timers and shutdown**
 
-`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。
+`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。
 
-Use `ioThreads` for network threads, `workers` for application threads and `coroutinesPerWorker` for per-worker concurrency. Limit request bodies and queued bytes per connection with `maxBodyBytes` and `maxQueuedResponseBytes`. Most routes default to `Dispatch::Worker`. Keep `Dispatch::Inline` handlers, socket callbacks and timers nonblocking.
+Use `ioThreads` for network threads, `workers` for application threads and `coroutinesPerWorker` for per-worker concurrency. Limit request bodies and queued bytes per connection with `maxBodyBytes` and `maxQueuedResponseBytes`. Most routes default to `Dispatch::Worker`. Keep `Dispatch::Inline` handlers, socket callbacks and timers nonblocking. Async routes (`getAsync`, `postAsync`, ...) accept `Dispatch::Inline` as an optional argument to run the coroutine on the owning I/O loop: `co_await bh_net::sleepFor(duration)` uses a per-I/O-loop coroutine timer heap backed by a single trantor timer, and `co_await offload(...)` / async client continuations post back to the same I/O thread. The default remains the Worker pool.
 
 ```cpp
 server.scheduleAfter(1.0, [] { std::clog << "one second elapsed\n"; });
@@ -525,18 +525,23 @@ End-to-end HTTP/1.1 Keep-Alive benchmark comparing **bh-http (C++20)**, **Hical 
 | **Hical**（同步快路径 `dispatchSync`，2 线程 / Sync fast path, 2T）                             |       56,943 req/s       |        48.7 µs        |       111.2 µs       |
 | **Hical**（协程路径 `co_await`，4 线程 / Coroutine path, 4T）                                   |       49,894 req/s       |        53.8 µs        |       162.7 µs       |
 
-**Production Build Tips: LTO & PGO**
+**Production Build Tips: LTO & PGO（发布构建默认开启 / enabled by default）**
 
-在生产环境发布构建时，开发者可根据自身业务场景按需开启 **LTO（链接时优化）** 与 **PGO（基于剖析的优化）**，无需修改业务代码即可进一步压榨性能：
+发布构建（非 Debug 配置）默认开启 **LTO（链接时优化）** 与 **PGO（基于剖析的优化）**，无需修改业务代码即可进一步压榨性能：
 
-For production releases, you may optionally enable **LTO (Link-Time Optimization)** and **PGO (Profile-Guided Optimization)** to extract additional throughput and lower tail latency without modifying application code:
+For non-Debug release builds, **LTO (Link-Time Optimization)** and **PGO (Profile-Guided Optimization)** are enabled by default:
 
-- **LTO（`-flto` / `-flto=thin`）**：打通 `bh::http`、内置 `trantor` 与业务代码之间的跨文件内联与死代码消除，通常带来 **+3% ~ 8%** 吞吐增益，几乎无维护成本。
-  - **LTO (`-flto` / `-flto=thin`)**: Enables cross-TU inlining and dead-code elimination across `bh::http`, embedded `trantor`, and application code, typically yielding **+3% to +8%** throughput at minimal cost.
-- **PGO（`-fprofile-generate` → 真实流量压测 → `-fprofile-use`）**：基于线上真实热点优化分支预测与指令缓存（I-Cache）布局，在路由匹配、协程调度与端到端长连接场景下通常可进一步带来 **+5% ~ 15%** 的吞吐提升及显著的 P99 延迟下降。
-  - **PGO (`-fprofile-generate` → real workload profiling → `-fprofile-use`)**: Guides branch layout and I-Cache locality using real traffic profiles, typically delivering an additional **+5% to +15%** throughput gain and lower P99 latency on routing, coroutine dispatch, and end-to-end Keep-Alive workloads.
-- **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；框架默认不强制开启 LTO/PGO，交由开发者在生产构建脚本中按需决策。
-  - Always collect PGO profiles using **production-representative traffic** (avoid mixing synthetic fallback paths that skew branch weights). LTO/PGO are intentionally left opt-in so developers can enable them in their own release pipelines.
+- **LTO（`-flto` / `-flto=thin`）**：打通 `bh::http`、内置 `trantor` 与业务代码之间的跨文件内联与死代码消除，通常带来 **+3% ~ 8%** 吞吐增益，几乎无维护成本。`BH_HTTP_ENABLE_LTO=ON`（默认；vcpkg 端口通过默认特性 `lto` 同样开启）。
+- **PGO（`-fprofile-generate` → 真实流量压测 → `-fprofile-use`）**：基于线上真实热点优化分支预测与指令缓存（I-Cache）布局，在路由匹配、协程调度与端到端长连接场景下通常可进一步带来 **+5% ~ 15%** 的吞吐提升及显著的 P99 延迟下降。`BH_HTTP_ENABLE_PGO=ON`（默认）；当未找到 profile 时配置阶段给出提示并回退为 LTO-only。
+- **完整 PGO+LTO 发布构建**：直接使用仓库脚本（默认训练负载为 `bh-bench`，可追加 CMake 目标）：
+  ```bash
+  scripts/build-release-pgo.sh              # 输出 build/release-pgo/
+  JOBS=6 EXTRA_CMAKE_ARGS="-DBH_HTTP_ENABLE_WEB_EXT=ON" scripts/build-release-pgo.sh bh-bench
+  ```
+  脚本执行“Release 插桩构建 → 训练运行 → `llvm-profdata merge`（GCC 使用 `.gcda` 目录）→ Release LTO+PGO 构建”，产物默认位于 `build/release-pgo/`，profile 位于 `build/pgo-profile/`。
+- **可选项**：`-DBH_HTTP_PGO_PROFILE=<file>` 指定已训练的 profile；`-DBH_HTTP_PGO_GENERATE=ON` 手动构建插桩版本；`-DBH_HTTP_ENABLE_X86_64_V3=ON` 在 x86_64 release 启用 `-march=x86-64-v3`（默认关闭以保持可移植二进制）。
+- **实践建议 / Note**：PGO 采样务必使用**贴近线上真实分布的流量**（避免混跑非真实路径导致分支画像失真）；训练 profile 与编译器版本/源码版本绑定，升级编译器或大改源码后请重新运行脚本。
+  - Always collect PGO profiles using **production-representative traffic**. PGO profiles are tied to the compiler and source revision; re-run the script after major compiler or source changes.
 
 ---
 

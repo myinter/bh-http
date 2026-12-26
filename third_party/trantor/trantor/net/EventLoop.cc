@@ -326,6 +326,17 @@ TimerId EventLoop::runAfter(double delay, Func &&cb)
 {
     return runAt(Date::date().after(delay), std::move(cb));
 }
+TimerId EventLoop::runAtSteady(const std::chrono::steady_clock::time_point &when,
+                               const Func &cb)
+{
+    return timerQueue_->addTimer(cb, when, std::chrono::microseconds(0));
+}
+TimerId EventLoop::runAtSteady(const std::chrono::steady_clock::time_point &when,
+                               Func &&cb)
+{
+    return timerQueue_->addTimer(std::move(cb), when,
+                                 std::chrono::microseconds(0));
+}
 TimerId EventLoop::runEvery(double interval, const Func &cb)
 {
     std::chrono::microseconds dur(

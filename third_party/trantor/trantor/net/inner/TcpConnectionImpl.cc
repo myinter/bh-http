@@ -955,8 +955,8 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
         const size_t budget = budgetLimit - sentSoFar;
         len = std::min(len, budget);
         ssize_t nWritten;
-#ifndef _WIN32
         const auto next = nodePtr->nextData().substr(0, budget - len);
+#ifndef _WIN32
         if (!tlsProviderPtr_ && !next.empty())
         {
             iovec parts[] = {{const_cast<char *>(data), len},
@@ -979,7 +979,24 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
         else
 #endif
         {
-            nWritten = writeInLoop(data, len);
+            // TLS gather: a small header+body response is encrypted into one TLS
+            // record (one SSL_write) instead of two records for header and body.
+            // Large bodies stay on the zero-copy path to avoid a full-body copy.
+            static constexpr size_t kTlsGatherMaxBody = 16 * 1024;
+            if (tlsProviderPtr_ && !next.empty() && next.size() <= kTlsGatherMaxBody)
+            {
+                thread_local trantor::MsgBuffer tlsGather;
+                tlsGather.retrieveAll();
+                tlsGather.append(data, len);
+                tlsGather.append(next.data(), next.size());
+                const size_t combined = len + next.size();
+                nWritten = writeInLoop(tlsGather.peek(), combined);
+                len = combined;
+            }
+            else
+            {
+                nWritten = writeInLoop(data, len);
+            }
         }
         if (nWritten >= 0)
         {

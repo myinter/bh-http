@@ -34,6 +34,7 @@
 #include <sys/socket.h>
 #endif
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
@@ -43,6 +44,7 @@
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace bh_http {
@@ -181,7 +183,10 @@ struct Http1Stream final : detail::CancellableStream, std::enable_shared_from_th
     std::weak_ptr<ConnectionContext> context;
     std::uint64_t id = 0;
     std::atomic<bool> submitted{false};
-    bool ready = false;
+    // Set by the producing (Worker) thread with release semantics right after
+    // `response` is filled, so the first loop callback can batch-flush every
+    // response that became ready since the previous turn.
+    std::atomic<bool> ready{false};
     bool keepAlive = true;
     bool isHead = false;
     PooledString origin{BlockMemPool::global()};
@@ -198,46 +203,100 @@ struct Http1Stream final : detail::CancellableStream, std::enable_shared_from_th
     }
 };
 
+// Inline-capacity pending response queue: a single-request keep-alive
+// connection never allocates a std::vector for its one in-flight stream.
+// 内联容量的待发送响应队列：非流水线长连接不会为单个在途流分配堆 vector。
+struct PendingStreams {
+    static constexpr std::size_t kInlineCapacity = 2;
+    std::array<std::shared_ptr<Http1Stream>, kInlineCapacity> inline_{};
+    std::size_t inlineCount_ = 0;
+    std::size_t head_ = 0;
+    std::vector<std::shared_ptr<Http1Stream>> overflow_;
+
+    bool empty() const noexcept { return size() == 0; }
+    std::size_t size() const noexcept {
+        return overflow_.empty() ? (inlineCount_ - head_) : (overflow_.size() - head_);
+    }
+    std::shared_ptr<Http1Stream>& front() noexcept {
+        return overflow_.empty() ? inline_[head_] : overflow_[head_];
+    }
+    void push_back(std::shared_ptr<Http1Stream> stream) {
+        if (overflow_.empty() && inlineCount_ < kInlineCapacity) {
+            inline_[inlineCount_++] = std::move(stream);
+            return;
+        }
+        if (overflow_.empty()) {
+            overflow_.reserve(inlineCount_ + 2);
+            for (std::size_t i = head_; i < inlineCount_; ++i)
+                overflow_.push_back(std::move(inline_[i]));
+            inlineCount_ = 0;
+            head_ = 0;
+        }
+        overflow_.push_back(std::move(stream));
+    }
+    void pop_front() noexcept {
+        if (empty()) return;
+        front().reset();
+        ++head_;
+        if (size() == 0) {
+            if (!overflow_.empty()) {
+                overflow_.clear();
+                std::vector<std::shared_ptr<Http1Stream>>().swap(overflow_);
+            }
+            inlineCount_ = 0;
+            head_ = 0;
+        } else if (!overflow_.empty() && head_ >= 32 && head_ * 2 >= overflow_.size()) {
+            overflow_.erase(overflow_.begin(),
+                            overflow_.begin() + static_cast<std::ptrdiff_t>(head_));
+            head_ = 0;
+        }
+    }
+    void clear() noexcept {
+        for (std::size_t i = head_; i < inlineCount_; ++i) inline_[i].reset();
+        for (std::size_t i = head_; i < overflow_.size(); ++i) overflow_[i].reset();
+        inlineCount_ = 0;
+        head_ = 0;
+        overflow_.clear();
+    }
+    void cancel_all() {
+        while (!empty()) {
+            front()->cancel();
+            pop_front();
+        }
+    }
+};
+
 struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
     HttpParser parser;
 #ifdef BH_HTTP_ENABLE_H2
     std::shared_ptr<Http2Session> h2;
 #endif
     std::shared_ptr<WebSocketConnection> ws;
-    std::vector<std::shared_ptr<Http1Stream>> pending;
-    std::size_t pendingHead = 0;
+    PendingStreams pending;
     // 响应头序列化缓冲：同一连接同一时刻只允许一个响应占用发送队列（flushReady 串行化），
     // 因此整条连接复用一个块池化 MsgBuffer，常规响应头零堆分配、零块池重复分配。
     std::shared_ptr<trantor::MsgBuffer> responseHeader;
-    PooledString allowedOrigin{BlockMemPool::global()};
-    PooledString altSvc{BlockMemPool::global()};
+    // 配置级不可变响应头直接引用 Server::Impl 持有的字符串，避免每连接复制一份。
+    const std::string* allowedOrigin = nullptr;
+    const std::string* altSvc = nullptr;
 
-    bool pendingEmpty() const noexcept { return pendingHead >= pending.size(); }
-    void popPending() noexcept {
-        if (pendingHead < pending.size()) {
-            pending[pendingHead++].reset();
-            if (pendingHead == pending.size()) {
-                pending.clear();
-                pendingHead = 0;
-            } else if (pendingHead >= 64 && pendingHead * 2 >= pending.size()) {
-                const std::size_t live = pending.size() - pendingHead;
-                for (std::size_t i = 0; i < live; ++i) {
-                    pending[i] = std::move(pending[pendingHead + i]);
-                }
-                pending.resize(live);
-                pendingHead = 0;
-            }
-        }
+    bool pendingEmpty() const noexcept { return pending.empty(); }
+    std::string_view allowedOriginView() const noexcept {
+        return allowedOrigin ? std::string_view(*allowedOrigin) : std::string_view{};
+    }
+    std::string_view altSvcView() const noexcept {
+        return altSvc ? std::string_view(*altSvc) : std::string_view{};
     }
     PooledString remoteIp{BlockMemPool::global()};
     std::atomic<std::size_t> remaining;
     std::uint64_t sequence = 0;
     bool closing = false;
 
-    explicit ConnectionContext(const ServerConfig& cfg)
+    ConnectionContext(const ServerConfig& cfg, const std::string& allowedOriginStr,
+                      const std::string& altSvcStr)
         : parser(cfg.maxBodyBytes),
-          allowedOrigin(cfg.allowedOrigin, BlockMemPool::global()),
-          altSvc(detail::altSvc(cfg), BlockMemPool::global()),
+          allowedOrigin(&allowedOriginStr),
+          altSvc(&altSvcStr),
           remaining(cfg.maxQueuedResponseBytes) {
         parser.setForceHeaderMap(cfg.forceHeaderMap);
     }
@@ -250,7 +309,7 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
         stream->id = ++sequence;
         stream->keepAlive = keepAlive;
         stream->isHead = isHead;
-        if (!allowedOrigin.empty() && !origin.empty()) {
+        if (!allowedOriginView().empty() && !origin.empty()) {
             stream->origin = origin;
         }
         pending.push_back(stream);
@@ -260,23 +319,20 @@ struct ConnectionContext : std::enable_shared_from_this<ConnectionContext> {
 
     void flushReady(const trantor::TcpConnectionPtr& conn) {
         // Only one response at a time may occupy the transport write queue.
-        while (!pendingEmpty() && pending[pendingHead]->ready && conn->connected() &&
-               !conn->outputPending()) {
+        while (!pendingEmpty() && pending.front()->ready.load(std::memory_order_acquire) &&
+               conn->connected() && !conn->outputPending()) {
             if (!responseHeader) {
                 responseHeader = make_segmented_shared<trantor::MsgBuffer>(
                     512 - trantor::MsgBuffer::kBufferOffset);
             }
-            auto slot = std::move(pending[pendingHead]);
-            popPending();
+            auto slot = std::move(pending.front());
+            pending.pop_front();
             remaining.fetch_add(slot->reserved);
-            if (!altSvc.empty()) slot->response.addHeader("Alt-Svc", altSvc.view());
+            if (!altSvcView().empty()) slot->response.addHeader("Alt-Svc", altSvcView());
             writeHttpResponse(conn, std::move(slot->response), slot->keepAlive, slot->isHead,
-                              allowedOrigin.view(), slot->origin.view(), responseHeader);
+                              allowedOriginView(), slot->origin.view(), responseHeader);
             if (!slot->keepAlive) {
-                while (!pendingEmpty()) {
-                    pending[pendingHead]->cancel();
-                    popPending();
-                }
+                pending.cancel_all();
                 break;
             }
         }
@@ -301,12 +357,12 @@ StreamResult Http1Stream::sendResponse(Response&& value) {
     } while (!ctx->remaining.compare_exchange_weak(available, available - bytes));
     reserved = bytes;
     response = std::move(value);
+    ready.store(true, std::memory_order_release);
     conn->getLoop()->runInLoop([self = shared_from_this()] {
         if (self->cancelled()) return;
         auto conn = self->connection.lock();
         auto ctx = self->context.lock();
         if (!conn || !ctx) return;
-        self->ready = true;
         ctx->flushReady(conn);
     });
     return StreamResult::Accepted;
@@ -441,6 +497,20 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool, bh_net::
     }
     if (matched.asyncHandler) {
         recycler.active = false;
+        // Dispatch::Inline async routes stay on the current I/O loop: coroutine timers
+        // and offload/async-client continuations resume on that loop via CoroutineContext.
+        if (matched.dispatch == Dispatch::Inline &&
+            bh_net::detail::canStartCoroutineOnCurrentContext()) {
+            try {
+                bh_net::Task task = (*matched.asyncHandler)(std::move(request), std::move(stream));
+                (void)bh_net::detail::startCoroutineOnCurrentContext(task);
+            } catch (const std::exception& e) {
+                std::cerr << "bh_http async handler: " << e.what() << '\n';
+            } catch (...) {
+                std::cerr << "bh_http async handler: unknown exception\n";
+            }
+            return;
+        }
         if (!pool.dispatchLazy([&] {
             return (*matched.asyncHandler)(std::move(request), stream);
         })) {
@@ -505,6 +575,134 @@ auto onLoop(trantor::EventLoop* loop, F fn) {
 
 }  // namespace
 
+// Per-I/O-loop coroutine executor: runs Dispatch::Inline async routes and
+// ClientOpState continuations on the trantor loop thread, with a local timer
+// heap sharing one trantor timer for the earliest deadline.
+// 每个 I/O loop 的协程执行器：在 trantor loop 线程上运行 Dispatch::Inline 异步路由，
+// 并用本地定时器堆 + 单个 trantor 定时器承载大量协程定时器。
+struct IoCoroutineLoop {
+    struct TimerNode {
+        std::chrono::steady_clock::time_point deadline;
+        bh_net::Task::Handle handle;
+    };
+    struct TimerLater {
+        bool operator()(const TimerNode& a, const TimerNode& b) const noexcept {
+            return a.deadline > b.deadline;
+        }
+    };
+
+    trantor::EventLoop* loop = nullptr;
+    bh_net::detail::CoroutineContext context{};
+    std::vector<TimerNode> timers;
+    std::unordered_set<bh_net::Task::Handle> active;
+    trantor::TimerId wakeupTimer = trantor::InvalidTimerId;
+    std::chrono::steady_clock::time_point wakeupDeadline{};
+    std::atomic<bool> stopping{false};
+    std::atomic<std::size_t> activeCount{0};
+
+    explicit IoCoroutineLoop(trantor::EventLoop* target) : loop(target) {
+        context.owner = this;
+        context.start = &IoCoroutineLoop::startThunk;
+        context.resume = &IoCoroutineLoop::resumeThunk;
+        context.timer = &IoCoroutineLoop::timerThunk;
+    }
+
+    static void startThunk(void* owner, bh_net::Task::Handle h) noexcept {
+        static_cast<IoCoroutineLoop*>(owner)->startHandle(h);
+    }
+    static void resumeThunk(void* owner, bh_net::Task::Handle h) noexcept {
+        static_cast<IoCoroutineLoop*>(owner)->postResume(h);
+    }
+    static void timerThunk(void* owner, bh_net::Task::Handle h,
+                           std::chrono::steady_clock::time_point deadline) noexcept {
+        static_cast<IoCoroutineLoop*>(owner)->addTimer(h, deadline);
+    }
+
+    void startHandle(bh_net::Task::Handle h) noexcept {
+        if (stopping.load(std::memory_order_acquire) || !h) return;
+        if (active.insert(h).second) activeCount.fetch_add(1, std::memory_order_relaxed);
+        resumeWithContext(h);
+    }
+
+    // May be called from any thread (e.g. BlockingPool completing offload());
+    // resumption is posted back onto the owning loop thread.
+    void postResume(bh_net::Task::Handle h) noexcept {
+        if (stopping.load(std::memory_order_acquire) || !h) return;
+        loop->queueInLoop([this, h] { resumeWithContext(h); });
+    }
+
+    void resumeWithContext(bh_net::Task::Handle h) noexcept {
+        if (stopping.load(std::memory_order_acquire) || !active.contains(h)) return;
+        bh_net::detail::CoroutineContextScope scope(&context);
+        h.resume();
+        if (h.done()) {
+            if (h.promise().error) {
+                try {
+                    std::rethrow_exception(h.promise().error);
+                } catch (const std::exception& e) {
+                    std::cerr << "bh_net::Task: " << e.what() << '\n';
+                } catch (...) {
+                    std::cerr << "bh_net::Task: unknown exception\n";
+                }
+            }
+            active.erase(h);
+            activeCount.fetch_sub(1, std::memory_order_relaxed);
+            h.destroy();
+        }
+    }
+
+    void addTimer(bh_net::Task::Handle h, std::chrono::steady_clock::time_point deadline) {
+        if (stopping.load(std::memory_order_acquire) || !active.contains(h)) return;
+        timers.push_back(TimerNode{deadline, h});
+        std::push_heap(timers.begin(), timers.end(), TimerLater{});
+        if (wakeupTimer == trantor::InvalidTimerId || deadline < wakeupDeadline) {
+            scheduleWakeup(deadline);
+        }
+    }
+
+    void scheduleWakeup(std::chrono::steady_clock::time_point deadline) {
+        if (wakeupTimer != trantor::InvalidTimerId) {
+            loop->invalidateTimer(wakeupTimer);
+            wakeupTimer = trantor::InvalidTimerId;
+        }
+        wakeupDeadline = deadline;
+        wakeupTimer = loop->runAtSteady(deadline, [this] { onWakeup(); });
+    }
+
+    void onWakeup() {
+        wakeupTimer = trantor::InvalidTimerId;
+        if (stopping.load(std::memory_order_acquire)) return;
+        const auto now = std::chrono::steady_clock::now();
+        while (!timers.empty() && timers.front().deadline <= now) {
+            std::pop_heap(timers.begin(), timers.end(), TimerLater{});
+            const TimerNode node = timers.back();
+            timers.pop_back();
+            resumeWithContext(node.handle);
+        }
+        if (wakeupTimer == trantor::InvalidTimerId && !timers.empty()) {
+            scheduleWakeup(timers.front().deadline);
+        }
+    }
+
+    // Must run on the owning loop thread before the loop is destroyed.
+    void cleanup() {
+        stopping.store(true, std::memory_order_release);
+        if (wakeupTimer != trantor::InvalidTimerId) {
+            loop->invalidateTimer(wakeupTimer);
+            wakeupTimer = trantor::InvalidTimerId;
+        }
+        timers.clear();
+        for (auto h : active) {
+            if (h && !h.done()) h.destroy();
+        }
+        active.clear();
+        activeCount.store(0, std::memory_order_relaxed);
+        if (bh_net::detail::currentCoroutineContext == &context) {
+            bh_net::detail::currentCoroutineContext = nullptr;
+        }
+    }
+};
+
 struct Server::Impl {
     trantor::EventLoopThread mainLoopThread;
     trantor::EventLoop* mainLoop = nullptr;
@@ -515,6 +713,8 @@ struct Server::Impl {
     std::unique_ptr<bh_net::CoroutinePool> tcpPool;
     std::unique_ptr<bh_net::CoroutinePool> udpPool;
     std::unique_ptr<bh_net::BlockingPool> blockingPool;
+    std::unique_ptr<IoCoroutineLoop> mainCoroutineLoop;
+    std::vector<std::unique_ptr<IoCoroutineLoop>> ioCoroutineLoops;
     ThreadAffinitySelector affinity;
     std::vector<unsigned> activeClusters;
     bool runtimeReady = false;
@@ -574,6 +774,17 @@ struct Server::Impl {
         if (pool) pool->stop();
         if (blockingPool) blockingPool->stop();
     }
+
+    void cleanupCoroutineLoops() {
+        for (auto& state : ioCoroutineLoops) {
+            if (state && state->loop) {
+                onLoop(state->loop, [p = state.get()] { p->cleanup(); });
+            }
+        }
+        if (mainCoroutineLoop && mainLoop) {
+            onLoop(mainLoop, [p = mainCoroutineLoop.get()] { p->cleanup(); });
+        }
+    }
 #ifdef BH_HTTP_ENABLE_H3
     std::shared_ptr<detail::QuicResources> quicResources;
     std::unique_ptr<Http3Server> h3;
@@ -600,6 +811,8 @@ struct Server::Impl {
     };
     Server* owner = nullptr;
     std::atomic<std::size_t> timerCursor{0};
+    std::string allowedOriginHeader;
+    std::string altSvcHeader;
     std::mutex listenerMutex;
     std::vector<std::unique_ptr<HttpListenerRecord>> listeners;
 
@@ -632,7 +845,8 @@ struct Server::Impl {
 
         auto onConnection = [this, dispatch, &config](const trantor::TcpConnectionPtr& conn) {
             if (conn->connected()) {
-                auto ctx = make_segmented_shared<ConnectionContext>(config);
+                auto ctx = make_segmented_shared<ConnectionContext>(
+                    config, allowedOriginHeader, altSvcHeader);
                 conn->setContext(ctx);
 #ifdef BH_HTTP_ENABLE_H2
                 if (conn->applicationProtocol() == "h2") {
@@ -646,11 +860,7 @@ struct Server::Impl {
 #ifdef BH_HTTP_ENABLE_H2
                     if (ctx->h2) ctx->h2->disconnect();
 #endif
-                    for (std::size_t i = ctx->pendingHead; i < ctx->pending.size(); ++i) {
-                        ctx->pending[i]->cancel();
-                    }
-                    ctx->pending.clear();
-                    ctx->pendingHead = 0;
+                    ctx->pending.cancel_all();
                     if (ctx->ws) ctx->ws->onDisconnected();
                 }
                 conn->clearContext();
@@ -688,7 +898,7 @@ struct Server::Impl {
             };
             if (ctx->remoteIp.empty()) ctx->remoteIp = conn->peerAddr().toIp();
             while (!ctx->closing && buf->readableBytes() && !stopped) {
-                if (ctx->pending.size() - ctx->pendingHead >= config.maxPipelineDepth) {
+                if (ctx->pending.size() >= config.maxPipelineDepth) {
                     fail(Status::ServiceUnavailable);
                     return;
                 }
@@ -1028,6 +1238,12 @@ void Server::prepareRuntime() {
     if (impl_->runtimeReady) return;
     if (impl_->stopped) throw std::logic_error("Server stopped");
     bh_net::CoroutinePool::configureHugePages(config_.hugePages);
+    if (!impl_->mainCoroutineLoop) {
+        impl_->mainCoroutineLoop = std::make_unique<IoCoroutineLoop>(impl_->mainLoop);
+        onLoop(impl_->mainLoop, [c = impl_->mainCoroutineLoop.get()] {
+            bh_net::detail::currentCoroutineContext = &c->context;
+        });
+    }
     // A narrow pool limits the number of active clusters for all protocols.
     // Truncating each role independently can strand an entire I/O domain.
     unsigned limit = 0;
@@ -1122,12 +1338,24 @@ void Server::prepareRuntime() {
     impl_->ioLoopPool = std::make_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
     impl_->ioLoopPool->start();
     auto loops = impl_->ioLoopPool->getLoops();
+    impl_->ioCoroutineLoops.clear();
+    impl_->ioCoroutineLoops.reserve(loops.size());
+    for (auto* loop : loops) {
+        auto state = std::make_unique<IoCoroutineLoop>(loop);
+        auto* ptr = state.get();
+        onLoop(loop, [ptr] {
+            bh_net::detail::currentCoroutineContext = &ptr->context;
+        });
+        impl_->ioCoroutineLoops.push_back(std::move(state));
+    }
     auto missing = impl_->activeClusters;
     for (unsigned i = 0; i < loops.size(); ++i) {
         const auto cluster = impl_->bindIo(loops[i], ThreadRole::HttpIo, i, ioThreads, pinned);
         std::erase(missing, cluster);
     }
     if (!missing.empty()) throw std::invalid_argument("Missing local HTTP I/O thread");
+    impl_->allowedOriginHeader = config_.allowedOrigin;
+    impl_->altSvcHeader = detail::altSvc(config_);
     impl_->controller = std::thread([this] {
         impl_->stopped.wait(false);
         drain();
@@ -1279,6 +1507,7 @@ void Server::drain() {
 #ifdef BH_HTTP_ENABLE_H3
         if (impl_->h3) onLoop(impl_->mainLoop, [this] { impl_->h3.reset(); });
 #endif
+        impl_->cleanupCoroutineLoops();
         for (auto& srv : impl_->httpServers) {
             srv->stop();
         }
@@ -1289,6 +1518,7 @@ void Server::drain() {
         impl_->httpServerLoops.clear();
     } else {
         impl_->stopAllPools();
+        impl_->cleanupCoroutineLoops();
     }
     impl_->tcpEndpoints.clear();
     for (auto& udp : impl_->udpEndpoints) udp->stop();

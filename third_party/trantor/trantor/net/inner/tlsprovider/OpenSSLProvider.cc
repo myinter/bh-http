@@ -352,6 +352,13 @@ struct SSLContext
         if (ctx_ == nullptr)
             throw std::runtime_error("Failed to create SSL context");
 
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
+        // kTLS: let OpenSSL offload record encryption/decryption to the Linux
+        // kernel when the cipher and kernel support it; otherwise it silently
+        // falls back to userspace TLS.
+        SSL_CTX_set_options(ctx_.get(), SSL_OP_ENABLE_KTLS);
+#endif
+
         // Establish Trantor's defaults first. Explicit SSL configuration
         // commands below are the final override.
         if (SSL_CTX_set_cipher_list(ctx_.get(),
@@ -843,7 +850,8 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
-                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                         SSL_MODE_RELEASE_BUFFERS);
         if (!contextPtr_->isServer && !contextPtr_->hostname.empty() &&
             !internal::isIpLiteral(contextPtr_->hostname))
             SSL_set_tlsext_host_name(ssl_, contextPtr_->hostname.c_str());
@@ -1642,6 +1650,19 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
         SSL_CTX_sess_set_new_cb(ctx->ctx(), &OpenSSLProvider::newSession);
 #else
         SSL_CTX_set_session_cache_mode(ctx->ctx(), SSL_SESS_CACHE_OFF);
+#endif
+    }
+    else if (!ctx->certificateProvider)
+    {
+        // Stateless server-side session tickets only: tickets are issued and
+        // resumed without keeping per-connection sessions in the internal
+        // server cache. Dynamic SNI certificate providers stay on the strict
+        // NO_TICKET path configured above.
+        SSL_CTX_set_session_cache_mode(ctx->ctx(),
+                                       SSL_SESS_CACHE_SERVER |
+                                           SSL_SESS_CACHE_NO_INTERNAL_STORE);
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+        SSL_CTX_set_num_tickets(ctx->ctx(), 2);
 #endif
     }
 

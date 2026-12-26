@@ -233,7 +233,7 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
 }
 
 void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
-                           std::vector<Middleware> groupMiddlewares) {
+                           std::vector<Middleware> groupMiddlewares, Dispatch dispatch) {
     PathSegments segments;
     splitPath(pattern, segments);
     Node* node = root_.get();
@@ -268,7 +268,7 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
 
     for (auto& existing : node->handlers) {
         if (existing.method == method) {
-            existing.dispatch = Dispatch::Worker;
+            existing.dispatch = dispatch;
             existing.handler = nullptr;
             existing.asyncHandler = std::move(handler);
             existing.middlewares = std::move(groupMiddlewares);
@@ -276,7 +276,7 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
         }
     }
     node->handlers.push_back(RouteEntry{
-        method, Dispatch::Worker, nullptr, std::move(handler), std::move(groupMiddlewares)});
+        method, dispatch, nullptr, std::move(handler), std::move(groupMiddlewares)});
 }
 
 RouteRef Router::matchRef(Method method, std::string_view path, PathParams& params) const {

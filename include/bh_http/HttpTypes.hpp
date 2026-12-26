@@ -151,10 +151,18 @@ public:
 
     std::string_view body() const noexcept { return borrowedBody_.value_or(body_.view()); }
     void borrowBody(std::string_view bytes) noexcept { borrowedBody_ = bytes; }
+    // Borrow body bytes backed by an externally owned block (e.g. the detached
+    // connection read buffer for large Content-Length requests): the owner keeps
+    // the storage alive until the Request is reused or destroyed, avoiding a copy.
+    void borrowBody(std::string_view bytes, std::shared_ptr<const void> owner) noexcept {
+        borrowedBody_ = bytes;
+        borrowedBodyOwner_ = std::move(owner);
+    }
     PooledString& mutableBody() {
         if (borrowedBody_) {
             body_ = *borrowedBody_;
             borrowedBody_.reset();
+            borrowedBodyOwner_.reset();
         }
         return body_;
     }
@@ -243,6 +251,7 @@ public:
     void resetForReuse(Method m = Method::Get, std::string_view target = "/") {
         method_ = m;
         borrowedBody_.reset();
+        borrowedBodyOwner_.reset();
         remoteIp_.clear();
         flatHeaderCount_ = 0;
         flatQueryCount_ = 0;
@@ -431,6 +440,7 @@ private:
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
     std::optional<std::string_view> borrowedBody_;
+    std::shared_ptr<const void> borrowedBodyOwner_;
     PooledString remoteIp_{BlockMemPool::global()};
     PooledString headerArena_{BlockMemPool::global()};
     std::array<HeaderSlice, kFlatHeaderMaxCount> flatHeaders_{};

@@ -186,6 +186,8 @@ public:
     bool tryComplete(Result res) {
         std::coroutine_handle<> toResume;
         EventLoop* originLoop = nullptr;
+        detail::CoroutineContext resumeContext{};
+        bool hasResumeContext = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (completed_) return false;
@@ -193,10 +195,17 @@ public:
             result_ = std::move(res);
             toResume = std::exchange(waiter_, {});
             originLoop = originLoop_;
+            if (!originLoop && hasResumeContext_) {
+                resumeContext = resumeContext_;
+                hasResumeContext = true;
+            }
         }
         if (toResume) {
             if (originLoop) {
                 originLoop->resume(Task::Handle::from_address(toResume.address()));
+            } else if (hasResumeContext && resumeContext.resume) {
+                resumeContext.resume(resumeContext.owner,
+                                     Task::Handle::from_address(toResume.address()));
             } else {
                 toResume.resume();
             }
@@ -215,6 +224,13 @@ public:
         if (completed_) return false;
         waiter_ = h;
         originLoop_ = originLoop;
+        if (!originLoop_) {
+            if (auto* ctx = detail::currentCoroutineContext;
+                ctx && ctx->resume) {
+                resumeContext_ = *ctx;
+                hasResumeContext_ = true;
+            }
+        }
         return true;
     }
 
@@ -229,6 +245,8 @@ private:
     Result result_{};
     std::coroutine_handle<> waiter_{};
     EventLoop* originLoop_ = nullptr;
+    detail::CoroutineContext resumeContext_{};
+    bool hasResumeContext_ = false;
 };
 
 // C++20 coroutine awaitable returned by async TcpClient / UdpClient / HttpClient operations.

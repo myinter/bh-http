@@ -56,7 +56,8 @@ public:
                   std::vector<Middleware> groupMiddlewares = {});
 
     void addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
-                       std::vector<Middleware> groupMiddlewares = {});
+                       std::vector<Middleware> groupMiddlewares = {},
+                       Dispatch dispatch = Dispatch::Worker);
 
     void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
         addRoute(Method::Get, pattern, std::move(handler), dispatch);
@@ -74,17 +75,21 @@ public:
         addRoute(Method::Options, pattern, std::move(handler), dispatch);
     }
 
-    void getAsync(std::string_view pattern, AsyncHandler handler) {
-        addAsyncRoute(Method::Get, pattern, std::move(handler));
+    void getAsync(std::string_view pattern, AsyncHandler handler,
+                  Dispatch dispatch = Dispatch::Worker) {
+        addAsyncRoute(Method::Get, pattern, std::move(handler), {}, dispatch);
     }
-    void postAsync(std::string_view pattern, AsyncHandler handler) {
-        addAsyncRoute(Method::Post, pattern, std::move(handler));
+    void postAsync(std::string_view pattern, AsyncHandler handler,
+                   Dispatch dispatch = Dispatch::Worker) {
+        addAsyncRoute(Method::Post, pattern, std::move(handler), {}, dispatch);
     }
-    void putAsync(std::string_view pattern, AsyncHandler handler) {
-        addAsyncRoute(Method::Put, pattern, std::move(handler));
+    void putAsync(std::string_view pattern, AsyncHandler handler,
+                  Dispatch dispatch = Dispatch::Worker) {
+        addAsyncRoute(Method::Put, pattern, std::move(handler), {}, dispatch);
     }
-    void deleteAsync(std::string_view pattern, AsyncHandler handler) {
-        addAsyncRoute(Method::Delete, pattern, std::move(handler));
+    void deleteAsync(std::string_view pattern, AsyncHandler handler,
+                     Dispatch dispatch = Dispatch::Worker) {
+        addAsyncRoute(Method::Delete, pattern, std::move(handler), {}, dispatch);
     }
 
     RouteGroup group(std::string prefix, std::vector<Middleware> middlewares = {});
