@@ -28,6 +28,22 @@
 
 using namespace trantor;
 
+MsgBuffer::MsgBuffer(size_t len, LazyInit)
+    : head_(0),
+      initCap_(len),
+      tail_(0)
+{
+}
+
+void MsgBuffer::releaseStorage() noexcept
+{
+    storage_ = BlockMemPool::ByteBlock{};
+    data_ = nullptr;
+    capacity_ = 0;
+    head_ = 0;
+    tail_ = 0;
+}
+
 void MsgBuffer::allocateStorage(size_t bytes)
 {
     storage_ = BlockMemPool::global().allocate(bytes);

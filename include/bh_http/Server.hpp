@@ -67,6 +67,13 @@ struct ServerConfig {
     // 默认监听接口与服务端所有接口的接收缓冲初始容量（默认 1024 B，含 8B 预留偏移）；
     // 额外 HTTP 监听与 TCP 接口可在注册时单独覆盖。
     std::size_t initialReadBufferBytes = trantor::MsgBuffer::kDefaultInitialReadBufferBytes;
+    // 连接级 socket 选项（默认保持原有行为）；CON-1M 等长连接场景建议关闭 tcpKeepAlive。
+    bool tcpNoDelay = true;
+    bool tcpKeepAlive = true;
+    // 可选 TLS 1.3 cipher suites 优先级（OpenSSL 格式，例如
+    // "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384"）；
+    // 为空时使用 OpenSSL 默认顺序。
+    std::string tls13CipherSuites;
     std::size_t maxWsMessageBytes = 4 * 1024 * 1024;
     unsigned idleTimeoutSeconds = 30;
     std::string hugePages = "off";

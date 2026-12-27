@@ -125,24 +125,23 @@ namespace bh_http
             return false;
         }
 
-        // Inline 快速路径：常见小响应（无文件、无 Set-Cookie/额外头、非 CORS 分支）
-        // 直接序列化到栈缓冲并一次 send，避免创建 Http1Stream 与连接级 responseHeader。
-        // 返回 false 时由调用方回退到通用流路径，保证行为完全一致。
+        // Inline 快速路径：同步小响应直接序列化到栈缓冲并一次 send，覆盖
+        // Content-Type/Cache-Control/Set-Cookie/额外头/CORS 与内联正文；
+        // 无文件、非 204/HEAD 且总长不超过 1024 B 时完全避免创建 Http1Stream
+        // 与连接级 responseHeader；超出此范围回退通用流路径。
         bool tryWriteSimpleHttpResponse(const trantor::TcpConnectionPtr &conn,
                                         const Response &res,
                                         bool keepAlive,
                                         std::string_view allowedOrigin,
-                                        std::string_view requestOrigin)
+                                        std::string_view requestOrigin,
+                                        std::string_view altSvc)
         {
             if (!conn || !conn->connected())
                 return true;
-            if (res.status() == Status::NoContent || !res.filePath().empty() || res.fileSize() != 0 ||
-                !res.setCookieHeader().empty() || !res.extraHeaders().empty())
-                return false;
-            if (!allowedOrigin.empty() && requestOrigin == allowedOrigin)
+            if (res.status() == Status::NoContent || !res.filePath().empty() || res.fileSize() != 0)
                 return false;
             const auto body = res.body();
-            std::array<char, 512> out{};
+            std::array<char, 1024> out{};
             std::size_t used = 0;
             auto append = [&](std::string_view sv) -> bool
             {
@@ -172,6 +171,32 @@ namespace bh_http
             if (!res.cacheControl().empty() && !hasHeaderControl(res.cacheControl()))
             {
                 if (!append("\r\nCache-Control: ") || !append(res.cacheControl()))
+                    return false;
+            }
+            if (!res.setCookieHeader().empty() && !hasHeaderControl(res.setCookieHeader()))
+            {
+                if (!append("\r\nSet-Cookie: ") || !append(res.setCookieHeader()))
+                    return false;
+            }
+            if (!allowedOrigin.empty() && requestOrigin == allowedOrigin &&
+                !hasHeaderControl(allowedOrigin))
+            {
+                if (!append("\r\nAccess-Control-Allow-Origin: ") ||
+                    !append(allowedOrigin) ||
+                    !append("\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin"))
+                    return false;
+            }
+            for (const auto &[name, value] : res.extraHeaders())
+            {
+                if (name.empty() || hasHeaderControl(name.view()) || hasHeaderControl(value.view()))
+                    continue;
+                if (!append("\r\n") || !append(name.view()) || !append(": ") ||
+                    !append(value.view()))
+                    return false;
+            }
+            if (!altSvc.empty())
+            {
+                if (!append("\r\nAlt-Svc: ") || !append(altSvc))
                     return false;
             }
             if (!append(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n"
@@ -486,16 +511,29 @@ namespace bh_http
                 while (!pendingEmpty() && pending.front()->ready.load(std::memory_order_acquire) &&
                        conn->connected() && !conn->outputPending())
                 {
+                    auto slot = std::move(pending.front());
+                    pending.pop_front();
+                    remaining.fetch_add(slot->reserved);
+                    // 同步/Worker 小响应同样免分配连接级 responseHeader：直接栈缓冲直写。
+                    if (!slot->isHead &&
+                        tryWriteSimpleHttpResponse(conn, slot->response, slot->keepAlive,
+                                                   allowedOriginView(), slot->origin.view(),
+                                                   altSvcView()))
+                    {
+                        if (!slot->keepAlive)
+                        {
+                            pending.cancel_all();
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!altSvcView().empty())
+                        slot->response.addHeader("Alt-Svc", altSvcView());
                     if (!responseHeader)
                     {
                         responseHeader = make_segmented_shared<trantor::MsgBuffer>(
                             512 - trantor::MsgBuffer::kBufferOffset);
                     }
-                    auto slot = std::move(pending.front());
-                    pending.pop_front();
-                    remaining.fetch_add(slot->reserved);
-                    if (!altSvcView().empty())
-                        slot->response.addHeader("Alt-Svc", altSvcView());
                     writeHttpResponse(conn, std::move(slot->response), slot->keepAlive, slot->isHead,
                                       allowedOriginView(), slot->origin.view(), responseHeader);
                     if (!slot->keepAlive)
@@ -1384,7 +1422,8 @@ namespace bh_http
                             RequestRecycler recycler{item.request};
                             Response res = executeRouteRef(matched, item.request);
                             if (tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
-                                                           ctx->allowedOriginView(), origin))
+                                                           ctx->allowedOriginView(), origin,
+                                                           ctx->altSvcView()))
                             {
                                 if (!item.keepAlive)
                                 {
@@ -1410,6 +1449,8 @@ namespace bh_http
                 auto srv = std::make_unique<trantor::TcpServer>(
                     acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
                 srv->setInitialReadBufferBytes(readBufferBytes);
+                srv->setTcpNoDelay(config.tcpNoDelay);
+                srv->setTcpKeepAlive(config.tcpKeepAlive);
                 if (attachIoPool)
                     srv->setIoLoops(ioLoops);
                 if (config.idleTimeoutSeconds > 0)
@@ -1419,6 +1460,7 @@ namespace bh_http
                     auto policy = trantor::TLSPolicy::defaultServerPolicy(spec.tlsCertPath, spec.tlsKeyPath);
                     policy->setEnableKtls(config.tlsEnableKtls)
                         .setEnableSessionTickets(config.tlsEnableSessionTickets)
+                        .setTls13CipherSuites(config.tls13CipherSuites)
                         .setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
                                                            : std::vector<std::string>{"http/1.1"});
                     srv->enableSSL(std::move(policy));

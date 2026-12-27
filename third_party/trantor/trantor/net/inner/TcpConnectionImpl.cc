@@ -84,18 +84,36 @@ static bool isTrackedPendingNode(const BufferNodePtr &node) noexcept
     return node && !node->isFile() && !node->isStream() && !node->isAsync();
 }
 
+TcpConnectionImpl::KickoffEntry::KickoffEntry(
+    const std::shared_ptr<TcpConnectionImpl> &conn)
+    : conn_(conn)
+{
+}
+
+TcpConnectionImpl::KickoffEntry::~KickoffEntry()
+{
+    auto conn = conn_.lock();
+    if (conn)
+    {
+        conn->onKickoffExpired();
+    }
+}
+
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
                                      const InetAddress &peerAddr,
                                      TLSPolicyPtr policy,
                                      SSLContextPtr ctx,
-                                     size_t initialReadBufferBytes)
+                                     size_t initialReadBufferBytes,
+                                     bool tcpNoDelay,
+                                     bool tcpKeepAlive)
     : loop_(loop),
       ioChannelPtr_(make_segmented_unique<Channel>(loop, socketfd)),
       socketPtr_(make_segmented_unique<Socket>(socketfd)),
       readBuffer_(initialReadBufferBytes > MsgBuffer::kBufferOffset
                       ? initialReadBufferBytes - MsgBuffer::kBufferOffset
-                      : size_t{0}),
+                      : size_t{0},
+                  MsgBuffer::LazyInit{}),
       peerAddr_(peerAddr)
 {
     LOG_TRACE << "new connection:" << peerAddr.toIpPort();
@@ -103,10 +121,14 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
     ioChannelPtr_->setWriteCallback([this]() { writeCallback(); });
     ioChannelPtr_->setCloseCallback([this]() { handleClose(); });
     ioChannelPtr_->setErrorCallback([this]() { handleError(); });
-    socketPtr_->setKeepAlive(true);
+    // 连接级 socket 选项可由监听接口配置：CON-1M 等长连接场景可关闭
+    // 内核 keepalive 以省去 1M socket 的定时器与 setsockopt 开销。
+    if (tcpKeepAlive)
+        socketPtr_->setKeepAlive(true);
     // HTTP/1.1 短响应、TLS 记录和 WebSocket 小帧经常需要多次 write；
     // 默认关闭 Nagle，避免等待对端 ACK / delayed ACK 造成的延迟抖动。
-    socketPtr_->setTcpNoDelay(true);
+    if (tcpNoDelay)
+        socketPtr_->setTcpNoDelay(true);
 
     if (policy != nullptr)
     {
@@ -263,20 +285,45 @@ void TcpConnectionImpl::readCallback()
 }
 void TcpConnectionImpl::extendLife()
 {
+    // 懒过期：每次活动只刷新最近活动时间，不再每秒向 TimingWheel 重复插入条目。
+    // 条目到期时 onKickoffExpired() 根据 lastActiveTime_ 决定关闭或续挂剩余超时，
+    // 每连接常驻条目数从约 timeout 个降为 1 个。
     if (idleTimeout_ > 0)
     {
-        auto now = Date::date();
-        if (now < lastTimingWheelUpdateTime_.after(1.0))
-            return;
-        lastTimingWheelUpdateTime_ = now;
-        auto entry = kickoffEntry_.lock();
-        if (entry)
+        lastActiveTime_ = Date::date();
+    }
+}
+
+void TcpConnectionImpl::onKickoffExpired()
+{
+    if (idleTimeout_ == 0 || status_ != ConnStatus::Connected)
+        return;
+    const auto now = Date::date();
+    const auto deadline = lastActiveTime_.after(static_cast<double>(idleTimeout_));
+    if (now < deadline)
+    {
+        auto timingWheel = timingWheelWeakPtr_.lock();
+        if (timingWheel)
         {
-            auto timingWheelPtr = timingWheelWeakPtr_.lock();
-            if (timingWheelPtr)
-                timingWheelPtr->insertEntry(idleTimeout_, entry);
+            const int64_t remainingUs =
+                deadline.microSecondsSinceEpoch() - now.microSecondsSinceEpoch();
+            size_t delaySeconds = static_cast<size_t>(
+                (remainingUs + Date::MICRO_SECONDS_PER_SEC - 1) / Date::MICRO_SECONDS_PER_SEC);
+            if (delaySeconds == 0)
+                delaySeconds = 1;
+            auto entry = make_segmented_shared<KickoffEntry>(
+                std::static_pointer_cast<TcpConnectionImpl>(shared_from_this()));
+            kickoffEntry_ = entry;
+            // 到期的旧条目标志连接已空闲至少一个超时周期：归还空闲读缓冲，
+            // 下次有数据时按配置的初始容量重新按需分配。
+            if (readBuffer_.readableBytes() == 0 && !encryptionPending_ &&
+                !tlsHandshakePending_)
+                readBuffer_.releaseStorage();
+            timingWheel->insertEntry(delaySeconds, entry);
+            return;
         }
     }
+    forceClose();
 }
 bool TcpConnectionImpl::outputPending() const
 {
@@ -1401,6 +1448,7 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
                 kickoffEntry_ = entry;
                 idleTimeout_ = idleTimeoutBackup_;
                 idleTimeoutBackup_ = 0;
+                lastActiveTime_ = Date::date();
                 timingWheel->insertEntry(idleTimeout_, std::move(entry));
             }
         }

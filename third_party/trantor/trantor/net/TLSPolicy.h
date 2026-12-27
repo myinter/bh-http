@@ -218,6 +218,16 @@ struct TRANTOR_EXPORT TLSPolicy final
         enableSessionTickets_ = enable;
         return *this;
     }
+    // TLS 1.3 cipher suites preference (OpenSSL colon-separated list); empty keeps default.
+    TLSPolicy &setTls13CipherSuites(std::string suites)
+    {
+        tls13CipherSuites_ = std::move(suites);
+        return *this;
+    }
+    const std::string &getTls13CipherSuites() const
+    {
+        return tls13CipherSuites_;
+    }
     bool getUseOldTLS() const
     {
         return useOldTLS_;
@@ -313,6 +323,7 @@ struct TRANTOR_EXPORT TLSPolicy final
     bool requirePeerCertificate_ = false;
     std::string certificatePem_;
     std::string privateKeyPem_;
+    std::string tls13CipherSuites_;
     ServerCertificateProvider serverCertificateProvider_;
 };
 using TLSPolicyPtr = std::shared_ptr<TLSPolicy>;

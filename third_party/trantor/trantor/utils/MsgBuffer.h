@@ -52,6 +52,11 @@ class TRANTOR_EXPORT MsgBuffer
      * @param len The initial size of the buffer.
      */
     explicit MsgBuffer(size_t len = TRANTOR_BUFFER_DEFAULT_LENGTH);
+    // 延迟分配构造：只记录初始容量，首次写入或 readFd 时才向块池申请存储。
+    struct LazyInit
+    {
+    };
+    MsgBuffer(size_t len, LazyInit);
     MsgBuffer(const MsgBuffer &other);
     MsgBuffer &operator=(const MsgBuffer &other);
     MsgBuffer(MsgBuffer &&other) noexcept;
@@ -269,6 +274,8 @@ class TRANTOR_EXPORT MsgBuffer
      *
      */
     void retrieveAll();
+    // 将底层块归还内存池并恢复为未分配状态（保留 initCap_ 供下次按需重建）。
+    void releaseStorage() noexcept;
 
     /**
      * @brief Remove some bytes in the buffer.

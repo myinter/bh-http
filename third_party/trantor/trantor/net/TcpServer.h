@@ -132,6 +132,9 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
         initialReadBufferBytes_ = bytes;
     }
     size_t initialReadBufferBytes() const noexcept { return initialReadBufferBytes_; }
+    // 连接级 socket 选项：可按监听接口关闭 SO_KEEPALIVE / TCP_NODELAY。
+    void setTcpNoDelay(bool on) noexcept { tcpNoDelay_ = on; }
+    void setTcpKeepAlive(bool on) noexcept { tcpKeepAlive_ = on; }
 
     /**
      * @brief Set the message callback.
@@ -329,6 +332,8 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
 #endif
     bool started_{false};
     size_t initialReadBufferBytes_{MsgBuffer::kDefaultInitialReadBufferBytes};
+    bool tcpNoDelay_{true};
+    bool tcpKeepAlive_{true};
     TLSPolicyPtr policyPtr_{nullptr};
     SSLContextPtr sslContextPtr_{nullptr};
 };

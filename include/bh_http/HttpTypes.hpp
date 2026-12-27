@@ -131,9 +131,9 @@ public:
     // buffer for L1 cache locality; automatically promote to PooledHashMap if exceeded.
     // 方式 B 扁平 Arena 门槛：常规小请求将所有 Header 连续存入单块内存以吃满 L1 Cache；
     // 超出条目数或总字节数门槛时自动升级回退到 PooledHashMap。
-    static constexpr std::size_t kFlatHeaderMaxCount = 32;
+    static constexpr std::size_t kFlatHeaderMaxCount = 16;
     static constexpr std::size_t kFlatHeaderMaxBytes = 4096;
-    static constexpr std::size_t kFlatQueryMaxCount = 16;
+    static constexpr std::size_t kFlatQueryMaxCount = 8;
     static constexpr std::size_t kFlatQueryMaxBytes = 1024;
 
     Request(Method method = Method::Get, std::string_view target = "/")

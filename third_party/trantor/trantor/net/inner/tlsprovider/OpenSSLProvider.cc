@@ -1498,6 +1498,14 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
 #else
     (void)policy.getEnableKtls();
 #endif
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (!policy.getTls13CipherSuites().empty())
+    {
+        if (SSL_CTX_set_ciphersuites(ctx->ctx(),
+                                     policy.getTls13CipherSuites().c_str()) != 1)
+            throw std::runtime_error("Failed to select TLS 1.3 cipher suites");
+    }
+#endif
     // Everything used by a connection is captured in the shared context.
     // TcpServer snapshots this context in enableSSL(), just like Botan does.
     ctx->certificateProvider = policy.getServerCertificateProvider();

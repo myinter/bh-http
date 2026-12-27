@@ -39,7 +39,8 @@ int main() {
     r.setHeader(std::string(2048, 'x'), r.header("source"));
     check(r.header(std::string(2048, 'x')) == "payload");
     r.setHeader("source", "updated");
-    for (int i = 0; i < 30; ++i) r.setHeader(std::to_string(i), "v");
+    for (std::size_t i = 0; i + 2 < Request::kFlatHeaderMaxCount; ++i)
+        r.setHeader(std::to_string(i), "v");
     check(!r.isUsingHeaderMap());
     r.setHeader("copy", r.header("source"));
     check(r.isUsingHeaderMap() && r.header("copy") == "updated");

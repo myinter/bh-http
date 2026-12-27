@@ -44,25 +44,15 @@ class TcpConnectionImpl : public TcpConnection,
     class KickoffEntry
     {
       public:
-        explicit KickoffEntry(const std::weak_ptr<TcpConnection> &conn)
-            : conn_(conn)
-        {
-        }
+        explicit KickoffEntry(const std::shared_ptr<TcpConnectionImpl> &conn);
         void reset()
         {
             conn_.reset();
         }
-        ~KickoffEntry()
-        {
-            auto conn = conn_.lock();
-            if (conn)
-            {
-                conn->forceClose();
-            }
-        }
+        ~KickoffEntry();
 
       private:
-        std::weak_ptr<TcpConnection> conn_;
+        std::weak_ptr<TcpConnectionImpl> conn_;
     };
 
     TcpConnectionImpl(EventLoop *loop,
@@ -70,7 +60,9 @@ class TcpConnectionImpl : public TcpConnection,
                       const InetAddress &peerAddr,
                       TLSPolicyPtr policy = nullptr,
                       SSLContextPtr ctx = nullptr,
-                      size_t initialReadBufferBytes = MsgBuffer::kDefaultInitialReadBufferBytes);
+                      size_t initialReadBufferBytes = MsgBuffer::kDefaultInitialReadBufferBytes,
+                      bool tcpNoDelay = true,
+                      bool tcpKeepAlive = true);
     ~TcpConnectionImpl() override;
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
@@ -215,6 +207,7 @@ class TcpConnectionImpl : public TcpConnection,
         kickoffEntry_ = entry;
         timingWheelWeakPtr_ = timingWheel;
         idleTimeout_ = timeout;
+        lastActiveTime_ = Date::date();
         timingWheel->insertEntry(timeout, entry);
     }
 
@@ -232,7 +225,9 @@ class TcpConnectionImpl : public TcpConnection,
     size_t idleTimeout_{0};
     size_t idleTimeoutBackup_{0};
     Date lastTimingWheelUpdateTime_;
+    Date lastActiveTime_;
     void extendLife();
+    void onKickoffExpired();
     void sendOwnedNode(BufferNodePtr node);
 
   protected:
@@ -249,7 +244,8 @@ class TcpConnectionImpl : public TcpConnection,
     // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 1024 B，含 8 B 头部偏移），
     // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 8 KiB 的空闲
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
-    MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset};
+    MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset,
+                          MsgBuffer::LazyInit{}};
     using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
     WriteQueue writeBufferList_;
     void readCallback();
