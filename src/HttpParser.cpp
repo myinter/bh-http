@@ -314,6 +314,11 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
 
         if (state_ == State::ExpectBody) {
             if (buffer.readableBytes() < contentLength_) {
+                // A fragmented body has already started. Bound speculative
+                // growth to one pool block and avoid reserving on headers alone.
+                if (buffer.readableBytes() >= 1024 &&
+                    contentLength_ <= 16 * 1024 - trantor::MsgBuffer::kBufferOffset)
+                    buffer.ensureWritableBytes(contentLength_ - buffer.readableBytes());
                 return ParseStatus::NeedMore;
             }
             // Zero-copy body handoff: move the MsgBuffer storage into a shared

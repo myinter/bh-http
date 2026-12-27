@@ -82,9 +82,8 @@ TcpClient::~TcpClient()
         return;
     }
     assert(loop_ == connection_->getLoop());
-    auto conn =
-        std::atomic_load_explicit(&connection_, std::memory_order_relaxed);
-    loop_->runInLoop([conn = std::move(conn)]() {
+    // mutex_ protects the shared_ptr itself, as in connection().
+    loop_->runInLoop([conn = connection_]() {
         conn->setCloseCallback([](const TcpConnectionPtr &connPtr) mutable {
             connPtr->getLoop()->queueInLoop(
                 [connPtr] { connPtr->connectDestroyed(); });

@@ -19,6 +19,8 @@
 #include <trantor/exports.h>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <chrono>
+#include <memory>
 #include <map>
 #include <deque>
 #include <vector>
@@ -45,7 +47,32 @@ using BucketQueue = std::deque<EntryBucket>;
  */
 class TRANTOR_EXPORT TimingWheel
 {
+    struct IdleRing;
   public:
+    // Intrusive timeout links are confined to this wheel's I/O thread.
+    // A connection removes its own link before handing off the last reference.
+    class IdleNode
+    {
+        IdleNode *prev_ = this;
+        IdleNode *next_ = this;
+        friend struct IdleRing;
+
+      public:
+        IdleNode() = default;
+        IdleNode(const IdleNode &) = delete;
+        IdleNode &operator=(const IdleNode &) = delete;
+        virtual ~IdleNode() { cancelIdle(); }
+        void cancelIdle() noexcept
+        {
+            prev_->next_ = next_;
+            next_->prev_ = prev_;
+            prev_ = next_ = this;
+        }
+        virtual void onKickoffExpired() {}
+    };
+
+    void scheduleIdle(IdleNode &node, std::chrono::steady_clock::duration remaining);
+
     class CallbackEntry
     {
       public:
@@ -92,6 +119,7 @@ class TRANTOR_EXPORT TimingWheel
     ~TimingWheel();
 
   private:
+    std::shared_ptr<IdleRing> idleRing_;
     std::vector<BucketQueue> wheels_;
 
     std::atomic<size_t> ticksCounter_{0};

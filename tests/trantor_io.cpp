@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <cerrno>
 #include <array>
 #include <thread>
 #include <chrono>
@@ -18,6 +19,63 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testIdleWheelBursts() {
+    using namespace std::chrono_literals;
+    trantor::EventLoop loop;
+    auto wheel = std::make_shared<trantor::TimingWheel>(&loop, 1, 0.01f, 10);
+    struct Link : trantor::TimingWheel::IdleNode {
+        unsigned* total = nullptr;
+        unsigned calls = 0;
+        void onKickoffExpired() override { ++calls; ++*total; }
+    };
+    constexpr size_t count = 50000;
+    auto links = std::make_unique<Link[]>(count);
+    unsigned total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        links[i].total = &total;
+        wheel->scheduleIdle(links[i], 50ms);
+        wheel->scheduleIdle(links[i], 1ms);
+        if (i % 5 == 0) links[i].cancelIdle();
+    }
+    bool yielded = false;
+    loop.runEvery(0.005, [&] {
+        if (total && total < count * 4 / 5) yielded = true;
+        if (total == count * 4 / 5) loop.quit();
+    });
+    loop.runAfter(3.0, [&] { loop.quit(); });
+    loop.loop();
+    require(yielded && total == count * 4 / 5, "idle burst monopolized loop or lost callbacks");
+    for (size_t i = 0; i < count; ++i)
+        require(links[i].calls == (i % 5 != 0), "duplicate or cancelled idle callback");
+    wheel->scheduleIdle(links[0], 1s);
+    wheel.reset();
+    links[0].cancelIdle(); // wheel destruction must detach even long-lived connections
+}
+
+void testIdleRenewal() {
+    trantor::EventLoop loop;
+    auto wheel = std::make_shared<trantor::TimingWheel>(&loop, 1, 0.05f, 24);
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "idle socket pair");
+    auto conn = std::make_shared<trantor::TcpConnectionImpl>(
+        &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last, closed;
+    conn->setCloseCallback([&](const auto&) { closed = Clock::now(); loop.quit(); });
+    conn->enableKickingOff(1, wheel);
+    conn->connectEstablished();
+    loop.runAfter(0.55, [&] {
+        last = Clock::now();
+        conn->send("x", 1);
+    });
+    loop.runAfter(3.0, [&] { loop.quit(); });
+    loop.loop();
+    require(last != Clock::time_point{} && closed >= last + std::chrono::seconds(1),
+            "active connection closed early or never expired");
+    conn->connectDestroyed();
+    close(pair[1]);
 }
 
 void testLoopWakeups() {
@@ -125,6 +183,29 @@ int connectLoopbackTcp(std::uint16_t port) {
     return fd;
 }
 
+void testReadFdNonBlocking() {
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "readFd socket pair");
+    require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "nonblocking readFd");
+    trantor::MsgBuffer buffer(32);
+    int error = 0;
+    size_t offered = 0;
+    require(buffer.readFd(pair[0], &error, &offered, 8) == -1 &&
+                (error == EAGAIN || error == EWOULDBLOCK) &&
+                offered == 8 && buffer.readableBytes() == 0, "empty nonblocking read");
+    require(write(pair[1], "abcdef", 6) == 6, "readFd write");
+    require(buffer.readFd(pair[0], &error, &offered, 0) == 0 && offered == 0,
+            "zero budget consumed data");
+    require(buffer.readFd(pair[0], &error, &offered, 2) == 2 && offered == 2,
+            "readFd exceeded remaining budget");
+    require(buffer.readFd(pair[0], &error, &offered, 8) == 4 && offered == 8,
+            "readFd short read");
+    close(pair[1]);
+    require(buffer.readFd(pair[0], &error, &offered, 8) == 0 &&
+                buffer.read(6) == "abcdef", "EOF discarded readable data");
+    close(pair[0]);
+}
+
 void testTrantorIoLimits() {
     constexpr size_t budget = 65536;
     char path[] = "/tmp/bh-trantor-XXXXXX";
@@ -188,7 +269,10 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    testIdleWheelBursts();
+    testIdleRenewal();
     testLoopWakeups();
     testMsgBufferPooledStorage();
+    testReadFdNonBlocking();
     testTrantorIoLimits();
 }

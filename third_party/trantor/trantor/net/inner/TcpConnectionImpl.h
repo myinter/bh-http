@@ -35,26 +35,13 @@ class Socket;
 class TcpServer;
 class TcpConnectionImpl : public TcpConnection,
                           public NonCopyable,
+                          private TimingWheel::IdleNode,
                           public std::enable_shared_from_this<TcpConnectionImpl>
 {
     friend class TcpServer;
     friend class TcpClient;
 
   public:
-    class KickoffEntry
-    {
-      public:
-        explicit KickoffEntry(const std::shared_ptr<TcpConnectionImpl> &conn);
-        void reset()
-        {
-            conn_.reset();
-        }
-        ~KickoffEntry();
-
-      private:
-        std::weak_ptr<TcpConnectionImpl> conn_;
-    };
-
     TcpConnectionImpl(EventLoop *loop,
                       int socketfd,
                       const InetAddress &peerAddr,
@@ -118,15 +105,7 @@ class TcpConnectionImpl : public TcpConnection,
         highWaterMarkLen_ = markLen;
     }
 
-    void keepAlive() override
-    {
-        idleTimeout_ = 0;
-        auto entry = kickoffEntry_.lock();
-        if (entry)
-        {
-            entry->reset();
-        }
-    }
+    void keepAlive() override;
     bool isKeepAlive() override
     {
         return idleTimeout_ == 0;
@@ -196,20 +175,8 @@ class TcpConnectionImpl : public TcpConnection,
         std::function<void(const TcpConnectionPtr &)> upgradeCallback) override;
     AsyncStreamPtr sendAsyncStream(bool disableKickoff) override;
 
-    void enableKickingOff(
-        size_t timeout,
-        const std::shared_ptr<TimingWheel> &timingWheel) override
-    {
-        assert(timingWheel);
-        assert(timingWheel->getLoop() == loop_);
-        assert(timeout > 0);
-        auto entry = make_segmented_shared<KickoffEntry>(shared_from_this());
-        kickoffEntry_ = entry;
-        timingWheelWeakPtr_ = timingWheel;
-        idleTimeout_ = timeout;
-        lastActiveTime_ = Date::date();
-        timingWheel->insertEntry(timeout, entry);
-    }
+    void enableKickingOff(size_t timeout,
+                          const std::shared_ptr<TimingWheel> &timingWheel) override;
 
     void forwardToTLSBuffer(MsgBuffer *buffer) override
     {
@@ -220,14 +187,12 @@ class TcpConnectionImpl : public TcpConnection,
   private:
     /// Internal use only.
 
-    std::weak_ptr<KickoffEntry> kickoffEntry_;
     std::weak_ptr<TimingWheel> timingWheelWeakPtr_;
-    size_t idleTimeout_{0};
+    std::atomic<size_t> idleTimeout_{0};
     size_t idleTimeoutBackup_{0};
-    Date lastTimingWheelUpdateTime_;
-    Date lastActiveTime_;
+    std::chrono::steady_clock::time_point lastActiveTime_;
     void extendLife();
-    void onKickoffExpired();
+    void onKickoffExpired() override;
     void sendOwnedNode(BufferNodePtr node);
 
   protected:
@@ -242,7 +207,7 @@ class TcpConnectionImpl : public TcpConnection,
     SegmentedUniquePtr<Channel> ioChannelPtr_;
     SegmentedUniquePtr<Socket> socketPtr_;
     // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 1024 B，含 8 B 头部偏移），
-    // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 8 KiB 的空闲
+    // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 16 KiB 的空闲
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
     MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset,
                           MsgBuffer::LazyInit{}};

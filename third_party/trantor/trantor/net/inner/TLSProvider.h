@@ -170,13 +170,16 @@ struct TLSProvider : public std::enable_shared_from_this<TLSProvider>
     TcpConnection* conn_ = nullptr;
     const TLSPolicyPtr policyPtr_;
     const SSLContextPtr contextPtr_;
-    MsgBuffer recvBuffer_;
+    // Include prepend space inside the 2 KiB pool class. The ciphertext
+    // queue is unused on a fully writable socket, so allocate only on demand.
+    static constexpr size_t bufferSize = 2048 - MsgBuffer::kBufferOffset;
+    MsgBuffer recvBuffer_{bufferSize, MsgBuffer::LazyInit{}};
     EventLoop* loop_ = nullptr;
     CertificatePtr peerCertificate_;
     CertificatePtr localCertificate_;
     std::string applicationProtocol_;
     std::string sniName_;
-    MsgBuffer writeBuffer_;
+    MsgBuffer writeBuffer_{bufferSize, MsgBuffer::LazyInit{}};
 };
 
 std::shared_ptr<TLSProvider> newTLSProvider(TcpConnection* conn,

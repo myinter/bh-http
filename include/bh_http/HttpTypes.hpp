@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <functional>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -150,7 +150,31 @@ public:
     }
 
     std::string_view body() const noexcept { return borrowedBody_.value_or(body_.view()); }
-    void borrowBody(std::string_view bytes) noexcept { borrowedBody_ = bytes; }
+    struct SharedBody {
+        std::shared_ptr<const void> owner;
+        std::string_view view;
+    };
+    // Only parser-owned bytes can outlive the Request without a snapshot.
+    // Inline, chunked, materialized and externally borrowed data need a copy.
+    SharedBody shareBody() const {
+        if (borrowedBody_ && borrowedBodyOwner_)
+            return {borrowedBodyOwner_, *borrowedBody_};
+        if (body().empty()) return {};
+        auto owned = make_segmented_shared<PooledString>(body(), BlockMemPool::global());
+        return {owned, owned->view()};
+    }
+    void borrowBody(std::string_view bytes) noexcept {
+        // Preserve lifetime when middleware narrows an owned view. Unrelated
+        // borrows must not inherit the previous parser buffer's owner.
+        if (borrowedBodyOwner_ && borrowedBody_) {
+            std::less<const char*> less;
+            const auto prev = *borrowedBody_;
+            if (bytes.empty() || less(bytes.data(), prev.data()) ||
+                less(prev.data() + prev.size(), bytes.data() + bytes.size()))
+                borrowedBodyOwner_.reset();
+        }
+        borrowedBody_ = bytes;
+    }
     // Borrow body bytes backed by an externally owned block (e.g. the detached
     // connection read buffer for large Content-Length requests): the owner keeps
     // the storage alive until the Request is reused or destroyed, avoiding a copy.
@@ -695,6 +719,9 @@ public:
     }
     // Adopt an externally owned body buffer without copying. `view` must stay
     // valid while `owner` is alive.
+    void setOwnedBody(Request::SharedBody body) {
+        setOwnedBody(std::move(body.owner), body.view);
+    }
     void setOwnedBody(std::shared_ptr<const void> owner, std::string_view view) {
         clearOwners();
         body_.clear();

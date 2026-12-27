@@ -14,8 +14,91 @@
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/utils/TimingWheel.h>
+#include <algorithm>
+#include <cmath>
+#include <array>
 
 using namespace trantor;
+
+// TCP timeouts have one link per connection. Generic EntryPtr users retain
+// their existing ownership and deduplication semantics.
+struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
+{
+    EventLoop *loop;
+    // The sentinels live inside the single globally pooled ring allocation.
+    static constexpr size_t size = TIMING_BUCKET_NUM_PER_WHEEL;
+    std::array<IdleNode, size> slots;
+    IdleNode ready;
+    size_t index = 0;
+    bool deferred = false;
+
+    explicit IdleRing(EventLoop *owner) : loop(owner) {}
+
+    static void clear(IdleNode &root)
+    {
+        while (root.next_ != &root) root.next_->cancelIdle();
+    }
+
+    void stop()
+    {
+        clear(ready);
+        for (size_t i = 0; i < size; ++i) clear(slots[i]);
+    }
+
+    void insert(IdleNode &node, size_t ticks)
+    {
+        node.cancelIdle();
+        auto &root = slots[(index + ticks) % size];
+        node.prev_ = root.prev_;
+        node.next_ = &root;
+        root.prev_->next_ = &node;
+        root.prev_ = &node;
+    }
+
+    void advance()
+    {
+        index = (index + 1) % size;
+        auto &root = slots[index];
+        if (root.next_ == &root) return;
+        // Splice in O(1). A close or keepAlive() can still unlink a node
+        // while it waits for a later batch, including from another callback.
+        ready.prev_->next_ = root.next_;
+        root.next_->prev_ = ready.prev_;
+        ready.prev_ = root.prev_;
+        ready.prev_->next_ = &ready;
+        root.prev_ = root.next_ = &root;
+        if (!deferred) drain();
+    }
+
+    void drain()
+    {
+        deferred = false;
+        for (size_t n = 0; n < 512 && ready.next_ != &ready; ++n)
+        {
+            auto *node = ready.next_;
+            node->cancelIdle();
+            node->onKickoffExpired(); // may destroy this node or cancel peers
+        }
+        if (ready.next_ != &ready)
+        {
+            deferred = true;
+            loop->runAfter(0.001, [weak = weak_from_this()] {
+                if (auto ring = weak.lock()) ring->drain();
+            });
+        }
+    }
+};
+
+void TimingWheel::scheduleIdle(IdleNode &node, std::chrono::steady_clock::duration remaining)
+{
+    loop_->assertInLoopThread();
+    const double seconds = std::chrono::duration<double>(remaining).count();
+    // Visit long timeouts once per revolution. The connection checks the
+    // monotonic deadline, so a partial tick cannot close a connection early.
+    const auto ticks = std::clamp(std::ceil(seconds / ticksInterval_),
+                                  1.0, static_cast<double>(idleRing_->size));
+    idleRing_->insert(node, static_cast<size_t>(ticks));
+}
 
 TimingWheel::TimingWheel(trantor::EventLoop *loop,
                          size_t maxTimeout,
@@ -25,9 +108,10 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
       ticksInterval_(ticksInterval),
       bucketsNumPerWheel_(bucketsNumPerWheel)
 {
-    assert(maxTimeout > 1);
+    assert(maxTimeout > 0);
     assert(ticksInterval > 0);
     assert(bucketsNumPerWheel_ > 1);
+    idleRing_ = make_segmented_shared<IdleRing>(loop_);
     size_t maxTickNum = static_cast<size_t>(maxTimeout / ticksInterval);
     auto ticksNum = bucketsNumPerWheel;
     wheelsNum_ = 1;
@@ -58,6 +142,8 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
             }
             pow = pow * bucketsNumPerWheel_;
         }
+        auto ring = idleRing_; // callbacks may stop the server
+        ring->advance();
     });
 }
 
@@ -65,6 +151,7 @@ TimingWheel::~TimingWheel()
 {
     loop_->assertInLoopThread();
     loop_->invalidateTimer(timerId_);
+    idleRing_->stop();
     for (auto iter = wheels_.rbegin(); iter != wheels_.rend(); ++iter)
     {
         iter->clear();

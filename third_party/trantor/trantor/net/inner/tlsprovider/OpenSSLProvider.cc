@@ -14,6 +14,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -886,7 +887,14 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             if (self.getBufferedData().readableBytes() == 0 &&
                 BIO_pending(self.rbio_) == 0 && BIO_pending(self.wbio_) == 0 &&
                 !SSL_has_pending(self.ssl_))
-                (void)SSL_free_buffers(self.ssl_);
+            {
+                if (SSL_free_buffers(self.ssl_) == 1)
+                {
+                    if (self.recvBuffer_.readableBytes() == 0)
+                        self.recvBuffer_.releaseStorage();
+                    self.writeBuffer_.releaseStorage();
+                }
+            }
         });
 #endif
     }
@@ -1095,6 +1103,10 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             return false;
         }
         buffer.retrieve(static_cast<size_t>(written));
+        // An earlier idle check may have skipped a backpressured socket.
+        // Once ciphertext drains, start a fresh interval even if the peer
+        // sends no more requests. EAGAIN alone is not activity.
+        if (written > 0) noteActivity();
         dispatchEvents();
         return buffer.readableBytes() == 0;
     }
@@ -1337,11 +1349,13 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         constexpr size_t maxWritibleBytes = (std::numeric_limits<int>::max)();
         while (true)
         {
-            auto pending = BIO_pending(rbio_);
-            // horrible syntax, because MSVC
-            pending = (std::max)(1024, pending);
-            recvBuffer_.ensureWritableBytes(
-                (std::min)(maxSingleRead, (size_t)pending));
+            // After a full record, the next SSL_read normally returns
+            // WANT_READ. Reuse its remaining space instead of doubling a
+            // full-sized plaintext block just to probe for more data.
+            const auto pending = BIO_pending(rbio_);
+            if (pending > 0 || recvBuffer_.writableBytes() == 0)
+                recvBuffer_.ensureWritableBytes(
+                    std::clamp<size_t>(pending, 1024, maxSingleRead));
             // clamp to int, because that's what SSL_read accepts
             const size_t wrtibleSize =
                 (std::min)(maxWritibleBytes, recvBuffer_.writableBytes());

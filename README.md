@@ -186,6 +186,18 @@ cfg.allowQuicMigration = true;
 
 Connection migration is on by default. 0-RTT is off by default. Set `cfg.earlyDataGetPaths = {"/api/health"}` only for public, replay-safe GET routes. Ineligible early requests receive 425.
 
+### TCP 的 TLS 缓冲与请求体复用
+
+**TLS buffers over TCP and request body ownership**
+
+`ServerConfig::tlsBufferIdleSeconds` 控制 OpenSSL 记录缓冲。默认值 `0` 开启 `SSL_MODE_RELEASE_BUFFERS`。设为 `-1` 让活跃和空闲连接都保留缓冲，设为正数（例如 `3`）允许活跃连接复用，并在连续空闲指定秒数后尝试释放。尚有不完整记录或密文待写时跳过释放。该参数独立于 `idleTimeoutSeconds`，不改变 QUIC。释放给分配器后 RSS 可能维持原值。
+
+`ServerConfig::tlsBufferIdleSeconds` controls OpenSSL record buffers. The default `0` enables `SSL_MODE_RELEASE_BUFFERS`. Use `-1` to retain buffers or a positive value such as `3` to reuse them until the connection has been idle for that many seconds. Partial records and queued ciphertext can delay reclamation. This setting is independent of the connection timeout and does not affect QUIC.
+
+`res.setOwnedBody(req.shareBody())` 可将解析器独占的大正文传给响应。正文有稳定所有者时复用该所有者，短正文、分块正文、无所有者视图及修改后的正文使用全局池快照。手动构建 HTTP JSON 时传入 `bh_net::json::Encoded::Layout::Http` 预留响应头，或直接使用 `Response::json`。
+
+Use `res.setOwnedBody(req.shareBody())` to echo a request. A detached parser buffer is shared. Other bodies are snapshotted into the global pool. For HTTP JSON use `Response::json` or select `bh_net::json::Encoded::Layout::Http` explicitly to reserve header space.
+
 ### QUIC 资源限制与统计
 
 **QUIC resource limits and counters**

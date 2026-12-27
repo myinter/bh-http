@@ -114,6 +114,9 @@ void testChunkedBodyUnaffected() {
     buffer.append(wire.data(), wire.size());
     check(parser.parseOne(buffer, item) == ParseStatus::Complete);
     check(item.request.body() == std::string_view(payload));
+    auto shared = item.request.shareBody();
+    item.request.resetForReuse();
+    check(shared.view == payload);
 }
 
 void testBorrowedBodyDetach() {
@@ -148,6 +151,30 @@ void testPipelinedZeroCopyBody() {
     check(parser.parseOne(buffer, second) == ParseStatus::Complete);
     check(second.request.method() == Method::Get && second.request.path() == "/next");
     verifyBody(first.request.body(), payload.size());
+    Response echo;
+    echo.setOwnedBody(first.request.shareBody());
+    check(echo.body().data() == first.request.body().data());
+    first.request.mutableBody().clear();
+    first.request.resetForReuse();
+    check(echo.body() == payload);
+}
+
+void testSharedBodyFallback() {
+    auto req = parseContentLength(8192, true, false);
+    req.borrowBody(req.body().substr(20));
+    auto part = req.shareBody();
+    check(part.view.data() == req.body().data());
+    std::string local("external");
+    req.borrowBody(local);
+    auto saved = req.shareBody();
+    check(saved.view.data() != local.data());
+    local.clear();
+    req.resetForReuse();
+    check(saved.view == "external" && part.view == makePayload(8192).substr(20));
+    req.mutableBody() = "short";
+    auto shortBody = req.shareBody();
+    req.mutableBody().clear();
+    check(shortBody.view == "short");
 }
 
 }  // namespace
@@ -157,6 +184,7 @@ int main() {
     testChunkedBodyUnaffected();
     testPipelinedZeroCopyBody();
     testBorrowedBodyDetach();
+    testSharedBodyFallback();
     std::cout << "http body parser tests passed\n";
     return 0;
 }

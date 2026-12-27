@@ -14,6 +14,7 @@
 
 #ifndef _WIN32
 #include <sys/uio.h>
+#include <sys/ioctl.h>
 #endif
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "TcpConnectionImpl.h"
@@ -21,6 +22,7 @@
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #ifdef __linux__
@@ -82,21 +84,6 @@ static inline bool isEAGAIN()
 static bool isTrackedPendingNode(const BufferNodePtr &node) noexcept
 {
     return node && !node->isFile() && !node->isStream() && !node->isAsync();
-}
-
-TcpConnectionImpl::KickoffEntry::KickoffEntry(
-    const std::shared_ptr<TcpConnectionImpl> &conn)
-    : conn_(conn)
-{
-}
-
-TcpConnectionImpl::KickoffEntry::~KickoffEntry()
-{
-    auto conn = conn_.lock();
-    if (conn)
-    {
-        conn->onKickoffExpired();
-    }
 }
 
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
@@ -255,6 +242,19 @@ void TcpConnectionImpl::readCallback()
         {
             break;
         }
+#ifndef _WIN32
+        // The parser only runs after this drain. If a small first read filled
+        // the buffer, size the second read from queued bytes, never from an
+        // untrusted Content-Length. No extra syscall on a short first read.
+        constexpr size_t bulkSize = 16 * 1024 - MsgBuffer::kBufferOffset;
+        const size_t have = readBuffer_.readableBytes();
+        if (totalRead == offered && have < bulkSize / 2)
+        {
+            int waiting = 0;
+            if (::ioctl(socketPtr_->fd(), FIONREAD, &waiting) == 0 && waiting >= 4096)
+                readBuffer_.ensureWritableBytes(bulkSize - have);
+        }
+#endif
     }
 
     if (totalRead > 0)
@@ -283,48 +283,61 @@ void TcpConnectionImpl::readCallback()
         handleClose();
     }
 }
+void TcpConnectionImpl::enableKickingOff(size_t timeout,
+                                          const std::shared_ptr<TimingWheel> &wheel)
+{
+    assert(wheel && wheel->getLoop() == loop_ && timeout > 0);
+    if (!loop_->isInLoopThread())
+    {
+        loop_->runInLoop([self = shared_from_this(), timeout, wheel] {
+            self->enableKickingOff(timeout, wheel);
+        });
+        return;
+    }
+    if (status_ == ConnStatus::Disconnected) return;
+    timingWheelWeakPtr_ = wheel;
+    idleTimeout_ = timeout;
+    lastActiveTime_ = std::chrono::steady_clock::now();
+    wheel->scheduleIdle(*this, std::chrono::seconds(timeout));
+}
+
+void TcpConnectionImpl::keepAlive()
+{
+    if (!loop_->isInLoopThread())
+    {
+        loop_->runInLoop([self = shared_from_this()] { self->keepAlive(); });
+        return;
+    }
+    cancelIdle();
+    idleTimeout_ = 0;
+    idleTimeoutBackup_ = 0;
+}
+
 void TcpConnectionImpl::extendLife()
 {
-    // 懒过期：每次活动只刷新最近活动时间，不再每秒向 TimingWheel 重复插入条目。
-    // 条目到期时 onKickoffExpired() 根据 lastActiveTime_ 决定关闭或续挂剩余超时，
-    // 每连接常驻条目数从约 timeout 个降为 1 个。
-    if (idleTimeout_ > 0)
-    {
-        lastActiveTime_ = Date::date();
-    }
+    if (idleTimeout_.load(std::memory_order_relaxed))
+        lastActiveTime_ = std::chrono::steady_clock::now();
 }
 
 void TcpConnectionImpl::onKickoffExpired()
 {
-    if (idleTimeout_ == 0 || status_ != ConnStatus::Connected)
-        return;
-    const auto now = Date::date();
-    const auto deadline = lastActiveTime_.after(static_cast<double>(idleTimeout_));
-    if (now < deadline)
+    const auto timeout = idleTimeout_.load(std::memory_order_relaxed);
+    if (!timeout || status_ == ConnStatus::Disconnected) return;
+    const auto remaining = lastActiveTime_ + std::chrono::seconds(timeout) -
+                           std::chrono::steady_clock::now();
+    if (remaining > std::chrono::steady_clock::duration::zero())
     {
-        auto timingWheel = timingWheelWeakPtr_.lock();
-        if (timingWheel)
-        {
-            const int64_t remainingUs =
-                deadline.microSecondsSinceEpoch() - now.microSecondsSinceEpoch();
-            size_t delaySeconds = static_cast<size_t>(
-                (remainingUs + Date::MICRO_SECONDS_PER_SEC - 1) / Date::MICRO_SECONDS_PER_SEC);
-            if (delaySeconds == 0)
-                delaySeconds = 1;
-            auto entry = make_segmented_shared<KickoffEntry>(
-                std::static_pointer_cast<TcpConnectionImpl>(shared_from_this()));
-            kickoffEntry_ = entry;
-            // 到期的旧条目标志连接已空闲至少一个超时周期：归还空闲读缓冲，
-            // 下次有数据时按配置的初始容量重新按需分配。
-            if (readBuffer_.readableBytes() == 0 && !encryptionPending_ &&
-                !tlsHandshakePending_)
-                readBuffer_.releaseStorage();
-            timingWheel->insertEntry(delaySeconds, entry);
-            return;
-        }
+        if (auto wheel = timingWheelWeakPtr_.lock())
+            wheel->scheduleIdle(*this, remaining);
+        return;
     }
+    // The receive buffer can still be borrowed by an active message callback.
+    // Only reclaim it on actual expiry, never while renewing an active link.
+    if (!readBuffer_.readableBytes() && !encryptionPending_ && !tlsHandshakePending_)
+        readBuffer_.releaseStorage();
     forceClose();
 }
+
 bool TcpConnectionImpl::outputPending() const
 {
     loop_->assertInLoopThread();
@@ -460,6 +473,7 @@ void TcpConnectionImpl::handleClose()
         LOG_TRACE << writeBufferList_.front()->isStream();
     }
     loop_->assertInLoopThread();
+    cancelIdle();
     status_ = ConnStatus::Disconnected;
     ioChannelPtr_->disableAll();
     //  ioChannelPtr_->remove();
@@ -501,6 +515,7 @@ void TcpConnectionImpl::setTcpNoDelay(bool on)
 void TcpConnectionImpl::connectDestroyed()
 {
     loop_->assertInLoopThread();
+    cancelIdle();
     if (status_ == ConnStatus::Connected)
     {
         status_ = ConnStatus::Disconnected;
@@ -988,7 +1003,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
             bytesSent_ += bytesSent;
         }
 #endif
-        extendLife();
+        if (bytesSent > 0) extendLife();
         // 文件节点还可能有剩余数据时保持可写通知，下一轮事件循环继续发送。
         // 这里按剩余量判断，避免超过单次 sendfile 长度上限的文件漏开可写事件。
         if (nodePtr->remainingBytes() > 0)
@@ -1047,7 +1062,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
                 bytesSent_ += nWritten;
                 if (static_cast<std::size_t>(nWritten) < len && !ioChannelPtr_->isWriting())
                     ioChannelPtr_->enableWriting();
-                extendLife();
+                if (nWritten > 0) extendLife();
             }
         }
         else
@@ -1056,15 +1071,17 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
             // TLS gather: a small header+body response is encrypted into one TLS
             // record (one SSL_write) instead of two records for header and body.
             // Large bodies stay on the zero-copy path to avoid a full-body copy.
-            static constexpr size_t kTlsGatherMaxBody = 16 * 1024;
-            if (tlsProviderPtr_ && !next.empty() && next.size() <= kTlsGatherMaxBody)
+            static constexpr size_t recordSize = 16 * 1024;
+            if (tlsProviderPtr_ && !next.empty() && len < recordSize &&
+                next.size() <= recordSize - len)
             {
-                thread_local trantor::MsgBuffer tlsGather;
-                tlsGather.retrieveAll();
-                tlsGather.append(data, len);
-                tlsGather.append(next.data(), next.size());
+                // Scratch belongs to this I/O thread. No MsgBuffer growth or
+                // retrieveAll shrink cycle, even for repeated 10 KiB frames.
+                thread_local std::array<char, recordSize> tlsGather;
+                std::memcpy(tlsGather.data(), data, len);
+                std::memcpy(tlsGather.data() + len, next.data(), next.size());
                 const size_t combined = len + next.size();
-                nWritten = writeInLoop(tlsGather.peek(), combined);
+                nWritten = writeInLoop(tlsGather.data(), combined);
                 len = combined;
             }
             else
@@ -1123,7 +1140,7 @@ ssize_t TcpConnectionImpl::writeRaw(const char *buffer, size_t length)
         if (!ioChannelPtr_->isWriting())
             ioChannelPtr_->enableWriting();
     }
-    extendLife();
+    if (nWritten > 0) extendLife();
     return nWritten;
 }
 
@@ -1346,12 +1363,7 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
     {
         if (disableKickoff)
         {
-            auto entry = kickoffEntry_.lock();
-            if (entry)
-            {
-                entry->reset();
-                kickoffEntry_.reset();
-            }
+            cancelIdle();
             idleTimeoutBackup_ = idleTimeout_;
             idleTimeout_ = 0;
         }
@@ -1369,12 +1381,7 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
                             disableKickoff]() mutable {
             if (disableKickoff)
             {
-                auto entry = kickoffEntry_.lock();
-                if (entry)
-                {
-                    entry->reset();
-                    kickoffEntry_.reset();
-                }
+                cancelIdle();
                 idleTimeoutBackup_ = idleTimeout_;
                 idleTimeout_ = 0;
             }
@@ -1444,12 +1451,8 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
             auto timingWheel = timingWheelWeakPtr_.lock();
             if (timingWheel)
             {
-                auto entry = make_segmented_shared<KickoffEntry>(shared_from_this());
-                kickoffEntry_ = entry;
-                idleTimeout_ = idleTimeoutBackup_;
+                enableKickingOff(idleTimeoutBackup_, timingWheel);
                 idleTimeoutBackup_ = 0;
-                lastActiveTime_ = Date::date();
-                timingWheel->insertEntry(idleTimeout_, std::move(entry));
             }
         }
     }
