@@ -246,7 +246,7 @@ class TcpConnectionImpl : public TcpConnection,
     EventLoop *loop_;
     SegmentedUniquePtr<Channel> ioChannelPtr_;
     SegmentedUniquePtr<Socket> socketPtr_;
-    // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 512 B，含 8 B 头部偏移），
+    // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 1024 B，含 8 B 头部偏移），
     // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 8 KiB 的空闲
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
     MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset};
