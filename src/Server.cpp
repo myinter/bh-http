@@ -766,18 +766,12 @@ namespace bh_http
         std::atomic<std::size_t> activeCount{0};
         std::atomic<std::uint64_t> wakeupCount{0};
         std::atomic<std::uint64_t> resumedCount{0};
-        std::atomic<std::uint64_t> maxBatch{0};
-        std::atomic<std::uint64_t> maxOverdueNs{0};
+        // 统计字段统一使用 size_t，避免在 size_t 与 uint64_t 同型（Linux/GCC）时
+        // 原子最大值辅助函数出现签名冲突。
+        std::atomic<std::size_t> maxBatch{0};
+        std::atomic<std::size_t> maxOverdueNs{0};
         std::atomic<std::size_t> maxHeapDepth{0};
 
-        static void atomicMax(std::atomic<std::size_t> &slot, std::size_t value) noexcept
-        {
-            auto cur = slot.load(std::memory_order_relaxed);
-            while (value > cur &&
-                   !slot.compare_exchange_weak(cur, value, std::memory_order_relaxed))
-            {
-            }
-        }
         static void atomicMax(std::atomic<std::size_t> &slot, std::size_t value) noexcept
         {
             auto cur = slot.load(std::memory_order_relaxed);
@@ -934,7 +928,7 @@ namespace bh_http
                 return;
             wakeupCount.fetch_add(1, std::memory_order_relaxed);
             const auto now = std::chrono::steady_clock::now();
-            std::uint64_t batch = 0;
+            std::size_t batch = 0;
             while (!timers.empty() && timers.front().deadline <= now)
             {
                 std::pop_heap(timers.begin(), timers.end(), TimerLater{});
@@ -943,7 +937,7 @@ namespace bh_http
                 const auto overdue = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now > node.deadline ? now - node.deadline : std::chrono::steady_clock::duration{0});
                 if (overdue.count() > 0)
-                    atomicMax(maxOverdueNs, static_cast<std::uint64_t>(overdue.count()));
+                    atomicMax(maxOverdueNs, static_cast<std::size_t>(overdue.count()));
                 ++batch;
                 resumeWithContext(node.handle);
             }
