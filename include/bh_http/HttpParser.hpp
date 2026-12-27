@@ -41,6 +41,9 @@ public:
     void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
 
 private:
+    void resetState() noexcept;
+    ParseStatus finish(ParsedRequest& out);
+
     enum class State {
         ExpectRequestLine,
         ExpectHeaders,

@@ -145,6 +145,9 @@ class TRANTOR_EXPORT TcpConnection
      */
     // Only valid on the owning event loop.
     virtual bool outputPending() const = 0;
+    // Approximate bytes queued in the transport write buffer; safe to read
+    // from other threads (atomic counter, no loop affinity required).
+    virtual std::size_t pendingWriteBytes() const { return 0; }
     virtual bool connected() const = 0;
 
     /**

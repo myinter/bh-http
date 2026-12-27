@@ -31,7 +31,8 @@ public:
     WebSocketConnection(std::uint64_t id,
                         trantor::TcpConnectionPtr conn,
                         WebSocketHandlers handlers,
-                        std::size_t maxMessageBytes = 4 * 1024 * 1024);
+                        std::size_t maxMessageBytes = 4 * 1024 * 1024,
+                        std::size_t maxPendingWriteBytes = 0);
 
     // Computes RFC 6455 Sec-WebSocket-Accept header value from Sec-WebSocket-Key.
     static std::string computeAcceptKey(std::string_view clientKey);
@@ -61,13 +62,14 @@ public:
 #endif
 
 private:
-    void deliver(std::string_view payload, bool binary);
+    bool drainFrames(trantor::MsgBuffer& buffer);
     void sendFrame(std::uint8_t opcode, std::string_view payload);
 
     std::uint64_t id_;
     trantor::TcpConnectionPtr conn_;
     WebSocketHandlers handlers_;
     std::size_t maxMessageBytes_;
+    std::size_t maxPendingWriteBytes_ = 0;
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
     PooledString fragmentBuffer_{BlockMemPool::global()};

@@ -154,6 +154,12 @@ void writeHttpResponse(const trantor::TcpConnectionPtr& conn,
         conn->sendFile(filePathStr.c_str(),
                        static_cast<long long>(res.fileOffset()),
                        static_cast<long long>(res.fileSize()));
+    } else if (res.body().size() <= trantor::BufferNode::kInlineBodyCapacity &&
+               res.body().size() <= headerBuf->writableBytes()) {
+        // On the I/O loop send() copies any unsent tail before returning. Reuse
+        // header slack for tiny bodies without allocating a scatter/gather node.
+        appendView(res.body());
+        conn->send(headerBuf);
     } else if (res.bodyOwner() || res.sharedBody()) {
         std::shared_ptr<const void> owner = res.bodyOwner()
             ? res.bodyOwner()
@@ -360,12 +366,16 @@ StreamResult Http1Stream::sendResponse(Response&& value) {
     reserved = bytes;
     response = std::move(value);
     ready.store(true, std::memory_order_release);
-    conn->getLoop()->runInLoop([self = shared_from_this()] {
-        if (self->cancelled()) return;
-        auto conn = self->connection.lock();
-        auto ctx = self->context.lock();
-        if (!conn || !ctx) return;
+    if (conn->getLoop()->isInLoopThread()) {
         ctx->flushReady(conn);
+        return StreamResult::Accepted;
+    }
+    // Move the locked connection to the loop. Keep the stream cancellation
+    // check for async handlers that reset before the completion is consumed.
+    auto* loop = conn->getLoop();
+    loop->queueInLoop([self = shared_from_this(), conn = std::move(conn)] {
+        if (self->cancelled()) return;
+        if (auto ctx = self->context.lock()) ctx->flushReady(conn);
     });
     return StreamResult::Accepted;
 }
@@ -436,6 +446,14 @@ struct RequestRecycler {
         if (active) RequestPool::release(std::move(req));
     }
 };
+
+// HTTP/1 files are sent by the transport. Keep the offload awaiter and
+// suspended response out of the frame for synchronous HTTP/1 handlers.
+bh_net::Task runHttp1Worker(HttpStreamPtr stream, Request request, RouteRef matched) {
+    RequestRecycler recycler{request};
+    stream->sendResponse(executeRouteRef(matched, request));
+    co_return;
+}
 
 // All parameters are taken by value so C++20 stores them inside the coroutine frame
 // rather than dangling on a temporary lambda closure.
@@ -526,6 +544,8 @@ void dispatchRequest(const Router& router, bh_net::CoroutinePool& pool, bh_net::
         if (!pool.dispatchLazy([&] {
             // RouteRef is a cheap borrowed view into the immutable Router; copying
             // it (six pointers/flags) avoids per-request std::function/vector copies.
+            if (stream->protocol() == HttpProtocol::Http1)
+                return runHttp1Worker(stream, std::move(request), matched);
             return runWorkerRequest(blocking, stream, std::move(request), matched,
                                     maxQueuedResponseBytes, maxQuicMemoryBytes);
         })) {
@@ -602,6 +622,22 @@ struct IoCoroutineLoop {
     std::chrono::steady_clock::time_point timerBase{};
     std::atomic<bool> stopping{false};
     std::atomic<std::size_t> activeCount{0};
+    std::atomic<std::uint64_t> wakeupCount{0};
+    std::atomic<std::uint64_t> resumedCount{0};
+    std::atomic<std::uint64_t> maxBatch{0};
+    std::atomic<std::uint64_t> maxOverdueNs{0};
+    std::atomic<std::size_t> maxHeapDepth{0};
+
+    static void atomicMax(std::atomic<std::uint64_t>& slot, std::uint64_t value) noexcept {
+        auto cur = slot.load(std::memory_order_relaxed);
+        while (value > cur &&
+               !slot.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {}
+    }
+    static void atomicMax(std::atomic<std::size_t>& slot, std::size_t value) noexcept {
+        auto cur = slot.load(std::memory_order_relaxed);
+        while (value > cur &&
+               !slot.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {}
+    }
 
     explicit IoCoroutineLoop(trantor::EventLoop* target) : loop(target) {
         timerBase = std::chrono::steady_clock::now();
@@ -694,6 +730,7 @@ struct IoCoroutineLoop {
                                                  std::chrono::steady_clock::now());
         timers.push_back(TimerNode{deadline, h});
         std::push_heap(timers.begin(), timers.end(), TimerLater{});
+        atomicMax(maxHeapDepth, timers.size());
         if (wakeupTimer == trantor::InvalidTimerId || deadline < wakeupDeadline) {
             scheduleWakeup(deadline);
         }
@@ -711,16 +748,36 @@ struct IoCoroutineLoop {
     void onWakeup() {
         wakeupTimer = trantor::InvalidTimerId;
         if (stopping.load(std::memory_order_acquire)) return;
+        wakeupCount.fetch_add(1, std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
+        std::uint64_t batch = 0;
         while (!timers.empty() && timers.front().deadline <= now) {
             std::pop_heap(timers.begin(), timers.end(), TimerLater{});
             const TimerNode node = timers.back();
             timers.pop_back();
+            const auto overdue = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now > node.deadline ? now - node.deadline : std::chrono::steady_clock::duration{0});
+            if (overdue.count() > 0) atomicMax(maxOverdueNs, static_cast<std::uint64_t>(overdue.count()));
+            ++batch;
             resumeWithContext(node.handle);
+        }
+        if (batch) {
+            atomicMax(maxBatch, batch);
+            resumedCount.fetch_add(batch, std::memory_order_relaxed);
         }
         if (wakeupTimer == trantor::InvalidTimerId && !timers.empty()) {
             scheduleWakeup(timers.front().deadline);
         }
+    }
+
+    IoCoroutineTimerStats snapshot() const noexcept {
+        IoCoroutineTimerStats out;
+        out.wakeups = wakeupCount.load(std::memory_order_relaxed);
+        out.resumed = resumedCount.load(std::memory_order_relaxed);
+        out.maxBatch = maxBatch.load(std::memory_order_relaxed);
+        out.maxOverdueNs = maxOverdueNs.load(std::memory_order_relaxed);
+        out.maxHeapDepth = maxHeapDepth.load(std::memory_order_relaxed);
+        return out;
     }
 
     // Must run on the owning loop thread before the loop is destroyed.
@@ -965,15 +1022,23 @@ struct Server::Impl {
                         conn->send(handshake);
                         auto wsConn = make_segmented_shared<WebSocketConnection>(
                             nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
-                            conn, wsIt->second, config.maxWsMessageBytes);
+                            conn, wsIt->second, config.maxWsMessageBytes,
+                            config.maxQueuedResponseBytes);
                         ctx->ws = wsConn;
                         if (wsIt->second.onOpen) wsIt->second.onOpen(wsConn, item.request);
+                        // Release idle HTTP parser/response state after upgrade.
+                        ctx->parser.reset();
+                        ctx->pending.clear();
+                        ctx->responseHeader.reset();
+                        ctx->remoteIp.clear();
                         if (buf->readableBytes() > 0 && !wsConn->onData(*buf)) conn->forceClose();
                         return;
                     }
                 }
                 const bool isHead = item.request.method() == Method::Head;
-                auto stream = ctx->open(conn, item.keepAlive, item.request.header("origin"), isHead);
+                const auto origin = ctx->allowedOriginView().empty() ? std::string_view{}
+                                                                    : item.request.header("origin");
+                auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
                 dispatch(std::move(item.request), std::move(stream));
             }
         };
@@ -1075,6 +1140,22 @@ QuicStats Server::quicStats() const noexcept {
     if (impl_->quicResources) return impl_->quicResources->snapshot();
 #endif
     return {};
+}
+
+IoCoroutineTimerStats Server::ioCoroutineTimerStats() const noexcept {
+    IoCoroutineTimerStats total;
+    auto merge = [&](const IoCoroutineTimerStats& s) {
+        total.wakeups += s.wakeups;
+        total.resumed += s.resumed;
+        total.maxBatch = std::max(total.maxBatch, s.maxBatch);
+        total.maxOverdueNs = std::max(total.maxOverdueNs, s.maxOverdueNs);
+        total.maxHeapDepth = std::max(total.maxHeapDepth, s.maxHeapDepth);
+    };
+    if (impl_->mainCoroutineLoop) merge(impl_->mainCoroutineLoop->snapshot());
+    for (const auto& state : impl_->ioCoroutineLoops) {
+        if (state) merge(state->snapshot());
+    }
+    return total;
 }
 
 Server::~Server() {

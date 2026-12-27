@@ -103,6 +103,15 @@ struct ServerConfig {
     WorkerDispatchSelector workerDispatchSelector;
 };
 
+// Cumulative diagnostics for Dispatch::Inline coroutine timers on I/O loops.
+struct IoCoroutineTimerStats {
+    std::uint64_t wakeups{};
+    std::uint64_t resumed{};
+    std::uint64_t maxBatch{};
+    std::uint64_t maxOverdueNs{};
+    std::size_t maxHeapDepth{};
+};
+
 // Gauges followed by cumulative counters for one listener.
 struct QuicStats {
     std::size_t activeConnections{}, pendingHandshakes{}, memoryBytes{};
@@ -195,6 +204,7 @@ public:
     void stop();
 
     QuicStats quicStats() const noexcept;
+    IoCoroutineTimerStats ioCoroutineTimerStats() const noexcept;
     std::uint16_t boundPort() const noexcept;
     static TopologyThreadPlan recommendedThreadPlan(unsigned workerCoresPerIoThread = 0) {
         return bh_net::buildTopologyThreadPlan(

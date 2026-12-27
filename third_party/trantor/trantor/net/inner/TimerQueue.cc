@@ -116,7 +116,11 @@ static int64_t howMuchTimeFromNow(const TimePoint &when)
 void TimerQueue::processTimers()
 {
     loop_->assertInLoopThread();
+    if (timers_.empty())
+        return;
     const auto now = std::chrono::steady_clock::now();
+    if (timers_.top()->when() >= now)
+        return;
 
     expiredScratch_.clear();
     getExpired(now, expiredScratch_);

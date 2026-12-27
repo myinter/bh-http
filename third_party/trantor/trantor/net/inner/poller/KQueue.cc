@@ -29,10 +29,38 @@ KQueue::~KQueue()
     close(kqfd_);
 }
 
+#ifdef __APPLE__
+void KQueue::setWakeupFlag(std::atomic<bool> &flag)
+{
+    wakeupFlag_ = &flag;
+    registerWakeup();
+}
+
+void KQueue::registerWakeup() noexcept
+{
+    struct kevent change;
+    EV_SET(&change, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    userEventReady_ = kevent(kqfd_, &change, 1, nullptr, 0, nullptr) == 0;
+}
+
+bool KQueue::postWakeup() noexcept
+{
+    if (!userEventReady_)
+        return false;
+    struct kevent change;
+    EV_SET(&change, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    return kevent(kqfd_, &change, 1, nullptr, 0, nullptr) == 0;
+}
+#endif
+
 void KQueue::resetAfterFork()
 {
     close(kqfd_);
     kqfd_ = kqueue();
+#ifdef __APPLE__
+    if (wakeupFlag_)
+        registerWakeup();
+#endif
     for (auto &ch : channels_)
     {
         ch.second.first = 0;
@@ -88,6 +116,15 @@ void KQueue::fillActiveChannels(int numEvents,
     assert(static_cast<size_t>(numEvents) <= events_.size());
     for (int i = 0; i < numEvents; ++i)
     {
+#ifdef __APPLE__
+        if (events_[i].filter == EVFILT_USER)
+        {
+            // EV_CLEAR consumed this notification. Re-arm before draining
+            // queued functions so a concurrent producer can wake the next poll.
+            wakeupFlag_->exchange(false, std::memory_order_acq_rel);
+            continue;
+        }
+#endif
         Channel *channel = static_cast<Channel *>(events_[i].udata);
         assert(channels_.find(channel->fd()) != channels_.end());
         int events = events_[i].filter;
@@ -267,6 +304,30 @@ void KQueue::updateChannel(Channel *)
 void KQueue::removeChannel(Channel *)
 {
 }
+#ifdef __APPLE__
+void KQueue::setWakeupFlag(std::atomic<bool> &flag)
+{
+    wakeupFlag_ = &flag;
+    registerWakeup();
+}
+
+void KQueue::registerWakeup() noexcept
+{
+    struct kevent change;
+    EV_SET(&change, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    userEventReady_ = kevent(kqfd_, &change, 1, nullptr, 0, nullptr) == 0;
+}
+
+bool KQueue::postWakeup() noexcept
+{
+    if (!userEventReady_)
+        return false;
+    struct kevent change;
+    EV_SET(&change, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    return kevent(kqfd_, &change, 1, nullptr, 0, nullptr) == 0;
+}
+#endif
+
 void KQueue::resetAfterFork()
 {
 }

@@ -197,10 +197,10 @@ public:
                         PooledString(value, BlockMemPool::global());
                     return;
                 }
-                const auto valOff = static_cast<std::uint32_t>(headerArena_.size());
+                const auto valOff = static_cast<std::uint16_t>(headerArena_.size());
                 headerArena_.append(value);
                 s.valOff = valOff;
-                s.valLen = static_cast<std::uint32_t>(value.size());
+                s.valLen = static_cast<std::uint16_t>(value.size());
                 return;
             }
         }
@@ -214,14 +214,14 @@ public:
         if (flatHeaderCount_ == 0 && headerArena_.capacity() < 512) {
             headerArena_.reserve(512);
         }
-        const auto nameOff = static_cast<std::uint32_t>(headerArena_.size());
-        const auto valOff = static_cast<std::uint32_t>(nameOff + lowerName.size());
+        const auto nameOff = static_cast<std::uint16_t>(headerArena_.size());
+        const auto valOff = static_cast<std::uint16_t>(nameOff + lowerName.size());
         headerArena_.appendPair(lowerName, value);
         flatHeaders_[flatHeaderCount_++] = HeaderSlice{
             nameOff,
-            static_cast<std::uint32_t>(lowerName.size()),
+            static_cast<std::uint16_t>(lowerName.size()),
             valOff,
-            static_cast<std::uint32_t>(value.size()),
+            static_cast<std::uint16_t>(value.size()),
         };
     }
 
@@ -316,10 +316,10 @@ public:
                         PooledString(value, BlockMemPool::global());
                     return;
                 }
-                const auto valOff = static_cast<std::uint32_t>(queryArena_.size());
+                const auto valOff = static_cast<std::uint16_t>(queryArena_.size());
                 queryArena_.append(value);
                 s.valOff = valOff;
-                s.valLen = static_cast<std::uint32_t>(value.size());
+                s.valLen = static_cast<std::uint16_t>(value.size());
                 return;
             }
         }
@@ -333,14 +333,14 @@ public:
         if (flatQueryCount_ == 0 && queryArena_.capacity() < 128) {
             queryArena_.reserve(128);
         }
-        const auto nameOff = static_cast<std::uint32_t>(queryArena_.size());
-        const auto valOff = static_cast<std::uint32_t>(nameOff + name.size());
+        const auto nameOff = static_cast<std::uint16_t>(queryArena_.size());
+        const auto valOff = static_cast<std::uint16_t>(nameOff + name.size());
         queryArena_.appendPair(name, value);
         flatQueries_[flatQueryCount_++] = HeaderSlice{
             nameOff,
-            static_cast<std::uint32_t>(name.size()),
+            static_cast<std::uint16_t>(name.size()),
             valOff,
-            static_cast<std::uint32_t>(value.size()),
+            static_cast<std::uint16_t>(value.size()),
         };
     }
 
@@ -399,11 +399,13 @@ public:
 #endif
 
 private:
+    // Both arenas promote to maps before any offset or length exceeds 16 bits.
+    static_assert(kFlatHeaderMaxBytes <= UINT16_MAX && kFlatQueryMaxBytes <= UINT16_MAX);
     struct HeaderSlice {
-        std::uint32_t nameOff = 0;
-        std::uint32_t nameLen = 0;
-        std::uint32_t valOff = 0;
-        std::uint32_t valLen = 0;
+        std::uint16_t nameOff = 0;
+        std::uint16_t nameLen = 0;
+        std::uint16_t valOff = 0;
+        std::uint16_t valLen = 0;
     };
 
     void promoteHeadersToMap() {

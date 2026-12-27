@@ -354,6 +354,7 @@ set(public_utils_headers
     trantor/utils/MsgBuffer.h
     trantor/utils/NonCopyable.h
     trantor/utils/ObjectPool.h
+    trantor/utils/PooledFunc.h
     trantor/utils/SerialTaskQueue.h
     trantor/utils/SmartSync.h
     trantor/utils/TaskQueue.h

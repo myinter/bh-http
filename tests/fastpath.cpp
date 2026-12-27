@@ -48,6 +48,12 @@ int main() {
     check(!large.isUsingHeaderMap());
     large.setHeader("x", "b");
     check(large.isUsingHeaderMap() && large.header("x") == "b");
+    Request query;
+    const std::string full(Request::kFlatQueryMaxBytes - 1, 'v');
+    query.setQueryParam("q", full);
+    check(query.queryParam("q") == full);
+    query.setQueryParam("next", "ok");
+    check(query.queryParam("q") == full && query.queryParam("next") == "ok");
     for (bool force : {false, true}) {
         bh_http::detail::Exchange e;
         e.method = "GET";

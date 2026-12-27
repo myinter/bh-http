@@ -43,6 +43,11 @@ class Poller : NonCopyable
     virtual bool postEvent(uint64_t event) = 0;
     virtual void setEventCallback(const EventCallback &cb) = 0;
 #endif
+#ifdef __APPLE__
+    // The pipe stays registered as a fallback if a native wakeup fails.
+    virtual void setWakeupFlag(std::atomic<bool> &) {}
+    virtual bool postWakeup() noexcept { return false; }
+#endif
     virtual void resetAfterFork()
     {
     }

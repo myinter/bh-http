@@ -137,7 +137,7 @@ Request makeRequest(std::string_view method, std::string_view target) {
     return request;
 }
 
-void HttpParser::reset() {
+void HttpParser::resetState() noexcept {
     state_ = State::ExpectRequestLine;
     headerBytes_ = 0;
     contentLength_ = 0;
@@ -149,7 +149,20 @@ void HttpParser::reset() {
     connectionClose_ = false;
     connectionKeepAlive_ = false;
     upgradeWebSocket_ = false;
+}
+
+void HttpParser::reset() {
+    resetState();
     current_ = Request{};
+}
+
+ParseStatus HttpParser::finish(ParsedRequest& out) {
+    out.keepAlive = !connectionClose_ && (http11_ || connectionKeepAlive_);
+    out.isWebSocketUpgrade = upgradeWebSocket_;
+    out.request = std::move(current_);
+    // ExpectRequestLine replaces the moved-from request before reading any fields.
+    resetState();
+    return ParseStatus::Complete;
 }
 
 ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out) {
@@ -215,11 +228,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                     state_ = State::ExpectBody;
                     continue;
                 }
-                const bool keepAlive =
-                    http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-                out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
-                reset();
-                return ParseStatus::Complete;
+                return finish(out);
             }
 
             const std::string_view line(buffer.peek(), lineLen);
@@ -285,7 +294,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                     contentLength_ = parsedLen;
                 } else if (name == "connection") {
                     if (containsIgnoreCase(value, "close")) connectionClose_ = true;
-                    if (containsIgnoreCase(value, "keep-alive")) connectionKeepAlive_ = true;
+                    if (!http11_ && containsIgnoreCase(value, "keep-alive")) connectionKeepAlive_ = true;
                 }
             } else if (first == 't' && name == "transfer-encoding") {
                 hasTransferEncoding_ = true;
@@ -333,11 +342,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
                 buffer.retrieve(contentLength_);
             }
-            const bool keepAlive =
-                http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-            out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
-            reset();
-            return ParseStatus::Complete;
+            return finish(out);
         }
 
         if (state_ == State::ExpectChunkSize) {
@@ -406,11 +411,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (headerBytes_ > maxHeaderBytes_) return ParseStatus::BadRequest;
             buffer.retrieve(lineLen + 2);
             if (lineLen == 0) {
-                const bool keepAlive =
-                    http11_ ? !connectionClose_ : (connectionKeepAlive_ && !connectionClose_);
-                out = ParsedRequest{std::move(current_), keepAlive, upgradeWebSocket_};
-                reset();
-                return ParseStatus::Complete;
+                return finish(out);
             }
             continue;
         }

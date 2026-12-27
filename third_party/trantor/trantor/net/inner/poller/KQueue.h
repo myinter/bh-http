@@ -39,7 +39,17 @@ class KQueue : public Poller
     virtual void removeChannel(Channel *channel) override;
     virtual void resetAfterFork() override;
 
+#ifdef __APPLE__
+    void setWakeupFlag(std::atomic<bool> &flag) override;
+    bool postWakeup() noexcept override;
+#endif
+
   private:
+#ifdef __APPLE__
+    std::atomic<bool> *wakeupFlag_ = nullptr;
+    bool userEventReady_ = false;
+    void registerWakeup() noexcept;
+#endif
 #ifdef USE_KQUEUE
     static const int kInitEventListSize = 16;
     int kqfd_;

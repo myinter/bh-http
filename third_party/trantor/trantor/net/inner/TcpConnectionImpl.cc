@@ -79,6 +79,11 @@ static inline bool isEAGAIN()
     }
 }
 
+static bool isTrackedPendingNode(const BufferNodePtr &node) noexcept
+{
+    return node && !node->isFile() && !node->isStream() && !node->isAsync();
+}
+
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
                                      const InetAddress &peerAddr,
@@ -324,8 +329,18 @@ void TcpConnectionImpl::writeCallback()
                 }
                 const size_t nodeBudget =
                     limited ? streamBytesLeft : std::numeric_limits<size_t>::max();
+                const long long beforeBytes = nodePtr->remainingBytes();
                 // continue sending
                 auto n = sendNodeInLoop(nodePtr, nodeBudget);
+                const long long afterBytes = nodePtr->remainingBytes();
+                if (isTrackedPendingNode(nodePtr) && beforeBytes > afterBytes) {
+                    const auto consumed = static_cast<std::size_t>(beforeBytes - afterBytes);
+                    std::size_t cur = pendingWriteBytes_.load(std::memory_order_relaxed);
+                    while (cur != 0 &&
+                           !pendingWriteBytes_.compare_exchange_weak(
+                               cur, cur > consumed ? cur - consumed : 0,
+                               std::memory_order_relaxed)) {}
+                }
                 if (limited && n > 0)
                 {
                     const auto sent = static_cast<size_t>(n);
@@ -517,6 +532,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         pendingTlsWriteBufferList_.back()->append(static_cast<const char *>(
                                                       buffer),
                                                   length);
+        pendingWriteBytes_.fetch_add(length, std::memory_order_relaxed);
         if (highWaterMarkCallback_ &&
             pendingTlsWriteBufferList_.back()->remainingBytes() >
                 static_cast<long long>(highWaterMarkLen_))
@@ -548,6 +564,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         writeBufferList_.back()->append(static_cast<const char *>(buffer) +
                                             sendLen,
                                         length);
+        pendingWriteBytes_.fetch_add(length, std::memory_order_relaxed);
         if (highWaterMarkCallback_ &&
             writeBufferList_.back()->remainingBytes() >
                 static_cast<long long>(highWaterMarkLen_))
@@ -755,6 +772,9 @@ void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
         return;
     if (encryptionPending_ || tlsHandshakePending_)
     {
+        if (isTrackedPendingNode(node))
+            pendingWriteBytes_.fetch_add(static_cast<std::size_t>(node->remainingBytes()),
+                                         std::memory_order_relaxed);
         pendingTlsWriteBufferList_.push_back(std::move(node));
         return;
     }
@@ -768,6 +788,9 @@ void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
         if (!ioChannelPtr_->isWriting())
             ioChannelPtr_->enableWriting();
         const auto remaining = node->remainingBytes();
+        if (isTrackedPendingNode(node))
+            pendingWriteBytes_.fetch_add(static_cast<std::size_t>(remaining),
+                                         std::memory_order_relaxed);
         writeBufferList_.push_back(std::move(node));
         if (highWaterMarkCallback_ && remaining > static_cast<long long>(highWaterMarkLen_))
             highWaterMarkCallback_(shared_from_this(), remaining);

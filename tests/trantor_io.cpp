@@ -6,6 +6,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <array>
+#include <thread>
+#include <chrono>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,36 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testLoopWakeups() {
+    trantor::EventLoop loop;
+    constexpr unsigned producers = 4, bursts = 32, perBurst = 16;
+    std::array<unsigned, producers> next{};
+    std::array<std::thread, producers> threads;
+    unsigned received = 0;
+    bool timerFired = false;
+    const auto finish = [&] {
+        if (timerFired && received == producers * bursts * perBurst) loop.quit();
+    };
+    loop.runAfter(0.005, [&] { timerFired = true; finish(); });
+    loop.runAfter(3.0, [&] { loop.quit(); });
+    for (unsigned i = 0; i < producers; ++i) {
+        threads[i] = std::thread([&, i] {
+            for (unsigned j = 0; j < bursts * perBurst; ++j) {
+                if (j % perBurst == 0)
+                    std::this_thread::sleep_for(std::chrono::microseconds(300));
+                loop.queueInLoop([&, i, j] {
+                    require(loop.isInLoopThread() && next[i]++ == j, "out-of-order loop wakeup");
+                    ++received;
+                    finish();
+                });
+            }
+        });
+    }
+    loop.loop();
+    for (auto& thread : threads) thread.join();
+    require(timerFired && received == producers * bursts * perBurst, "lost timer or queued work");
 }
 
 void testMsgBufferPooledStorage() {
@@ -155,6 +188,7 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    testLoopWakeups();
     testMsgBufferPooledStorage();
     testTrantorIoLimits();
 }

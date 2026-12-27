@@ -92,6 +92,9 @@ EventLoop::EventLoop()
     wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
     wakeupChannelPtr_->enableReading();
 #elif !defined _WIN32
+#ifdef __APPLE__
+    poller_->setWakeupFlag(wakeupPending_);
+#endif
     auto r = pipe(wakeupFd_);
     (void)r;
     assert(!r);
@@ -386,6 +389,10 @@ void EventLoop::wakeup()
     {
         return;
     }
+#ifdef __APPLE__
+    if (poller_->postWakeup())
+        return;
+#endif
     // 重试期间保留通知所有权，覆盖已经合并到本次通知的其它生产者。
     for (int attempt = 0; attempt < 3; ++attempt)
     {

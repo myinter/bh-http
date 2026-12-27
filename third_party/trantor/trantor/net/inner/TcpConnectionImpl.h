@@ -26,6 +26,7 @@
 #include <thread>
 #include <array>
 #include <mutex>
+#include <atomic>
 
 namespace trantor
 {
@@ -99,6 +100,9 @@ class TcpConnectionImpl : public TcpConnection,
     }
 
     bool outputPending() const override;
+    std::size_t pendingWriteBytes() const override {
+        return pendingWriteBytes_.load(std::memory_order_relaxed);
+    }
     bool connected() const override
     {
         return status_ == ConnStatus::Connected;
@@ -276,6 +280,7 @@ class TcpConnectionImpl : public TcpConnection,
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
     size_t highWaterMarkLen_{0};
+    std::atomic<std::size_t> pendingWriteBytes_{0};
 
     size_t bytesSent_{0};
     size_t bytesReceived_{0};
