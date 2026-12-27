@@ -154,7 +154,8 @@ struct TcpEndpoint::Impl {
          const std::string& name,
          std::shared_ptr<ICodec> c,
          TcpHandlers h,
-         std::size_t ioThreads)
+         std::size_t ioThreads,
+         std::size_t initialReadBufferBytes)
         : server(loop, addr, name, /*reUseAddr=*/true, /*reUsePort=*/true),
           codec(c ? std::move(c) : std::make_shared<RawStreamCodec>()),
           handlers(std::move(h)) {
@@ -163,6 +164,8 @@ struct TcpEndpoint::Impl {
             throw std::invalid_argument("JSON over TCP needs a message framing codec");
 #endif
         if (!ioThreads) throw std::invalid_argument("TCP needs an I/O thread");
+        if (initialReadBufferBytes)
+            server.setInitialReadBufferBytes(initialReadBufferBytes);
         ioPool = make_segmented_shared<trantor::EventLoopThreadPool>(ioThreads);
         server.setIoLoopThreadPool(ioPool);
         server.setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
@@ -199,9 +202,10 @@ TcpEndpoint::TcpEndpoint(trantor::EventLoop* loop,
                          std::string name,
                          std::shared_ptr<ICodec> codec,
                          TcpHandlers handlers,
-                         std::size_t ioThreads)
-    : impl_(std::make_unique<Impl>(loop, listenAddr, name, std::move(codec),
-                                   std::move(handlers), ioThreads)) {}
+                         std::size_t ioThreads,
+                         std::size_t initialReadBufferBytes)
+    : impl_(std::make_unique<Impl>(loop, listenAddr, std::move(name), std::move(codec),
+                                   std::move(handlers), ioThreads, initialReadBufferBytes)) {}
 
 TcpEndpoint::~TcpEndpoint() { stop(); }
 

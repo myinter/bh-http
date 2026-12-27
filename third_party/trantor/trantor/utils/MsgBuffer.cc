@@ -210,8 +210,15 @@ void MsgBuffer::retrieve(size_t len)
 }
 void MsgBuffer::retrieveAll()
 {
-    if (capacity_ > initCap_ + kBufferOffset &&
-        capacity_ - kBufferOffset - initCap_ > initCap_)
+    // 滞回回收：仅当缓冲容量超过 8 KiB 且明显大于初始容量时才归还超大块，
+    // 避免普通大请求反复扩缩；8 KiB 以内的已扩容缓冲保留给后续请求复用。
+    static constexpr size_t kRetainThreshold = 8 * 1024;
+    const size_t baseThreshold = initCap_ * 2 + kBufferOffset;
+    // 连接读缓冲（initCap ≥ 512）使用 8 KiB 滞回阈值；小缓冲保持原有立即回收行为。
+    const size_t shrinkThreshold = initCap_ >= 512
+                                       ? std::max<size_t>(baseThreshold, kRetainThreshold)
+                                       : baseThreshold;
+    if (capacity_ > shrinkThreshold)
     {
         // Return the oversized block to the pool. When allocation fails the
         // current buffer can still be reset and reused.
@@ -230,17 +237,17 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
-    // 在剩余预算内预留 kMinReadSize（含 8B 头部偏移恰好落在 2 KiB 的块池桶内），
-    // 连接读缓冲的初始容量与此保持一致：普通请求一次 readv 读完，大请求自动扩容，
-    // 超过 retain 阈值的缓冲会在 retrieveAll 时回收到池中。
-    static constexpr size_t kMinReadSize = 2 * 1024 - kBufferOffset;
+    // 预留容量跟随构造时配置的初始容量（initCap_）：普通请求一次 readv 读完，
+    // 大请求自动扩容，超过滞回阈值（或小缓冲两倍容量）的缓冲在 retrieveAll 时回收。
+    const size_t minReadSize =
+        initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset);
     if (maxBytes == 0)
     {
         if (offeredBytes)
             *offeredBytes = 0;
         return 0;
     }
-    ensureWritableBytes(std::min(kMinReadSize, maxBytes));
+    ensureWritableBytes(std::min(minReadSize, maxBytes));
     const size_t writable = std::min(writableBytes(), maxBytes);
     // iovec 长度字段在部分平台是 int，这里做上界裁剪，避免超大缓冲区截断。
     const size_t requested =

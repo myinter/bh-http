@@ -21,11 +21,13 @@
 #include <trantor/net/TcpConnection.h>
 #include <trantor/net/callbacks.h>
 #include <trantor/utils/Logger.h>
+#include <trantor/utils/MsgBuffer.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/TimingWheel.h>
 #include <csignal>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 
 namespace trantor
@@ -118,6 +120,18 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
         numIoLoops_ = ioLoops_.size();
         loopPoolPtr_.reset();
     }
+
+    /**
+     * @brief Configure the initial capacity of each accepted connection's read buffer.
+     * 每个接口（监听端口）在启动前独立配置连接读缓冲初始容量。
+     */
+    void setInitialReadBufferBytes(size_t bytes)
+    {
+        if (bytes < MsgBuffer::kMinInitialReadBufferBytes)
+            throw std::invalid_argument("initial read buffer bytes is too small");
+        initialReadBufferBytes_ = bytes;
+    }
+    size_t initialReadBufferBytes() const noexcept { return initialReadBufferBytes_; }
 
     /**
      * @brief Set the message callback.
@@ -314,6 +328,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     IgnoreSigPipe initObj;
 #endif
     bool started_{false};
+    size_t initialReadBufferBytes_{MsgBuffer::kDefaultInitialReadBufferBytes};
     TLSPolicyPtr policyPtr_{nullptr};
     SSLContextPtr sslContextPtr_{nullptr};
 };

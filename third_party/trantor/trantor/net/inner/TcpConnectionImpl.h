@@ -69,7 +69,8 @@ class TcpConnectionImpl : public TcpConnection,
                       int socketfd,
                       const InetAddress &peerAddr,
                       TLSPolicyPtr policy = nullptr,
-                      SSLContextPtr ctx = nullptr);
+                      SSLContextPtr ctx = nullptr,
+                      size_t initialReadBufferBytes = MsgBuffer::kDefaultInitialReadBufferBytes);
     ~TcpConnectionImpl() override;
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
@@ -245,10 +246,10 @@ class TcpConnectionImpl : public TcpConnection,
     EventLoop *loop_;
     SegmentedUniquePtr<Channel> ioChannelPtr_;
     SegmentedUniquePtr<Socket> socketPtr_;
-    // 连接读缓冲按需增长：初始只保留 2 KiB（含 8B 头部偏移恰好落在块池 2 KiB 桶内），
-    // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，retrieveAll 时
-    // 回收到初始容量，显著降低百万长连接场景的常驻内存。
-    MsgBuffer readBuffer_{2 * 1024 - MsgBuffer::kBufferOffset};
+    // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 512 B，含 8 B 头部偏移），
+    // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 8 KiB 的空闲
+    // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
+    MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset};
     using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
     WriteQueue writeBufferList_;
     void readCallback();

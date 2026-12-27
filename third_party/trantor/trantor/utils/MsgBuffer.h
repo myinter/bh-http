@@ -42,6 +42,9 @@ class TRANTOR_EXPORT MsgBuffer
     // Reserved headroom in front of readable bytes (kept equal to the historical
     // 8-byte prefix so addInFront() can prepend small HTTP/WebSocket headers).
     static constexpr size_t kBufferOffset = 8;
+    // 连接接收缓冲默认初始容量（含 kBufferOffset）与最小可配置容量。
+    static constexpr size_t kDefaultInitialReadBufferBytes = 512;
+    static constexpr size_t kMinInitialReadBufferBytes = 64;
 
     /**
      * @brief Construct a new message buffer instance.

@@ -38,6 +38,9 @@ struct HttpListenerConfig {
     std::string tlsCertPath;
     std::string tlsKeyPath;
     bool enableHttp2 = false;
+    // 该监听接口每个连接的接收缓冲初始容量；0 表示继承 ServerConfig::initialReadBufferBytes。
+    // 0 inherits ServerConfig::initialReadBufferBytes.
+    std::size_t initialReadBufferBytes = 0;
 };
 
 // Per-role CoroutinePool sizing: threads=0 falls back to the general workers pool.
@@ -61,6 +64,9 @@ struct ServerConfig {
     RolePoolConfig tcpPool;       // Dedicated Raw TCP worker pool      | Raw TCP 专用工作池
     RolePoolConfig udpPool;       // Dedicated Raw UDP worker pool      | Raw UDP 专用工作池
     std::size_t maxBodyBytes = 2 * 1024 * 1024;
+    // 默认监听接口与服务端所有接口的接收缓冲初始容量（含 8B 预留偏移）；
+    // 额外 HTTP 监听与 TCP 接口可在注册时单独覆盖。
+    std::size_t initialReadBufferBytes = trantor::MsgBuffer::kDefaultInitialReadBufferBytes;
     std::size_t maxWsMessageBytes = 4 * 1024 * 1024;
     unsigned idleTimeoutSeconds = 30;
     std::string hugePages = "off";
@@ -170,12 +176,14 @@ public:
     void ws(std::string path, WebSocketHandlers handlers, Dispatch dispatch = Dispatch::Inline);
 
     // Additional Raw TCP & Raw UDP listeners sharing the same Runtime / EventLoop / ConnectionHub.
+    // initialReadBufferBytes 为 0 时继承 ServerConfig::initialReadBufferBytes。
     std::uint16_t listenTcp(std::string host,
                             std::uint16_t port,
                             std::shared_ptr<bh_net::ICodec> codec,
                             bh_net::TcpHandlers handlers,
                             std::size_t ioThreads = 1,
-                            Dispatch dispatch = Dispatch::Inline);
+                            Dispatch dispatch = Dispatch::Inline,
+                            std::size_t initialReadBufferBytes = 0);
 
     std::uint16_t listenUdp(std::string host,
                             std::uint16_t port,

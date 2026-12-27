@@ -75,7 +75,8 @@ public:
                 std::string name,
                 std::shared_ptr<ICodec> codec,
                 TcpHandlers handlers,
-                std::size_t ioThreads = 1);
+                std::size_t ioThreads = 1,
+                std::size_t initialReadBufferBytes = 0);
     ~TcpEndpoint();
 
     std::vector<trantor::EventLoop*> ioLoops() const;

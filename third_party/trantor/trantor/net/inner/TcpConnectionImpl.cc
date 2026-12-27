@@ -88,10 +88,14 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
                                      const InetAddress &peerAddr,
                                      TLSPolicyPtr policy,
-                                     SSLContextPtr ctx)
+                                     SSLContextPtr ctx,
+                                     size_t initialReadBufferBytes)
     : loop_(loop),
       ioChannelPtr_(make_segmented_unique<Channel>(loop, socketfd)),
       socketPtr_(make_segmented_unique<Socket>(socketfd)),
+      readBuffer_(initialReadBufferBytes > MsgBuffer::kBufferOffset
+                      ? initialReadBufferBytes - MsgBuffer::kBufferOffset
+                      : size_t{0}),
       peerAddr_(peerAddr)
 {
     LOG_TRACE << "new connection:" << peerAddr.toIpPort();

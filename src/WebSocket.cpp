@@ -35,6 +35,121 @@ namespace bh_http
             }
         }
 
+        bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept
+        {
+            if (a.size() != b.size())
+                return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+            {
+                char x = a[i];
+                char y = b[i];
+                if (x >= 'A' && x <= 'Z')
+                    x = static_cast<char>(x - 'A' + 'a');
+                if (y >= 'A' && y <= 'Z')
+                    y = static_cast<char>(y - 'A' + 'a');
+                if (x != y)
+                    return false;
+            }
+            return true;
+        }
+
+        // Comma-separated header token match (e.g. Connection: keep-alive, Upgrade).
+        bool containsTokenIgnoreCase(std::string_view value, std::string_view token) noexcept
+        {
+            std::size_t pos = 0;
+            while (pos < value.size())
+            {
+                while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == ','))
+                    ++pos;
+                std::size_t end = pos;
+                while (end < value.size() && value[end] != ',')
+                    ++end;
+                std::size_t trimmed = end;
+                while (trimmed > pos && (value[trimmed - 1] == ' ' || value[trimmed - 1] == '\t'))
+                    --trimmed;
+                if (equalsIgnoreCase(value.substr(pos, trimmed - pos), token))
+                    return true;
+                pos = end + (end < value.size() ? 1 : 0);
+            }
+            return false;
+        }
+
+        // RFC 6455 §4.2.1: Sec-WebSocket-Key is base64 of exactly 16 random bytes
+        // (24 characters ending in "==").
+        bool isValidWebSocketKey(std::string_view key) noexcept
+        {
+            if (key.size() != 24 || key[22] != '=' || key[23] != '=')
+                return false;
+            for (std::size_t i = 0; i < 22; ++i)
+            {
+                const char c = key[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '+' || c == '/'))
+                    return false;
+            }
+            return true;
+        }
+
+        bool isValidCloseCode(std::uint16_t code) noexcept
+        {
+            if (code >= 3000 && code <= 4999)
+                return true;
+            if (code < 1000 || code > 1014)
+                return false;
+            return code != 1004 && code != 1005 && code != 1006;
+        }
+
+        bool isValidUtf8(std::string_view s) noexcept
+        {
+            std::size_t i = 0;
+            const std::size_t n = s.size();
+            while (i < n)
+            {
+                const auto c = static_cast<unsigned char>(s[i]);
+                if (c < 0x80)
+                {
+                    ++i;
+                    continue;
+                }
+                std::size_t extra = 0;
+                std::uint32_t cp = 0;
+                if ((c & 0xE0) == 0xC0)
+                {
+                    extra = 1;
+                    cp = c & 0x1F;
+                }
+                else if ((c & 0xF0) == 0xE0)
+                {
+                    extra = 2;
+                    cp = c & 0x0F;
+                }
+                else if ((c & 0xF8) == 0xF0)
+                {
+                    extra = 3;
+                    cp = c & 0x07;
+                }
+                else
+                {
+                    return false;
+                }
+                if (i + extra >= n)
+                    return false;
+                for (std::size_t k = 1; k <= extra; ++k)
+                {
+                    const auto cc = static_cast<unsigned char>(s[i + k]);
+                    if ((cc & 0xC0) != 0x80)
+                        return false;
+                    cp = (cp << 6) | (cc & 0x3F);
+                }
+                if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
+                    (extra == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+                    (cp >= 0xD800 && cp <= 0xDFFF))
+                    return false;
+                i += extra + 1;
+            }
+            return true;
+        }
+
         // Coalesce small, synchronous writes only for
         // the socket currently being read on this thread. No extra timer.
         struct WriteBatch
@@ -118,7 +233,11 @@ namespace bh_http
     {
         const auto key = req.header("sec-websocket-key");
         const auto version = req.header("sec-websocket-version");
-        if (key.empty() || (!version.empty() && version != "13"))
+        // RFC 6455 §4.2.1: require version 13, a well-formed 16-byte base64 key,
+        // and both Upgrade: websocket and Connection: Upgrade tokens.
+        if (version != "13" || !isValidWebSocketKey(key) ||
+            !containsTokenIgnoreCase(req.header("connection"), "upgrade") ||
+            !containsTokenIgnoreCase(req.header("upgrade"), "websocket"))
         {
             return {};
         }
@@ -291,7 +410,8 @@ namespace bh_http
             // Consume before dispatch. The view is borrowed only for the synchronous
             // call, and fragmented messages copy into their persistent buffer.
             auto *plain = buffer.beginWrite() - buffer.readableBytes() + offset;
-            if (opcode != 0x8 && opcode != 0xA)
+            // Close 帧需要解掩码后校验状态码与原因文本；Pong 负载不使用，可跳过解码。
+            if (opcode != 0xA)
                 simd::xorMask4(plain, data + offset, payloadLen, maskKey.data());
             const std::string_view decoded(plain, static_cast<std::size_t>(payloadLen));
             if (totalLen == buffer.readableBytes())
@@ -309,7 +429,18 @@ namespace bh_http
             }
             if (opcode == 0x8)
             {
-                // Close frame
+                // RFC 6455 §5.5.1: close payload is either empty or a 2-byte status
+                // code (valid code range) followed by a UTF-8 reason.
+                if (decoded.size() == 1)
+                    return false;
+                if (decoded.size() >= 2)
+                {
+                    const auto code = static_cast<std::uint16_t>(
+                        (static_cast<std::uint16_t>(static_cast<unsigned char>(decoded[0])) << 8) |
+                        static_cast<unsigned char>(decoded[1]));
+                    if (!isValidCloseCode(code) || !isValidUtf8(decoded.substr(2)))
+                        return false;
+                }
                 sendFrame(0x8, {});
                 close();
                 return true;

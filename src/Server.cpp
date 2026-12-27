@@ -53,6 +53,19 @@ namespace bh_http
     namespace
     {
 
+        std::size_t resolveInitialReadBufferBytes(std::size_t overrideBytes,
+                                                  std::size_t fallbackBytes)
+        {
+            const std::size_t value =
+                overrideBytes != 0
+                    ? overrideBytes
+                    : (fallbackBytes != 0 ? fallbackBytes
+                                          : trantor::MsgBuffer::kDefaultInitialReadBufferBytes);
+            if (value < trantor::MsgBuffer::kMinInitialReadBufferBytes)
+                throw std::invalid_argument("initialReadBufferBytes is too small");
+            return value;
+        }
+
         std::atomic<std::uint64_t> nextWsChannelId{1'000'000};
         std::atomic<bool> signalReceived{false};
         static_assert(std::atomic<bool>::is_always_lock_free);
@@ -110,6 +123,71 @@ namespace bh_http
                     return true;
             }
             return false;
+        }
+
+        // Inline 快速路径：常见小响应（无文件、无 Set-Cookie/额外头、非 CORS 分支）
+        // 直接序列化到栈缓冲并一次 send，避免创建 Http1Stream 与连接级 responseHeader。
+        // 返回 false 时由调用方回退到通用流路径，保证行为完全一致。
+        bool tryWriteSimpleHttpResponse(const trantor::TcpConnectionPtr &conn,
+                                        const Response &res,
+                                        bool keepAlive,
+                                        std::string_view allowedOrigin,
+                                        std::string_view requestOrigin)
+        {
+            if (!conn || !conn->connected())
+                return true;
+            if (res.status() == Status::NoContent || !res.filePath().empty() || res.fileSize() != 0 ||
+                !res.setCookieHeader().empty() || !res.extraHeaders().empty())
+                return false;
+            if (!allowedOrigin.empty() && requestOrigin == allowedOrigin)
+                return false;
+            const auto body = res.body();
+            std::array<char, 512> out{};
+            std::size_t used = 0;
+            auto append = [&](std::string_view sv) -> bool
+            {
+                if (sv.size() > out.size() - used)
+                    return false;
+                if (!sv.empty())
+                    std::memcpy(out.data() + used, sv.data(), sv.size());
+                used += sv.size();
+                return true;
+            };
+            auto appendUint = [&](std::uint64_t value) -> bool
+            {
+                char num[24];
+                const auto r = std::to_chars(num, num + sizeof(num), value);
+                return append(std::string_view(num, static_cast<std::size_t>(r.ptr - num)));
+            };
+            if (!append("HTTP/1.1 ") || !appendUint(static_cast<std::uint16_t>(res.status())) ||
+                !append(" ") || !append(reasonPhrase(res.status())))
+                return false;
+            if (!res.contentType().empty() && !hasHeaderControl(res.contentType()))
+            {
+                if (!append("\r\nContent-Type: ") || !append(res.contentType()))
+                    return false;
+            }
+            if (!append("\r\nContent-Length: ") || !appendUint(body.size()))
+                return false;
+            if (!res.cacheControl().empty() && !hasHeaderControl(res.cacheControl()))
+            {
+                if (!append("\r\nCache-Control: ") || !append(res.cacheControl()))
+                    return false;
+            }
+            if (!append(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n"
+                                  : "\r\nConnection: close\r\n\r\n"))
+                return false;
+            if (body.size() > out.size() - used)
+                return false;
+            if (!body.empty())
+            {
+                std::memcpy(out.data() + used, body.data(), body.size());
+                used += body.size();
+            }
+            conn->send(out.data(), used);
+            if (!keepAlive)
+                conn->shutdown();
+            return true;
         }
 
         void writeHttpResponse(const trantor::TcpConnectionPtr &conn,
@@ -1161,6 +1239,9 @@ namespace bh_http
             if (spec.enableHttp2)
                 throw std::invalid_argument("Rebuild with BH_HTTP_ENABLE_H2=ON");
 #endif
+            const auto readBufferBytes =
+                resolveInitialReadBufferBytes(spec.initialReadBufferBytes,
+                                              owner->config_.initialReadBufferBytes);
             const bool isIpv6 = spec.host.find(':') != std::string::npos;
             trantor::InetAddress addr(spec.host, spec.port, isIpv6);
             if (addr.isUnspecified())
@@ -1290,6 +1371,33 @@ namespace bh_http
                     const bool isHead = item.request.method() == Method::Head;
                     const auto origin = ctx->allowedOriginView().empty() ? std::string_view{}
                                                                          : item.request.header("origin");
+                    // 同步 Inline 路由快速路径：队列为空且无待写时直接执行并回包，
+                    // 不创建 Http1Stream；复杂响应或流水线背压时回退到通用流路径。
+                    if (!isHead && item.request.method() != Method::Options &&
+                        ctx->pendingEmpty() && !conn->outputPending())
+                    {
+                        const auto matched = owner->router_.matchRef(
+                            item.request.method(), item.request.path(), item.request.params());
+                        if (matched.found && !matched.asyncHandler &&
+                            matched.dispatch == Dispatch::Inline)
+                        {
+                            RequestRecycler recycler{item.request};
+                            Response res = executeRouteRef(matched, item.request);
+                            if (tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
+                                                           ctx->allowedOriginView(), origin))
+                            {
+                                if (!item.keepAlive)
+                                {
+                                    ctx->closing = true;
+                                    ctx->pending.cancel_all();
+                                }
+                                continue;
+                            }
+                            auto stream = ctx->open(conn, item.keepAlive, origin, false);
+                            stream->sendResponse(std::move(res));
+                            continue;
+                        }
+                    }
                     auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
                     dispatch(std::move(item.request), std::move(stream));
                 }
@@ -1301,6 +1409,7 @@ namespace bh_http
             {
                 auto srv = std::make_unique<trantor::TcpServer>(
                     acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
+                srv->setInitialReadBufferBytes(readBufferBytes);
                 if (attachIoPool)
                     srv->setIoLoops(ioLoops);
                 if (config.idleTimeoutSeconds > 0)
@@ -1490,12 +1599,15 @@ namespace bh_http
                                     std::shared_ptr<bh_net::ICodec> codec,
                                     bh_net::TcpHandlers handlers,
                                     std::size_t ioThreads,
-                                    Dispatch dispatch)
+                                    Dispatch dispatch,
+                                    std::size_t initialReadBufferBytes)
     {
         if (!ioThreads || ioThreads > std::numeric_limits<unsigned>::max())
             throw std::invalid_argument("Invalid TCP I/O thread count");
         if (impl_->stopped)
             throw std::logic_error("Server stopped");
+        const auto readBufferBytes = resolveInitialReadBufferBytes(
+            initialReadBufferBytes, config_.initialReadBufferBytes);
         prepareRuntime();
         if (dispatch == Dispatch::Worker)
         {
@@ -1533,7 +1645,8 @@ namespace bh_http
         if (addr.isUnspecified())
             throw std::invalid_argument("Invalid TCP bind address");
         auto endpoint = std::make_unique<bh_net::TcpEndpoint>(
-            impl_->mainLoop, addr, "bh-tcp", std::move(codec), std::move(handlers), ioThreads);
+            impl_->mainLoop, addr, "bh-tcp", std::move(codec), std::move(handlers), ioThreads,
+            readBufferBytes);
         auto loops = endpoint->ioLoops();
         for (unsigned i = 0; i < loops.size(); ++i)
             impl_->bindIo(loops[i], ThreadRole::TcpIo, i, static_cast<unsigned>(loops.size()),

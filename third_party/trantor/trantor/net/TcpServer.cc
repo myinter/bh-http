@@ -74,11 +74,12 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
     {
         assert(sslContextPtr_);
         newPtr = make_segmented_shared<TcpConnectionImpl>(
-            ioLoop, sockfd, peer, policyPtr_, sslContextPtr_);
+            ioLoop, sockfd, peer, policyPtr_, sslContextPtr_, initialReadBufferBytes_);
     }
     else
     {
-        newPtr = make_segmented_shared<TcpConnectionImpl>(ioLoop, sockfd, peer);
+        newPtr = make_segmented_shared<TcpConnectionImpl>(
+            ioLoop, sockfd, peer, nullptr, nullptr, initialReadBufferBytes_);
     }
 
     if (idleTimeout_ > 0)
