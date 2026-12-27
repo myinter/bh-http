@@ -1,6 +1,8 @@
 #pragma once
 
 #include "HttpTypes.hpp"
+#include "WebSocketUtf8.hpp"
+#include <array>
 #include "bh_net/Channel.hpp"
 
 #include <trantor/net/TcpConnection.h>
@@ -43,6 +45,8 @@ public:
     // Feeds raw bytes from trantor::MsgBuffer after upgrade. Returns false on protocol error.
     bool onData(trantor::MsgBuffer& buffer);
     void onDisconnected();
+    bool invalidText() const noexcept { return invalidText_; }
+    static std::string_view buildHandshakeResponse(const Request&, std::array<char, 192>&);
 
     std::uint64_t id() const noexcept override { return id_; }
     bool isOpen() const noexcept override { return conn_ && conn_->connected(); }
@@ -70,6 +74,9 @@ private:
     WebSocketHandlers handlers_;
     std::size_t maxMessageBytes_;
     std::size_t maxPendingWriteBytes_ = 0;
+    bool rejectText();
+    detail::WebSocketUtf8 text_;
+    bool invalidText_ = false;
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
     PooledString fragmentBuffer_{BlockMemPool::global()};

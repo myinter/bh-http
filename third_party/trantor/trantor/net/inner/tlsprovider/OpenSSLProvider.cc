@@ -3,6 +3,8 @@
 #include <trantor/utils/Logger.h>
 #include <trantor/utils/Utilities.h>
 #include <trantor/net/TcpConnection.h>
+#include <trantor/net/EventLoop.h>
+#include <chrono>
 #include <trantor/net/inner/TLSProvider.h>
 
 #include <openssl/ssl.h>
@@ -843,11 +845,57 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
-                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                         SSL_MODE_RELEASE_BUFFERS);
+                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        int seconds = policyPtr_->getBufferIdleSeconds();
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL)
+        if (seconds > 0)
+            idleDelay_ = std::chrono::seconds(seconds);
+#else
+        if (seconds > 0) seconds = 0; // no SSL_free_buffers support
+#endif
+        if (seconds == 0)
+            SSL_set_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
+        else
+            SSL_clear_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
         if (!contextPtr_->isServer && !contextPtr_->hostname.empty() &&
             !internal::isIpLiteral(contextPtr_->hostname))
             SSL_set_tlsext_host_name(ssl_, contextPtr_->hostname.c_str());
+    }
+
+    // One weak timer per active connection. I/O updates only the deadline;
+    // the timer rechecks on the owning loop without retaining the socket.
+    using Clock = std::chrono::steady_clock;
+    std::chrono::seconds idleDelay_{0};
+    Clock::time_point idleDeadline_{};
+    bool idleArmed_ = false;
+
+    void armIdleRelease()
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL)
+        idleArmed_ = true;
+        loop_->runAtSteady(idleDeadline_, [weak = weak_from_this()] {
+            auto owner = weak.lock();
+            if (!owner) return;
+            auto &self = static_cast<OpenSSLProvider &>(*owner);
+            self.idleArmed_ = false;
+            if (self.processedSslError_ || !SSL_is_init_finished(self.ssl_)) return;
+            if (Clock::now() < self.idleDeadline_)
+                return self.armIdleRelease();
+            // OpenSSL refuses to free buffers containing partial records.
+            // A new read/write will re-arm the timer, never discard data.
+            if (self.getBufferedData().readableBytes() == 0 &&
+                BIO_pending(self.rbio_) == 0 && BIO_pending(self.wbio_) == 0 &&
+                !SSL_has_pending(self.ssl_))
+                (void)SSL_free_buffers(self.ssl_);
+        });
+#endif
+    }
+
+    void noteActivity()
+    {
+        if (idleDelay_.count() <= 0) return;
+        idleDeadline_ = Clock::now() + idleDelay_;
+        if (!idleArmed_) armIdleRelease();
     }
 
     virtual ~OpenSSLProvider()
@@ -927,6 +975,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                   << " bytes from lower layer";
         if (buffer->readableBytes() == 0)
             return;
+        noteActivity();
         while (buffer->readableBytes() > 0)
         {
             const auto chunkSize =
@@ -992,6 +1041,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             errno = EAGAIN;
             return 0;
         }
+        noteActivity();
         // Limit the size of the data we send in one go to avoid holding massive
         // buffers in memory.
         constexpr size_t maxSend = 64 * 1024;
@@ -1298,8 +1348,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             ERR_clear_error();
             int n = SSL_read(ssl_, recvBuffer_.beginWrite(), (int)wrtibleSize);
             const int error = n <= 0 ? SSL_get_error(ssl_, n) : SSL_ERROR_NONE;
-            const int shutdownState = SSL_get_shutdown(ssl_);
-            if (n == 0 && (shutdownState & SSL_RECEIVED_SHUTDOWN))
+            if (n == 0 && (SSL_get_shutdown(ssl_) & SSL_RECEIVED_SHUTDOWN))
             {
                 LOG_TRACE << "SSL connection closed by peer";
                 closePending_ = true;
@@ -1341,10 +1390,10 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     {
         void *data = nullptr;
         int len = BIO_get_mem_data(wbio_, &data);
-        if (len < 0 || data == nullptr)
-            return -1;
         if (len == 0)
             return 0;
+        if (len < 0 || data == nullptr)
+            return -1;
 
         // Ciphertext already accepted by the transport must remain ahead of
         // records generated later by SSL. In particular, SSL_read() may emit
@@ -1358,9 +1407,9 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
         int n = writeCallback_(conn_, data, len);
 
-        if (n >= 0)
+        if (n >= 0 && n < len)
         {
-            appendToWriteBuffer((char *)data + n, len - n);
+            appendToWriteBuffer(static_cast<const char *>(data) + n, len - n);
         }
         (void)BIO_reset(wbio_);
         if (n < 0)
@@ -1646,6 +1695,9 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
         // A resumed handshake may not select a certificate at all. Do not
         // resume one without consulting the current runtime provider.
         SSL_CTX_set_session_cache_mode(ctx->ctx(), SSL_SESS_CACHE_OFF);
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+        SSL_CTX_set_num_tickets(ctx->ctx(), 0);
+#endif
         SSL_CTX_set_options(ctx->ctx(), SSL_OP_NO_TICKET);
     }
 
@@ -1673,12 +1725,16 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
                                        SSL_SESS_CACHE_SERVER |
                                            SSL_SESS_CACHE_NO_INTERNAL_STORE);
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
-        SSL_CTX_set_num_tickets(ctx->ctx(), 2);
+        // One single-use TLS 1.3 ticket is enough for a serial reconnect.
+        SSL_CTX_set_num_tickets(ctx->ctx(), 1);
 #endif
     }
     else if (isServer && !policy.getEnableSessionTickets() && !ctx->certificateProvider)
     {
         SSL_CTX_set_session_cache_mode(ctx->ctx(), SSL_SESS_CACHE_OFF);
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+        SSL_CTX_set_num_tickets(ctx->ctx(), 0);
+#endif
         SSL_CTX_set_options(ctx->ctx(), SSL_OP_NO_TICKET);
     }
 

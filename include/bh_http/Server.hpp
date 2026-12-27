@@ -85,6 +85,9 @@ struct ServerConfig {
     std::string allowedOrigin;
     std::string tlsCertPath;
     std::string tlsKeyPath;
+    // OpenSSL TCP record buffers: 0 release immediately (default), negative
+    // retain until close, positive release after this many idle seconds.
+    int tlsBufferIdleSeconds = 0;
     bool tlsEnableKtls = true;            // Linux kTLS offload when the kernel/cipher supports it
     bool tlsEnableSessionTickets = true;  // Stateless server session tickets (static certificate path)
     std::size_t maxPipelineDepth = 32;

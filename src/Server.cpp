@@ -128,9 +128,9 @@ namespace bh_http
         // Inline 快速路径：同步小响应直接序列化到栈缓冲并一次 send，覆盖
         // Content-Type/Cache-Control/Set-Cookie/额外头/CORS 与内联正文；
         // 无文件、非 204/HEAD 且总长不超过 1024 B 时完全避免创建 Http1Stream
-        // 与连接级 responseHeader；超出此范围回退通用流路径。
+        // 与连接级 responseHeader；预留头部的 JSON 可直接发送至 16 KiB。
         bool tryWriteSimpleHttpResponse(const trantor::TcpConnectionPtr &conn,
-                                        const Response &res,
+                                        Response &res,
                                         bool keepAlive,
                                         std::string_view allowedOrigin,
                                         std::string_view requestOrigin,
@@ -141,7 +141,7 @@ namespace bh_http
             if (res.status() == Status::NoContent || !res.filePath().empty() || res.fileSize() != 0)
                 return false;
             const auto body = res.body();
-            std::array<char, 1024> out{};
+            std::array<char, 1024> out; // Only the initialized prefix [0, used) is sent.
             std::size_t used = 0;
             auto append = [&](std::string_view sv) -> bool
             {
@@ -202,6 +202,21 @@ namespace bh_http
             if (!append(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n"
                                   : "\r\nConnection: close\r\n\r\n"))
                 return false;
+#ifdef BH_HTTP_ENABLE_JSON
+            // HTTP and TLS both accept a contiguous response. Avoid building
+            // the header again through Http1Stream for medium JSON responses.
+            // send() owns any unsent tail. Keep large bodies on shared nodes.
+            if (body.size() <= 16384 - used)
+            {
+                const auto wire = res.prefixJson({out.data(), used});
+                if (!wire.empty())
+                {
+                    conn->send(wire.data(), wire.size());
+                    if (!keepAlive) conn->shutdown();
+                    return true;
+                }
+            }
+#endif
             if (body.size() > out.size() - used)
                 return false;
             if (!body.empty())
@@ -322,8 +337,12 @@ namespace bh_http
                 }
                 else
                 {
+#ifdef BH_HTTP_ENABLE_JSON
+                    auto bodyOwner = make_segmented_shared<PooledString>(res.takeJsonStorage());
+#else
                     auto bodyOwner = make_segmented_shared<PooledString>(std::move(res.mutableBody()));
-                    const auto v = bodyOwner->view();
+#endif
+                    const auto v = bodyOwner->view().substr(bodyOwner->size() - view.size());
                     conn->sendBuffers(headerBuf, std::move(bodyOwner), v);
                 }
             }
@@ -1352,7 +1371,7 @@ namespace bh_http
                 {
                     if (stopped)
                         return;
-                    if (!ctx->ws->onData(*buf))
+                    if (!ctx->ws->onData(*buf) && !ctx->ws->invalidText())
                         conn->forceClose();
                     return;
                 }
@@ -1385,10 +1404,11 @@ namespace bh_http
                         const auto wsIt = wsRoutes.find(item.request.path());
                         if (wsIt != wsRoutes.end())
                         {
-                            const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request);
+                            std::array<char, 192> reply;
+                            const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request, reply);
                             if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
                                 return fail(Status::BadRequest);
-                            conn->send(handshake);
+                            conn->send(handshake.data(), handshake.size());
                             auto wsConn = make_segmented_shared<WebSocketConnection>(
                                 nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
                                 conn, wsIt->second, config.maxWsMessageBytes,
@@ -1401,7 +1421,7 @@ namespace bh_http
                             ctx->pending.clear();
                             ctx->responseHeader.reset();
                             ctx->remoteIp.clear();
-                            if (buf->readableBytes() > 0 && !wsConn->onData(*buf))
+                            if (buf->readableBytes() > 0 && !wsConn->onData(*buf) && !wsConn->invalidText())
                                 conn->forceClose();
                             return;
                         }
@@ -1421,7 +1441,10 @@ namespace bh_http
                         {
                             RequestRecycler recycler{item.request};
                             Response res = executeRouteRef(matched, item.request);
-                            if (tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
+                            // No queued stream here. Oversized replies still go through
+                            // Http1Stream's normal budget rejection before any bytes are sent.
+                            if (res.body().size() <= config.maxQueuedResponseBytes &&
+                                tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
                                                            ctx->allowedOriginView(), origin,
                                                            ctx->altSvcView()))
                             {
@@ -1459,6 +1482,7 @@ namespace bh_http
                 {
                     auto policy = trantor::TLSPolicy::defaultServerPolicy(spec.tlsCertPath, spec.tlsKeyPath);
                     policy->setEnableKtls(config.tlsEnableKtls)
+                        .setBufferIdleSeconds(config.tlsBufferIdleSeconds)
                         .setEnableSessionTickets(config.tlsEnableSessionTickets)
                         .setTls13CipherSuites(config.tls13CipherSuites)
                         .setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}

@@ -710,7 +710,24 @@ public:
             body_.clear();
             return;
         }
-        setPooledBody(encoded.release());
+        const bool reserved = encoded.hasHeaderSpace();
+        setPooledBody(encoded.releaseStorage());
+        headerSpace_ = reserved;
+    }
+    // Only the private, value-owned JSON buffer can be prefixed in place.
+    std::string_view prefixJson(std::string_view header) {
+        constexpr auto capacity = bh_net::json::Encoded::headerCapacity;
+        if (!headerSpace_ || header.size() > capacity || body_.view().size() < capacity)
+            return {};
+        auto& data = body_.materialize();
+        auto* start = data.data() + capacity - header.size();
+        if (!header.empty()) std::memcpy(start, header.data(), header.size());
+        return {start, data.size() - capacity + header.size()};
+    }
+    // Keep the offset when transferring a large response to scatter/gather.
+    PooledString takeJsonStorage() {
+        headerSpace_ = false;
+        return std::move(body_.materialize());
     }
 #endif
     void sendFile(std::string_view path, std::size_t size, std::size_t offset = 0) {
@@ -721,6 +738,10 @@ public:
 
     std::string_view body() const noexcept {
         if (bodyOwner_) return bodyOwnerView_;
+#ifdef BH_HTTP_ENABLE_JSON
+        if (headerSpace_ && !body_.view().empty())
+            return body_.view().substr(bh_net::json::Encoded::headerCapacity);
+#endif
         return sharedBody_ ? sharedBody_->view() : body_.view();
     }
     PooledString& mutableBody() noexcept {
@@ -732,6 +753,12 @@ public:
             body_.assign(sharedBody_->view());
             sharedBody_.reset();
         }
+#ifdef BH_HTTP_ENABLE_JSON
+        if (headerSpace_) {
+            body_.materialize().assign(body());
+            headerSpace_ = false;
+        }
+#endif
         return body_.materialize();
     }
     const std::shared_ptr<const PooledString>& sharedBody() const noexcept { return sharedBody_; }
@@ -751,17 +778,21 @@ public:
 #ifdef BH_HTTP_ENABLE_JSON
     template<class Value>
     static Response json(Status status, const Value* value) {
-        bh_net::json::Encoded bytes(value, YYJSON_WRITE_NOFLAG, BlockMemPool::global());
+        bh_net::json::Encoded bytes(value, YYJSON_WRITE_NOFLAG, BlockMemPool::global(),
+                                    bh_net::json::Encoded::Layout::Http);
         if (!bytes) return Response::text(Status::InternalServerError, "JSON encoding failed");
         Response res(status);
         res.setContentType("application/json; charset=utf-8");
-        res.setPooledBody(bytes.release());
+        res.setJsonBody(std::move(bytes));
         return res;
     }
 #endif
 
 private:
     void clearOwners() noexcept {
+#ifdef BH_HTTP_ENABLE_JSON
+        headerSpace_ = false;
+#endif
         bodyOwner_.reset();
         bodyOwnerView_ = {};
         sharedBody_.reset();
@@ -779,6 +810,9 @@ private:
     PooledString cacheControl_{BlockMemPool::global()};
     bool defaultContentType_ = true;
     bool defaultCacheControl_ = true;
+#ifdef BH_HTTP_ENABLE_JSON
+    bool headerSpace_ = false;
+#endif
     PooledString setCookie_{BlockMemPool::global()};
     PooledVector<std::pair<PooledString, PooledString>> extraHeaders_{BlockMemPool::global()};
 };

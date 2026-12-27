@@ -99,57 +99,6 @@ namespace bh_http
             return code != 1004 && code != 1005 && code != 1006;
         }
 
-        bool isValidUtf8(std::string_view s) noexcept
-        {
-            std::size_t i = 0;
-            const std::size_t n = s.size();
-            while (i < n)
-            {
-                const auto c = static_cast<unsigned char>(s[i]);
-                if (c < 0x80)
-                {
-                    ++i;
-                    continue;
-                }
-                std::size_t extra = 0;
-                std::uint32_t cp = 0;
-                if ((c & 0xE0) == 0xC0)
-                {
-                    extra = 1;
-                    cp = c & 0x1F;
-                }
-                else if ((c & 0xF0) == 0xE0)
-                {
-                    extra = 2;
-                    cp = c & 0x0F;
-                }
-                else if ((c & 0xF8) == 0xF0)
-                {
-                    extra = 3;
-                    cp = c & 0x07;
-                }
-                else
-                {
-                    return false;
-                }
-                if (i + extra >= n)
-                    return false;
-                for (std::size_t k = 1; k <= extra; ++k)
-                {
-                    const auto cc = static_cast<unsigned char>(s[i + k]);
-                    if ((cc & 0xC0) != 0x80)
-                        return false;
-                    cp = (cp << 6) | (cc & 0x3F);
-                }
-                if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
-                    (extra == 3 && cp < 0x10000) || cp > 0x10FFFF ||
-                    (cp >= 0xD800 && cp <= 0xDFFF))
-                    return false;
-                i += extra + 1;
-            }
-            return true;
-        }
-
         // Coalesce small, synchronous writes only for
         // the socket currently being read on this thread. No extra timer.
         struct WriteBatch
@@ -231,6 +180,13 @@ namespace bh_http
 
     std::string WebSocketConnection::buildHandshakeResponse(const Request &req)
     {
+        std::array<char, 192> out;
+        return std::string(buildHandshakeResponse(req, out));
+    }
+
+    std::string_view WebSocketConnection::buildHandshakeResponse(
+        const Request &req, std::array<char, 192> &out)
+    {
         const auto key = req.header("sec-websocket-key");
         const auto version = req.header("sec-websocket-version");
         // RFC 6455 §4.2.1: require version 13, a well-formed 16-byte base64 key,
@@ -241,52 +197,41 @@ namespace bh_http
         {
             return {};
         }
-        // Assemble the fixed 101 response into a bounded stack buffer with one final
-        // string allocation; Accept is computed per connection from this request key.
         constexpr std::string_view prefix =
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             "Sec-WebSocket-Accept: ";
-        std::array<char, 192> out{};
-        const std::size_t acceptMax = 28; // base64 of 20-byte SHA-1
-        if (prefix.size() + acceptMax + 4 > out.size())
-            return {};
-        const std::size_t combinedLen = key.size() + kWsMagicGuid.size();
-        std::array<char, 128> combinedStack{};
-        std::string combinedHeap;
-        const char *combined = combinedStack.data();
-        if (combinedLen <= combinedStack.size())
-        {
-            std::memcpy(combinedStack.data(), key.data(), key.size());
-            std::memcpy(combinedStack.data() + key.size(), kWsMagicGuid.data(), kWsMagicGuid.size());
-        }
-        else
-        {
-            combinedHeap.reserve(combinedLen);
-            combinedHeap.append(key);
-            combinedHeap.append(kWsMagicGuid);
-            combined = combinedHeap.data();
-        }
+        // Validated keys are exactly 24 bytes. Encode directly into the 101 reply.
+        std::array<char, 24 + kWsMagicGuid.size()> combined;
+        std::memcpy(combined.data(), key.data(), 24);
+        std::memcpy(combined.data() + 24, kWsMagicGuid.data(), kWsMagicGuid.size());
         unsigned char digest[SHA_DIGEST_LENGTH];
-        SHA1(reinterpret_cast<const unsigned char *>(combined), combinedLen, digest);
-        unsigned char encoded[64] = {};
-        const int encodedLen = EVP_EncodeBlock(encoded, digest, SHA_DIGEST_LENGTH);
-        if (encodedLen <= 0 || static_cast<std::size_t>(encodedLen) > acceptMax ||
-            prefix.size() + static_cast<std::size_t>(encodedLen) + 4 > out.size())
+        if (!SHA1(reinterpret_cast<const unsigned char *>(combined.data()), combined.size(), digest))
             return {};
-        std::size_t used = 0;
+        static_assert(prefix.size() + 28 + 4 <= 192);
         std::memcpy(out.data(), prefix.data(), prefix.size());
-        used += prefix.size();
-        std::memcpy(out.data() + used, encoded, static_cast<std::size_t>(encodedLen));
-        used += static_cast<std::size_t>(encodedLen);
-        std::memcpy(out.data() + used, "\r\n\r\n", 4);
-        used += 4;
-        return std::string(out.data(), used);
+        if (EVP_EncodeBlock(reinterpret_cast<unsigned char *>(out.data() + prefix.size()),
+                            digest, sizeof digest) != 28)
+            return {};
+        std::memcpy(out.data() + prefix.size() + 28, "\r\n\r\n", 4);
+        return {out.data(), prefix.size() + 32};
+    }
+
+    bool WebSocketConnection::rejectText()
+    {
+        invalidText_ = true;
+        sendFrame(0x8, "\x03\xef"); // 1007, invalid payload data
+        close();
+        return false;
     }
 
     bool WebSocketConnection::onData(trantor::MsgBuffer &buffer)
     {
+        if (invalidText_) {
+            buffer.retrieveAll();
+            return false;
+        }
         // A single complete small message needs neither the general frame
         // loop nor a 16 KiB batch. Copy the decoded bytes to the stack before
         // consuming the buffer: retrieveAll may release oversized storage.
@@ -306,6 +251,7 @@ namespace bh_http
                 char decoded[125];
                 simd::xorMask4(decoded, data + 6, len, data + 2);
                 buffer.retrieveAll();
+                if (!binary && !text_.consume({decoded, len}, true)) return rejectText();
                 if (handlers_.onMessage)
                 {
                     bh_net::ChannelPtr channel = shared_from_this();
@@ -422,6 +368,11 @@ namespace bh_http
             else
                 buffer.retrieve(totalLen);
 
+            if ((opcode == 1 && !fragmented_) ||
+                (opcode == 0 && fragmented_ && !fragmentedBinary_))
+            {
+                if (!text_.consume(decoded, fin)) return rejectText();
+            }
             if (fin && !fragmented_ && (opcode == 1 || opcode == 2))
             {
                 deliver(decoded, opcode == 2);
@@ -438,7 +389,7 @@ namespace bh_http
                     const auto code = static_cast<std::uint16_t>(
                         (static_cast<std::uint16_t>(static_cast<unsigned char>(decoded[0])) << 8) |
                         static_cast<unsigned char>(decoded[1]));
-                    if (!isValidCloseCode(code) || !isValidUtf8(decoded.substr(2)))
+                    if (!isValidCloseCode(code) || !detail::WebSocketUtf8{}.consume(decoded.substr(2), true))
                         return false;
                 }
                 sendFrame(0x8, {});

@@ -103,8 +103,19 @@ inline MutableDocument makeMutable(BlockMemPool& pool = BlockMemPool::global()) 
 // 序列化结果直接存放在 PooledString 中（yyjson 分配器直写），可零拷贝移入
 // Response::setPooledBody / setJsonBody，避免中间的临时缓冲与一次拷贝。
 class Encoded {
+public:
+    enum class Layout { Body, Http };
+    static constexpr std::size_t headerCapacity = 256;
+private:
     struct PooledWriter {
-        PooledString* out = nullptr;
+        PooledString* out;
+        std::size_t offset;
+
+        char* resize(std::size_t size) {
+            if (size >= std::numeric_limits<std::size_t>::max() - offset) return nullptr;
+            out->resizeForOverwrite(size + offset);
+            return out->data() + offset;
+        }
     };
 
     static void* writerMalloc(void* ctx, std::size_t size) noexcept {
@@ -112,8 +123,7 @@ class Encoded {
         if (!writer || !writer->out || size == 0) return nullptr;
         try {
             writer->out->clear();
-            writer->out->resizeForOverwrite(size);
-            return writer->out->data();
+            return writer->resize(size);
         } catch (...) {
             return nullptr;
         }
@@ -128,13 +138,12 @@ class Encoded {
             writer->out->clear();
             return nullptr;
         }
-        if (ptr != writer->out->data()) return nullptr;
+        if (ptr != writer->out->data() + writer->offset) return nullptr;
         try {
             // Keep the previous buffer bytes intact up to oldSize; yyjson moves its
             // writer context to the tail after a successful realloc.
             (void)oldSize;
-            writer->out->resizeForOverwrite(size);
-            return writer->out->data();
+            return writer->resize(size);
         } catch (...) {
             return nullptr;
         }
@@ -142,14 +151,14 @@ class Encoded {
 
     static void writerFree(void* ctx, void* ptr) noexcept {
         auto* writer = static_cast<PooledWriter*>(ctx);
-        if (writer && writer->out && ptr == writer->out->data()) {
+        if (writer && writer->out && ptr == writer->out->data() + writer->offset) {
             writer->out->clear();
         }
     }
 
     template <typename WriteFn>
     void encode(WriteFn&& writeFn) noexcept {
-        PooledWriter writer{&data_};
+        PooledWriter writer{&data_, http_ ? headerCapacity : 0};
         yyjson_alc alc{writerMalloc, writerRealloc, writerFree, &writer};
         std::size_t len = 0;
         char* result = nullptr;
@@ -158,8 +167,9 @@ class Encoded {
         } catch (...) {
             result = nullptr;
         }
-        if (result != nullptr && result == data_.data()) {
-            data_.resize(len);
+        if (result != nullptr && result == data_.data() + writer.offset) {
+            data_.resize(len + writer.offset);
+            if (http_) std::memset(data_.data(), 0, headerCapacity);
             valid_ = true;
         } else {
             data_.clear();
@@ -170,24 +180,27 @@ class Encoded {
 public:
     explicit Encoded(const yyjson_val* value,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::global())
-        : data_(pool) {
+                     BlockMemPool& pool = BlockMemPool::global(),
+                     Layout layout = Layout::Body)
+        : data_(pool), http_(layout == Layout::Http) {
         encode([&](yyjson_alc* alc, std::size_t* len) {
             return yyjson_val_write_opts(value, flags, alc, len, nullptr);
         });
     }
     explicit Encoded(const yyjson_mut_val* value,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::global())
-        : data_(pool) {
+                     BlockMemPool& pool = BlockMemPool::global(),
+                     Layout layout = Layout::Body)
+        : data_(pool), http_(layout == Layout::Http) {
         encode([&](yyjson_alc* alc, std::size_t* len) {
             return yyjson_mut_val_write_opts(value, flags, alc, len, nullptr);
         });
     }
     explicit Encoded(const yyjson_mut_doc* doc,
                      yyjson_write_flag flags = YYJSON_WRITE_NOFLAG,
-                     BlockMemPool& pool = BlockMemPool::global())
-        : data_(pool) {
+                     BlockMemPool& pool = BlockMemPool::global(),
+                     Layout layout = Layout::Body)
+        : data_(pool), http_(layout == Layout::Http) {
         encode([&](yyjson_alc* alc, std::size_t* len) {
             return yyjson_mut_write_opts(doc, flags, alc, len, nullptr);
         });
@@ -195,10 +208,11 @@ public:
     Encoded(const Encoded&) = delete;
     Encoded& operator=(const Encoded&) = delete;
     Encoded(Encoded&& other) noexcept
-        : data_(std::move(other.data_)), valid_(std::exchange(other.valid_, false)) {}
+        : data_(std::move(other.data_)), http_(other.http_), valid_(std::exchange(other.valid_, false)) {}
     Encoded& operator=(Encoded&& other) noexcept {
         if (this != &other) {
             data_ = std::move(other.data_);
+            http_ = other.http_;
             valid_ = std::exchange(other.valid_, false);
         }
         return *this;
@@ -206,15 +220,21 @@ public:
 
     explicit operator bool() const noexcept { return valid_; }
     std::string_view view() const noexcept {
-        return valid_ ? data_.view() : std::string_view{};
+        return valid_ ? data_.view().substr(http_ ? headerCapacity : 0) : std::string_view{};
     }
-    // Transfer the underlying PooledString (used by Response::setJsonBody).
+    bool hasHeaderSpace() const noexcept { return valid_ && http_; }
     PooledString release() noexcept {
+        if (hasHeaderSpace()) data_.assign(view());
+        return releaseStorage();
+    }
+    // Includes the reserved prefix for Layout::Http.
+    PooledString releaseStorage() noexcept {
         valid_ = false;
         return std::move(data_);
     }
 private:
     PooledString data_;
+    bool http_ = false;
     bool valid_ = false;
 };
 

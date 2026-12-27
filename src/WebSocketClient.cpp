@@ -1,5 +1,6 @@
 #include "bh_http/WebSocketClient.hpp"
 #include "SimdScan.hpp"
+#include "bh_http/WebSocketUtf8.hpp"
 
 #include <openssl/rand.h>
 #include <trantor/net/TcpClient.h>
@@ -102,6 +103,8 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
     bool handshakeDone = false;
 
+    detail::WebSocketUtf8 text;
+    bool invalidText = false;
     bool fragmented = false;
     bool fragmentedBinary = false;
     PooledString fragmentBuf{BlockMemPool::global()};
@@ -160,6 +163,10 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void processFrames(trantor::MsgBuffer& buf) {
+        if (invalidText) {
+            buf.retrieveAll();
+            return;
+        }
         for (;;) {
             if (buf.readableBytes() < 2) return;
             const auto* data = reinterpret_cast<const unsigned char*>(buf.peek());
@@ -214,6 +221,19 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
             }
             if (opcode == 0xA) {  // Pong
                 continue;
+            }
+            if (fragmented && (opcode == 1 || opcode == 2)) {
+                if (conn) conn->forceClose();
+                return;
+            }
+            if ((opcode == 1 || (opcode == 0 && fragmented && !fragmentedBinary)) &&
+                !text.consume(payload.view(), fin)) {
+                invalidText = true;
+                if (conn) {
+                    writeMaskedFrame(conn, 0x8, "\x03\xef");
+                    conn->shutdown();
+                }
+                return;
             }
             if (opcode == 0x1 || opcode == 0x2) {
                 if (fin) {
@@ -280,6 +300,9 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                     auto s = weak.lock();
                     if (!s) return;
                     if (c->connected()) {
+                        s->handshakeDone = s->fragmented = s->invalidText = false;
+                        s->text = {};
+                        s->fragmentBuf.clear();
                         s->conn = c;
                         std::string req = "GET " + parsed.target + " HTTP/1.1\r\n"
                                           "Host: " + parsed.host + ":" + std::to_string(parsed.port) + "\r\n"

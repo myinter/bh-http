@@ -208,6 +208,12 @@ struct TRANTOR_EXPORT TLSPolicy final
     {
         return caPath_;
     }
+    TLSPolicy &setBufferIdleSeconds(int seconds)
+    {
+        bufferIdleSeconds_ = seconds;
+        return *this;
+    }
+    int getBufferIdleSeconds() const { return bufferIdleSeconds_; }
     TLSPolicy &setEnableKtls(bool enable)
     {
         enableKtls_ = enable;
@@ -314,6 +320,7 @@ struct TRANTOR_EXPORT TLSPolicy final
     std::string caPath_ = "";
     std::vector<std::string> alpnProtocols_ = {};
     bool useOldTLS_ = false;  // turn into specific version
+    int bufferIdleSeconds_ = 0;
     bool enableKtls_ = true;
     bool enableSessionTickets_ = true;
     bool validate_ = true;
