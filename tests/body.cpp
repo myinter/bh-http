@@ -1,4 +1,6 @@
 #include "bh_http/HttpParser.hpp"
+#include "BodyReuse.hpp"
+#include <thread>
 
 #include <cstdlib>
 #include <iostream>
@@ -131,6 +133,59 @@ void testBorrowedBodyDetach() {
 }
 
 
+void testPlaintextReuse() {
+    const auto payload = makePayload(10240);
+    const auto wire = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10240\r\n\r\n" + payload;
+    trantor::MsgBuffer input(2040);
+    HttpParser parser;
+    const char* block = nullptr;
+    for (int i = 0; i < 100; ++i) {
+        input.append(wire);
+        if (!i) block = input.peek();
+        check(input.peek() == block);
+        {
+            detail::BodyReuse scope(input);
+            ParsedRequest item;
+            check(parser.parseOne(input, item) == ParseStatus::Complete);
+            check(input.writableBytes() == 0);
+            Response echo;
+            echo.setOwnedBody(item.request.shareBody());
+            check(echo.body() == payload);
+            check(echo.body().data() == block + wire.size() - payload.size());
+        }
+        check(input.readableBytes() == 0 && input.writableBytes() >= wire.size());
+        check(input.peek() == block);
+    }
+
+    // A response can hold the last reference after the I/O callback returns.
+    Response pending;
+    {
+        input.append(wire);
+        detail::BodyReuse scope(input);
+        ParsedRequest item;
+        check(parser.parseOne(input, item) == ParseStatus::Complete);
+        pending.setOwnedBody(item.request.shareBody());
+    }
+    check(input.writableBytes() == 0);
+    input.append(std::string(wire.size(), 'z'));
+    check(pending.body() == payload);
+    check(input.peek() != block);
+    input.retrieveAll();
+
+    // A worker releasing the last reference while the scope is still active
+    // must not mutate the I/O loop's receive buffer.
+    input.append(wire);
+    detail::BodyReuse scope(input);
+    ParsedRequest item;
+    check(parser.parseOne(input, item) == ParseStatus::Complete);
+    std::thread worker([req = std::move(item.request)]() mutable {
+        verifyBody(req.body(), 10240);
+        req.resetForReuse();
+    });
+    worker.join();
+    check(input.writableBytes() == 0);
+}
+
 void testPipelinedZeroCopyBody() {
     const std::string payload = makePayload(5000);
     const std::string next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n";
@@ -142,6 +197,7 @@ void testPipelinedZeroCopyBody() {
     HttpParser parser;
     trantor::MsgBuffer buffer;
     buffer.append(wire.data(), wire.size());
+    detail::BodyReuse scope(buffer);
     ParsedRequest first;
     check(parser.parseOne(buffer, first) == ParseStatus::Complete);
     check(first.request.body() == std::string_view(payload));
@@ -182,6 +238,7 @@ void testSharedBodyFallback() {
 int main() {
     testZeroCopyBodyLifetimeAndReuse();
     testChunkedBodyUnaffected();
+    testPlaintextReuse();
     testPipelinedZeroCopyBody();
     testBorrowedBodyDetach();
     testSharedBodyFallback();

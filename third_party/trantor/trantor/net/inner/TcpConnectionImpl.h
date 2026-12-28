@@ -258,6 +258,7 @@ class TcpConnectionImpl : public TcpConnection,
     bool tlsHandshakePending_{false};
 
     bool closeOnEmpty_{false};
+    bool peerTlsClosed_{false};
 
     static void onSslError(TcpConnection *self, SSLError err);
     static void onHandshakeFinished(TcpConnection *self);

@@ -1,3 +1,8 @@
+#ifdef BH_LINUX_BIO_PROBE
+#include <cstdlib>
+#include <cstring>
+extern "C" void bh_probe_handshake(bool, bool, bool, const char *);
+#endif
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/utils/SmartSync.h>
 #include <trantor/utils/Logger.h>
@@ -836,13 +841,8 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     OpenSSLProvider(TcpConnection *conn, TLSPolicyPtr policy, SSLContextPtr ctx)
         : TLSProvider(conn, std::move(policy), std::move(ctx))
     {
-        rbio_ = BIO_new(BIO_s_mem());
-        wbio_ = BIO_new(BIO_s_mem());
         ssl_ = SSL_new(contextPtr_->ctx());
-        assert(ssl_);
-        assert(rbio_);
-        assert(wbio_);
-        SSL_set_bio(ssl_, rbio_, wbio_);
+        if (!ssl_) throw std::bad_alloc();
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
@@ -912,11 +912,46 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         SSL_free(ssl_);
     }
 
+    bool setupTransport()
+    {
+        direct = initialFd >= 0 && contextPtr_->isServer;
+#ifdef BH_LINUX_BIO_PROBE
+        // The isolated benchmark can run controls against the same binary.
+        const auto mode = std::getenv("BH_BIO");
+        if (mode && !std::strcmp(mode, "memory")) direct = false;
+        fastRead_ = std::getenv("BH_BIO_FAST") != nullptr;
+#endif
+        if (direct)
+        {
+            // SSL_set_fd installs a non-owning socket BIO. TcpConnection owns fd.
+            if (SSL_set_fd(ssl_, initialFd) != 1) return false;
+            rbio_ = SSL_get_rbio(ssl_);
+            wbio_ = SSL_get_wbio(ssl_);
+            return true;
+        }
+        rbio_ = BIO_new(BIO_s_mem());
+        wbio_ = BIO_new(BIO_s_mem());
+        if (!rbio_ || !wbio_)
+        {
+            BIO_free(rbio_);
+            BIO_free(wbio_);
+            return false;
+        }
+        SSL_set_bio(ssl_, rbio_, wbio_);
+        return true;
+    }
+
     virtual void startEncryption() override
     {
         if (started_ || processedSslError_)
             return;
         started_ = true;
+        if (!setupTransport())
+        {
+            processedSslError_ = true;
+            errorCallback_(conn_, SSLError::kSSLHandshakeError);
+            return;
+        }
         if (contextPtr_->isServer)
         {
             assert(ssl_);
@@ -974,6 +1009,19 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     virtual void recvData(MsgBuffer *buffer) override
     {
+        if (direct)
+        {
+            if (!started_ || processedSslError_) return;
+            if (shutdownPending_) return;
+            if (SSL_is_init_finished(ssl_) || processHandshake())
+                processApplicationData();
+            auto n = BIO_number_read(rbio_);
+            if (n != received) noteActivity();
+            received = n;
+            sent = BIO_number_written(wbio_);
+            dispatchEvents();
+            return;
+        }
         if (!started_ || processedSslError_)
         {
             buffer->retrieveAll();
@@ -1023,14 +1071,19 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     virtual void close() override
     {
-        if (!SSL_is_init_finished(ssl_))
+        if (processedSslError_ || !SSL_is_init_finished(ssl_) ||
+            (direct && (getBufferedData().readableBytes() ||
+                        (SSL_get_shutdown(ssl_) & SSL_SENT_SHUTDOWN && !shutdownPending_))))
             return;
+        shutdownPending_ = false;
         ERR_clear_error();
         const auto result = SSL_shutdown(ssl_);
         if (result < 0)
         {
             const auto error = SSL_get_error(ssl_, result);
-            if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+            if (direct && error == SSL_ERROR_WANT_WRITE)
+                wantWrite = shutdownPending_ = true;
+            else if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
                 handleSSLError(SSLError::kSSLProtocolError);
         }
         sendTLSData();
@@ -1057,6 +1110,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         while (hasSent < len && getBufferedData().readableBytes() == 0)
         {
             auto trunkLen = len - hasSent;
+            if (direct) trunkLen = std::min<size_t>(trunkLen, 16384);
             if (trunkLen > maxSend)
                 trunkLen = maxSend;
             ERR_clear_error();
@@ -1064,7 +1118,17 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             if (n <= 0 && len != 0)
             {
                 const auto error = SSL_get_error(ssl_, n);
-                if (error != SSL_ERROR_WANT_READ &&
+                if (direct && (error == SSL_ERROR_WANT_WRITE || error == SSL_ERROR_WANT_READ))
+                {
+                    // Own this exact plaintext until SSL_write completes.
+                    // Never retry against a coalesced or mutated queue node.
+                    appendToWriteBuffer(data + hasSent, trunkLen);
+                    hasSent += trunkLen;
+                    writeNeedsRead = error == SSL_ERROR_WANT_READ;
+                    wantWrite = !writeNeedsRead;
+                    break;
+                }
+                if ((direct || error != SSL_ERROR_WANT_READ) &&
                     error != SSL_ERROR_WANT_WRITE)
                 {
                     handleSSLError(SSLError::kSSLProtocolError);
@@ -1084,12 +1148,48 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             hasSent += static_cast<size_t>(n);
         }
         dispatchEvents();
+        if (direct) sent = BIO_number_written(wbio_);
         return static_cast<ssize_t>(hasSent);
     }
 
     bool sendBufferedData() override
     {
         auto &buffer = getBufferedData();
+        if (direct)
+        {
+            if (!wantWrite && !writeNeedsRead && !buffer.readableBytes())
+                return true;
+            wantWrite = writeNeedsRead = false;
+            if (shutdownPending_)
+            {
+                close();
+                return !shutdownPending_ && !processedSslError_;
+            }
+            if (buffer.readableBytes() == 0)
+            {
+                recvData(nullptr);
+                return !wantWrite && !processedSslError_;
+            }
+            ERR_clear_error();
+            int n = SSL_write(ssl_, buffer.peek(), static_cast<int>(buffer.readableBytes()));
+            if (n <= 0)
+            {
+                const auto error = SSL_get_error(ssl_, n);
+                if (error == SSL_ERROR_WANT_WRITE) wantWrite = true;
+                else if (error == SSL_ERROR_WANT_READ) writeNeedsRead = true;
+                else
+                {
+                    handleSSLError(SSLError::kSSLProtocolError);
+                    dispatchEvents();
+                }
+                return false;
+            }
+            sent = BIO_number_written(wbio_);
+            buffer.retrieve(static_cast<size_t>(n));
+            noteActivity();
+            wantWrite = buffer.readableBytes() != 0;
+            return !wantWrite;
+        }
         if (buffer.readableBytes() == 0)
             return true;
         const auto written =
@@ -1117,6 +1217,15 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         int ret = SSL_do_handshake(ssl_);
         if (ret == 1)
         {
+            bool kernelRx = false;
+#if defined(__linux__) && defined(BIO_get_ktls_recv)
+            kernelRx = direct && BIO_get_ktls_recv(rbio_);
+#endif
+            if (direct && fastRead_ && !kernelRx) SSL_set_read_ahead(ssl_, 1);
+#ifdef BH_LINUX_BIO_PROBE
+            bh_probe_handshake(direct, BIO_get_ktls_send(wbio_),
+                               kernelRx, SSL_get_cipher_name(ssl_));
+#endif
             LOG_TRACE << "SSL handshake finished";
             LOG_TRACE << "SSL session reused: "
                       << (SSL_session_reused(ssl_) == 1);
@@ -1229,6 +1338,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             }
             else if (err == SSL_ERROR_WANT_WRITE)
             {
+                if (direct) wantWrite = true;
                 LOG_TRACE << "SSL handshake wants to write";
                 sendTLSData();
             }
@@ -1352,7 +1462,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             // After a full record, the next SSL_read normally returns
             // WANT_READ. Reuse its remaining space instead of doubling a
             // full-sized plaintext block just to probe for more data.
-            const auto pending = BIO_pending(rbio_);
+            const auto pending = direct ? SSL_pending(ssl_) : BIO_pending(rbio_);
             if (pending > 0 || recvBuffer_.writableBytes() == 0)
                 recvBuffer_.ensureWritableBytes(
                     std::clamp<size_t>(pending, 1024, maxSingleRead));
@@ -1373,6 +1483,9 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 recvBuffer_.hasWritten(n);
                 LOG_TRACE << "Received " << n << " bytes from SSL";
                 plaintextPending_ = true;
+                // Level-triggered epoll will report more socket input. Always
+                // drain user-space records (including TLS 1.3 control records).
+                if (direct && fastRead_ && !SSL_has_pending(ssl_)) return;
             }
             else if (n <= 0)
             {
@@ -1390,6 +1503,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 else if (error == SSL_ERROR_WANT_READ ||
                          error == SSL_ERROR_WANT_WRITE)
                 {
+                    if (direct && error == SSL_ERROR_WANT_WRITE) wantWrite = true;
                     // SSL_read() can generate protocol output, for example a
                     // TLS 1.3 KeyUpdate response. Do not leave it stranded in
                     // the write BIO while waiting for more socket input.
@@ -1402,6 +1516,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     ssize_t sendTLSData()
     {
+        if (direct) return 0;
         void *data = nullptr;
         int len = BIO_get_mem_data(wbio_, &data);
         if (len == 0)
@@ -1519,9 +1634,11 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         bool &flag_;
     };
 
+    bool fastRead_ = true;
+    bool shutdownPending_ = false;
     SSL *ssl_;
-    BIO *rbio_;
-    BIO *wbio_;
+    BIO *rbio_ = nullptr;
+    BIO *wbio_ = nullptr;
     SSL_SESSION *configuredSession_{nullptr};
     bool processedHandshakeError_{false};
     bool processedSslError_{false};

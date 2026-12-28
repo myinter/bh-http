@@ -47,6 +47,14 @@ struct TLSProvider : public std::enable_shared_from_this<TLSProvider>
     virtual void close() = 0;
 
     virtual void startEncryption() = 0;
+    // Only an initial TLS listener may read directly from a descriptor.
+    // STARTTLS may already have ciphertext in the connection read buffer.
+    int initialFd = -1;
+    bool writeNeedsRead = false;
+    bool direct = false;
+    bool wantWrite = false;
+    size_t received = 0;
+    size_t sent = 0;
 
     virtual bool sendBufferedData()
     {

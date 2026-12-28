@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <array>
+#include <algorithm>
 #include <thread>
 #include <chrono>
 #include <cstdint>
@@ -183,6 +184,44 @@ int connectLoopbackTcp(std::uint16_t port) {
     return fd;
 }
 
+void testReadBufferRetention() {
+    using trantor::MsgBuffer;
+    constexpr size_t prefix = MsgBuffer::kBufferOffset;
+    constexpr size_t limit = 16 * 1024 - prefix;
+    for (size_t configured : {511, 512, 513, 519, 520, 1024, 2048}) {
+        const size_t initial = configured - prefix;
+        MsgBuffer buffer(initial);
+        buffer.append(std::string(limit, 'a'));
+        buffer.retrieveAll();
+        require(buffer.writableBytes() == (configured < 512 ? initial : limit),
+                "retention must use configured size including prefix");
+        buffer.append(std::string(limit + 1, 'b'));
+        buffer.retrieveAll();
+        require(buffer.writableBytes() == initial, "oversized block not returned");
+    }
+
+    // Repeatedly fill the current writable region as readFd does on a burst.
+    for (size_t configured : {512, 1024, 2048}) {
+        MsgBuffer buffer(configured - prefix);
+        const std::string payload(10240, 'x');
+        for (int round = 0; round < 100; ++round) {
+            const char* start = buffer.peek();
+            while (buffer.readableBytes() < payload.size()) {
+                buffer.ensureWritableBytes(configured - prefix);
+                const auto left = payload.size() - buffer.readableBytes();
+                buffer.append(payload.data(), std::min(left, buffer.writableBytes()));
+            }
+            require(buffer.readableBytes() == payload.size(), "burst length changed");
+            buffer.retrieveAll();
+            require(buffer.writableBytes() >= payload.size() && buffer.writableBytes() <= limit,
+                    "fragmented read crossed retention boundary");
+            if (round) require(buffer.peek() == start, "warm block was replaced");
+        }
+        buffer.releaseStorage();
+        require(buffer.writableBytes() == 0, "explicit idle release retained storage");
+    }
+}
+
 void testReadFdNonBlocking() {
     int pair[2];
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "readFd socket pair");
@@ -273,6 +312,7 @@ int main() {
     testIdleRenewal();
     testLoopWakeups();
     testMsgBufferPooledStorage();
+    testReadBufferRetention();
     testReadFdNonBlocking();
     testTrantorIoLimits();
 }

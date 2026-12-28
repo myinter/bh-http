@@ -16,7 +16,7 @@
 #include <trantor/utils/Funcs.h>
 #include <string.h>
 #ifndef _WIN32
-#include <unistd.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #else
 #include <WindowsSupport.h>
@@ -27,6 +27,15 @@
 #include <limits>
 
 using namespace trantor;
+
+namespace
+{
+// Connection settings and capacity_ include the prefix. initCap_ and the
+// constructor argument count only writable bytes.
+constexpr size_t kRetainMinPayload = 512 - MsgBuffer::kBufferOffset;
+constexpr size_t kRetainBytes = 16 * 1024;
+constexpr size_t kRetainPayload = kRetainBytes - MsgBuffer::kBufferOffset;
+}  // namespace
 
 MsgBuffer::MsgBuffer(size_t len, LazyInit)
     : head_(0),
@@ -130,7 +139,11 @@ void MsgBuffer::ensureWritableBytes(size_t len)
     const size_t doubled = capacity_ <= std::numeric_limits<size_t>::max() / 2
                                ? capacity_ * 2
                                : std::numeric_limits<size_t>::max();
-    const size_t newLen = doubled > kBufferOffset + required ? doubled : required;
+    size_t newLen = doubled > kBufferOffset + required ? doubled : required;
+    // Geometric growth alone must not push a fitting burst above the
+    // retention limit. Larger requests still grow without this cap.
+    if (initCap_ >= kRetainMinPayload && required <= kRetainPayload)
+        newLen = std::min(newLen, kRetainPayload);
     MsgBuffer newbuffer(newLen);
     newbuffer.initCap_ = initCap_;
     newbuffer.append(*this);
@@ -226,13 +239,9 @@ void MsgBuffer::retrieve(size_t len)
 }
 void MsgBuffer::retrieveAll()
 {
-    // 滞回回收：仅当缓冲容量超过 16 KiB 且明显大于初始容量时才归还超大块，
-    // 避免普通大请求反复扩缩；16 KiB 以内的已扩容缓冲保留给后续请求复用。
-    static constexpr size_t kRetainThreshold = 16 * 1024;
     const size_t baseThreshold = initCap_ * 2 + kBufferOffset;
-    // 连接读缓冲（initCap ≥ 512）使用 16 KiB 滞回阈值；小缓冲保持原有立即回收行为。
-    const size_t shrinkThreshold = initCap_ >= 512
-                                       ? std::max<size_t>(baseThreshold, kRetainThreshold)
+    const size_t shrinkThreshold = initCap_ >= kRetainMinPayload
+                                       ? std::max(baseThreshold, kRetainBytes)
                                        : baseThreshold;
     if (capacity_ > shrinkThreshold)
     {
@@ -253,7 +262,7 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
-    // 预留容量跟随构造时配置的初始容量（initCap_）：普通请求一次读取完成，
+    // 预留容量跟随构造时配置的初始容量（initCap_）：普通请求一次 readv 读完，
     // 大请求自动扩容，超过滞回阈值（或小缓冲两倍容量）的缓冲在 retrieveAll 时回收。
     const size_t minReadSize =
         initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset);
@@ -272,15 +281,10 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
     {
         *offeredBytes = requested;
     }
-#ifndef _WIN32
-    // One contiguous target: avoid importing an iovec for every request.
-    ssize_t n = ::read(fd, begin() + tail_, requested);
-#else
     struct iovec vec[1];
     vec[0].iov_base = begin() + tail_;
     vec[0].iov_len = static_cast<int>(requested);
     ssize_t n = ::readv(fd, vec, 1);
-#endif
     if (n < 0)
     {
         *retErrno = errno;

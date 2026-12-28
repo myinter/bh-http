@@ -122,6 +122,9 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
         tlsHandshakePending_ = true;
         tlsProviderPtr_ =
             newTLSProvider(this, std::move(policy), std::move(ctx));
+#ifndef _WIN32
+        tlsProviderPtr_->initialFd = socketPtr_->fd();
+#endif
         tlsProviderPtr_->setWriteCallback(onSslWrite);
         tlsProviderPtr_->setErrorCallback(onSslError);
         tlsProviderPtr_->setHandshakeCallback(onHandshakeFinished);
@@ -175,6 +178,24 @@ void TcpConnectionImpl::readCallback()
     loop_->assertInLoopThread();
     // 单次事件循环最多读取 64 KiB，与发送侧的每轮预算保持一致，
     // 防止持续有数据的连接独占事件循环，让同一循环上的其它连接有机会被处理。
+    if (tlsProviderPtr_ && tlsProviderPtr_->direct)
+    {
+        // SSL_write can need inbound control records. Retry the saved
+        // operation first, without spinning on a continuously writable fd.
+        if (tlsProviderPtr_->writeNeedsRead)
+        {
+            if (!ioChannelPtr_->isWriting()) ioChannelPtr_->enableWriting();
+            writeCallback();
+            if (disconnected() || tlsProviderPtr_->writeNeedsRead) return;
+        }
+        const auto before = tlsProviderPtr_->received;
+        tlsProviderPtr_->recvData(nullptr);
+        bytesReceived_ = tlsProviderPtr_->received;
+        if (bytesReceived_ != before) extendLife();
+        if (!disconnected() && tlsProviderPtr_->wantWrite && !ioChannelPtr_->isWriting())
+            ioChannelPtr_->enableWriting();
+        return;
+    }
     static constexpr size_t kMaxReadBytesPerLoopTurn = 64 * 1024;
 
     int ret = 0;
@@ -342,7 +363,8 @@ bool TcpConnectionImpl::outputPending() const
 {
     loop_->assertInLoopThread();
     return !writeBufferList_.empty() || !pendingTlsWriteBufferList_.empty() ||
-           (tlsProviderPtr_ && tlsProviderPtr_->getBufferedData().readableBytes());
+           (tlsProviderPtr_ && (tlsProviderPtr_->wantWrite ||
+                               tlsProviderPtr_->getBufferedData().readableBytes()));
 }
 
 void TcpConnectionImpl::writeCallback()
@@ -353,8 +375,15 @@ void TcpConnectionImpl::writeCallback()
         if (tlsProviderPtr_)
         {
             bool sentAll = tlsProviderPtr_->sendBufferedData();
+            if (tlsProviderPtr_->direct && bytesSent_ != tlsProviderPtr_->sent)
+            {
+                bytesSent_ = tlsProviderPtr_->sent;
+                extendLife();
+            }
+            if (disconnected()) return;
             if (!sentAll)
             {
+                if (tlsProviderPtr_->writeNeedsRead) ioChannelPtr_->disableWriting();
                 return;
             }
         }
@@ -429,6 +458,7 @@ void TcpConnectionImpl::writeCallback()
             if (status_ == ConnStatus::Disconnecting)
             {
                 socketPtr_->closeWrite();
+                if (peerTlsClosed_) handleClose();
             }
             else if (closeOnEmpty_)
             {
@@ -544,6 +574,10 @@ void TcpConnectionImpl::shutdown()
                     return;
                 }
                 thisPtr->tlsProviderPtr_->close();
+                if (thisPtr->disconnected()) return;
+                if (thisPtr->tlsProviderPtr_->wantWrite &&
+                    !thisPtr->ioChannelPtr_->isWriting())
+                    thisPtr->ioChannelPtr_->enableWriting();
             }
             if (thisPtr->tlsProviderPtr_ == nullptr &&
                 !thisPtr->writeBufferList_.empty())
@@ -555,6 +589,7 @@ void TcpConnectionImpl::shutdown()
             if (!thisPtr->ioChannelPtr_->isWriting())
             {
                 thisPtr->socketPtr_->closeWrite();
+                if (thisPtr->peerTlsClosed_) thisPtr->handleClose();
             }
         }
     });
@@ -1151,7 +1186,23 @@ ssize_t TcpConnectionImpl::writeInLoop(const char *buffer, size_t length)
 #endif
 {
     if (tlsProviderPtr_)
-        return tlsProviderPtr_->sendData((const char *)buffer, length);
+    {
+        auto result = tlsProviderPtr_->sendData((const char *)buffer, length);
+        if (tlsProviderPtr_->direct)
+        {
+            if (disconnected()) return result;
+            if (tlsProviderPtr_->writeNeedsRead && ioChannelPtr_->isWriting())
+                ioChannelPtr_->disableWriting();
+            else if (tlsProviderPtr_->wantWrite && !ioChannelPtr_->isWriting())
+                ioChannelPtr_->enableWriting();
+            if (bytesSent_ != tlsProviderPtr_->sent)
+            {
+                bytesSent_ = tlsProviderPtr_->sent;
+                extendLife();
+            }
+        }
+        return result;
+    }
     else
         return writeRaw(buffer, length);
 }
@@ -1285,6 +1336,21 @@ ssize_t TcpConnectionImpl::onSslWrite(TcpConnection *self,
 }
 void TcpConnectionImpl::onSslCloseAlert(TcpConnection *self)
 {
+    auto *connection = static_cast<TcpConnectionImpl *>(self);
+    if (connection->tlsProviderPtr_->direct)
+    {
+        // SSL_read reports close_notify repeatedly even after TCP EOF.
+        // Stop reading and drain any queued response before retiring the fd.
+        if (connection->disconnected()) return;
+        connection->peerTlsClosed_ = true;
+        connection->ioChannelPtr_->disableReading();
+        if (connection->status_ == ConnStatus::Disconnecting &&
+            !connection->ioChannelPtr_->isWriting())
+        {
+            connection->handleClose();
+            return;
+        }
+    }
     self->shutdown();
 }
 class AsyncStreamImpl : public AsyncStream

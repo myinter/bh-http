@@ -1,3 +1,6 @@
+#include "BodyReuse.hpp"
+#include <cstdlib>
+#include <optional>
 #include "Exchange.hpp"
 #include "CancellableStream.hpp"
 #ifdef BH_HTTP_ENABLE_H3
@@ -218,7 +221,32 @@ namespace bh_http
             }
 #endif
             if (body.size() > out.size() - used)
-                return false;
+            {
+                // An owned view may be shared or immutable. Never prepend into it.
+                // Bound the copy to a single TLS fragment. send() synchronously
+                // consumes or owns any unsent suffix before this scratch is reused.
+                if ((!res.bodyOwner() && !res.sharedBody()) || body.size() > 16384 - used)
+                    return false;
+#ifdef BH_LINUX_BIO_PROBE
+                static const bool split = [] {
+                    const auto* style = std::getenv("BH_WRITE");
+                    return style && std::string_view(style) == "split";
+                }();
+                if (split && conn->isSSLConnection())
+                {
+                    conn->send(out.data(), used);
+                    conn->send(body.data(), body.size());
+                    if (!keepAlive) conn->shutdown();
+                    return true;
+                }
+#endif
+                thread_local std::array<char, 16384> record;
+                std::memcpy(record.data(), out.data(), used);
+                std::memcpy(record.data() + used, body.data(), body.size());
+                conn->send(record.data(), used + body.size());
+                if (!keepAlive) conn->shutdown();
+                return true;
+            }
             if (!body.empty())
             {
                 std::memcpy(out.data() + used, body.data(), body.size());
@@ -1488,10 +1516,21 @@ namespace bh_http
                         .setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
                                                            : std::vector<std::string>{"http/1.1"});
                     srv->enableSSL(std::move(policy));
+                    // Keep the plain HTTP/WS callback free of TLS bookkeeping.
+                    srv->setRecvMessageCallback([onRecvMessage](const trantor::TcpConnectionPtr &conn,
+                                                                trantor::MsgBuffer *buf) {
+                        if (buf->readableBytes() < detail::BodyReuse::minBodyBytes)
+                            return onRecvMessage(conn, buf);
+                        detail::BodyReuse reuse(*buf);
+                        onRecvMessage(conn, buf);
+                    });
+                }
+                else
+                {
+                    srv->setRecvMessageCallback(onRecvMessage);
                 }
                 srv->setConnectionCallback(onConnection);
                 srv->setWriteCompleteCallback(onWriteComplete);
-                srv->setRecvMessageCallback(onRecvMessage);
                 return srv;
             };
 

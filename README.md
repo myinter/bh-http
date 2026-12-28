@@ -190,6 +190,20 @@ Connection migration is on by default. 0-RTT is off by default. Set `cfg.earlyDa
 
 **TLS buffers over TCP and request body ownership**
 
+直接建立的 POSIX 服务端 TLS 连接使用 Socket BIO，Linux 默认请求 kTLS，设置 `ServerConfig::tlsEnableKtls = false` 可关闭卸载并继续使用 Socket BIO。具体收发方向由内核、OpenSSL 和协商套件决定，未卸载的方向仍由 OpenSSL 加密或解密。客户端、STARTTLS 及 Windows 保留 Memory BIO。QUIC 不变。
+
+POSIX listeners use a socket BIO for initial TLS and request kTLS by default on Linux. Each unsupported direction stays in user space. Set `ServerConfig::tlsEnableKtls = false` to keep TLS in user space with the same socket BIO. Clients, STARTTLS and Windows retain memory BIOs.
+
+HTTP/1 的简单响应在已有正文所有者且头部和正文合计不超过 16 KiB 时，复用线程内暂存区合并发送。更大的正文继续使用共享节点，JSON 的预留头部路径优先。
+
+TLS HTTP/1 同步请求会把独占的明文正文块归还给原连接。仅处理至少 4 KiB、可放入 16 KiB 缓冲且后面没有流水线数据的定长正文。若处理结束仍有响应或其他线程持有正文，沿用原有共享所有权。默认的 OpenSSL 记录释放策略不会逐请求清空这个明文块。正数空闲超时在安全释放记录缓冲后也会释放空明文块。
+
+For synchronous TLS HTTP/1 requests, the last body owner can return the plaintext block to its connection. Pipelined trailing data and outstanding references prevent recycling. A positive idle timeout also releases empty plaintext storage after OpenSSL buffers are safely released.
+
+TCP 的 `initialReadBufferBytes` 包含 8 字节前缀。配置至少 512 字节时，清空后可复用总容量不超过 16 KiB 的扩容块。分段增长时，若数据和前缀仍能放入 16 KiB，就限制扩容预留，避免因倍增跨过回收线。较大初始容量仍保留原有的两倍容量规则。小于 512 字节时沿用小缓冲回收策略。Socket BIO 直连的 TLS 明文缓冲独立从 2 KiB 开始，按需分配。
+
+TCP `initialReadBufferBytes` includes an 8-byte prefix. Starting at 512 bytes, buffers retain up to 16 KiB including the prefix, or more for large initial capacities. Growth avoids crossing that boundary solely for spare capacity. Direct socket BIO connections use a separate lazy 2 KiB TLS plaintext buffer.
+
 `ServerConfig::tlsBufferIdleSeconds` 控制 OpenSSL 记录缓冲。默认值 `0` 开启 `SSL_MODE_RELEASE_BUFFERS`。设为 `-1` 让活跃和空闲连接都保留缓冲，设为正数（例如 `3`）允许活跃连接复用，并在连续空闲指定秒数后尝试释放。尚有不完整记录或密文待写时跳过释放。该参数独立于 `idleTimeoutSeconds`，不改变 QUIC。释放给分配器后 RSS 可能维持原值。
 
 `ServerConfig::tlsBufferIdleSeconds` controls OpenSSL record buffers. The default `0` enables `SSL_MODE_RELEASE_BUFFERS`. Use `-1` to retain buffers or a positive value such as `3` to reuse them until the connection has been idle for that many seconds. Partial records and queued ciphertext can delay reclamation. This setting is independent of the connection timeout and does not affect QUIC.
@@ -223,7 +237,7 @@ Call `server.quicStats()` for connection, handshake, memory and rejection counte
 
 **Concurrency, timers and shutdown**
 
-`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。`workerNice` / `ioNice` 在绑核后通过 `setpriority` 调整 Worker/I/O 线程优先级（0 不改动），`workerSchedPolicy` 支持 `Inherit/Other/Batch/Idle`（Linux 映射 `SCHED_OTHER/SCHED_BATCH/SCHED_IDLE`），`workerStartHook` 在每个 Worker 线程完成绑核与调度设置后、进入事件循环前回调 `WorkerStartInfo{role, roleIndex, roleTotal, cpuId}`。TLS 可通过 `tlsEnableKtls`（Linux kTLS，默认开启）与 `tlsEnableSessionTickets`（静态证书服务端无状态会话票据，默认开启）单独控制。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。所有协程定时器 deadline 按 200µs tick 向上合并（同一 tick 内的定时器共享一次唤醒，实际延迟不少于请求值、最多 +0.2ms），I/O loop 的活跃协程使用 Task promise 内嵌侵入式链表记账，避免每请求哈希节点分配。
+`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。`workerNice` / `ioNice` 在绑核后通过 `setpriority` 调整 Worker/I/O 线程优先级（0 不改动），`workerSchedPolicy` 支持 `Inherit/Other/Batch/Idle`（Linux 映射 `SCHED_OTHER/SCHED_BATCH/SCHED_IDLE`），`workerStartHook` 在每个 Worker 线程完成绑核与调度设置后、进入事件循环前回调 `WorkerStartInfo{role, roleIndex, roleTotal, cpuId}`。POSIX 的 OpenSSL 服务端直连固定使用 Socket BIO，Linux 通过 `ServerConfig::tlsEnableKtls` 控制是否请求 kTLS（默认开启）。`tlsEnableSessionTickets` 控制静态证书服务端的无状态会话票据。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。所有协程定时器 deadline 按 200µs tick 向上合并（同一 tick 内的定时器共享一次唤醒，实际延迟不少于请求值、最多 +0.2ms），I/O loop 的活跃协程使用 Task promise 内嵌侵入式链表记账，避免每请求哈希节点分配。
 
 Use `ioThreads` for network threads, `workers` for application threads and `coroutinesPerWorker` for per-worker concurrency. Limit request bodies and queued bytes per connection with `maxBodyBytes` and `maxQueuedResponseBytes`. Most routes default to `Dispatch::Worker`. Keep `Dispatch::Inline` handlers, socket callbacks and timers nonblocking. Async routes (`getAsync`, `postAsync`, ...) accept `Dispatch::Inline` as an optional argument to run the coroutine on the owning I/O loop: `co_await bh_net::sleepFor(duration)` uses a per-I/O-loop coroutine timer heap backed by a single trantor timer, and `co_await offload(...)` / async client continuations post back to the same I/O thread. The default remains the Worker pool.
 

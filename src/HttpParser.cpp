@@ -1,5 +1,6 @@
 #include "bh_http/HttpParser.hpp"
 #include "SimdScan.hpp"
+#include "BodyReuse.hpp"
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
@@ -8,6 +9,11 @@
 #include <cctype>
 
 namespace bh_http {
+
+#ifdef BH_LINUX_BIO_PROBE
+extern "C" void bh_probe_return();
+void detail::BodyReuse::countReturn() { bh_probe_return(); }
+#endif
 
 namespace {
 
@@ -325,10 +331,17 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             // owner referenced by the Request instead of copying the body bytes.
             // Pipelined trailing bytes stay in the connection buffer; when they
             // are smaller than the body we only copy those trailing bytes.
-            static constexpr std::size_t kZeroCopyBodyMinBytes = 4 * 1024;
             const std::size_t readable = buffer.readableBytes();
             const std::size_t trailing = readable - contentLength_;
-            if (contentLength_ >= kZeroCopyBodyMinBytes && trailing <= contentLength_) {
+            if (contentLength_ >= detail::BodyReuse::minBodyBytes && trailing <= contentLength_) {
+                if (!trailing && contentLength_ <= 16384 - trantor::MsgBuffer::kBufferOffset &&
+                    detail::BodyReuse::accepts(buffer)) {
+                    auto owner = make_segmented_shared<detail::BodyReuse::Detached>(buffer);
+                    detail::BodyReuse::track(*owner);
+                    const std::string_view view(owner->bytes.peek(), contentLength_);
+                    current_.borrowBody(view, std::move(owner));
+                    return finish(out);
+                }
                 auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
                 // 先在移交 owner 之前取出视图：函数实参求值顺序未指定，
                 // 若在同一个调用里同时 `owner->peek()` 与 `std::move(owner)`，
