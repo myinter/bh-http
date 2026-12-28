@@ -36,6 +36,12 @@ std::string gzipCompress(std::string_view input, int level = 5);
 // backend was compiled in. On success `out` can be moved into Response zero-copy.
 bool gzipCompressInto(std::string_view input, PooledString& out, int level = 5);
 
+// Same as above, but leaves `headerReserveBytes` untouched bytes before the gzip
+// stream so the output can be adopted by Response::setPooledBodyReservingHeader()
+// and sent with response headers prepended in place.
+bool gzipCompressInto(std::string_view input, PooledString& out, int level,
+                      std::size_t headerReserveBytes);
+
 // Middleware: transparently gzip-compresses eligible responses when client sends Accept-Encoding: gzip.
 // Note: run on Dispatch::Worker for heavy payloads to avoid blocking I/O threads.
 bh_http::Middleware makeCompressionMiddleware(CompressionConfig cfg = {});

@@ -247,6 +247,39 @@ void testCompression() {
         check(decompressed.find(std::string(4096, 'Q')) != std::string::npos,
               "json response compressed roundtrip");
 #endif
+        // Compressed JSON keeps the generic header-reserved contiguous buffer:
+        // response headers can be prepended in place for the fast send path.
+        auto prefixable = jsonRes;
+        const std::string respHead(120, 'h');
+        const auto wire = prefixable.prefixHeader(respHead);
+        check(!wire.empty() && wire.starts_with(respHead) &&
+                  wire.substr(respHead.size()) == jsonRes.body(),
+              "compressed JSON lost response header reservation");
+    }
+
+    // Direct header-reserving gzip entry keeps the reserve before the stream.
+    {
+        PooledString reserved;
+        const auto reserve = bh_http::Response::kHeaderReserveBytes;
+        check(bh_web_ext::gzipCompressInto(big, reserved, 5, reserve),
+              "header-reserving gzipCompressInto succeeds");
+        check(reserved.size() > reserve, "header-reserving gzip output has body");
+#ifdef BH_WEB_EXT_HAS_ZLIB
+        check(gzipDecompress(std::string_view(reserved.data() + reserve,
+                                              reserved.size() - reserve)) == big,
+              "header-reserving gzip roundtrip intact");
+#endif
+        bh_http::Response res(bh_http::Status::Ok);
+        res.setPooledBodyReservingHeader(std::move(reserved));
+        const auto body = res.body();
+        check(body.size() > 0 && body.size() < big.size(), "reserved body view valid");
+        const std::string head = "HTTP/1.1 200 OK\r\n\r\n";
+        const auto prefixed = res.prefixHeader(head);
+        check(!prefixed.empty() && prefixed.starts_with(head) &&
+                  prefixed.substr(head.size()) == body,
+              "Response::prefixHeader prepended in place");
+        check(res.prefixHeader(std::string(300, 'x')).empty(),
+              "oversized header falls back for reserved body");
     }
 
     // 多线程并发压缩：每个线程独立持有并复用 thread_local compressor，线程退出时

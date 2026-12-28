@@ -827,26 +827,41 @@ std::string gzipCompress(std::string_view input, int level) {
 #endif
 }
 
-bool gzipCompressInto(std::string_view input, PooledString& out, int level) {
+namespace {
+bool gzipCompressIntoAt(std::string_view input, PooledString& out, int level,
+                        std::size_t headerReserveBytes) {
     out.clear();
 #ifdef BH_WEB_EXT_HAS_GZIP
     if (input.empty()) return false;
     const int effectiveLevel = std::clamp(level, 1, 9);
     const std::size_t bound = gzipCompressBound(input.size(), effectiveLevel);
-    if (bound == 0) return false;
-    out.resizeForOverwrite(bound);
-    const std::size_t written = gzipCompressRaw(input, effectiveLevel, out.data(), bound);
+    if (bound == 0 || headerReserveBytes > std::numeric_limits<std::size_t>::max() - bound)
+        return false;
+    out.resizeForOverwrite(headerReserveBytes + bound);
+    const std::size_t written =
+        gzipCompressRaw(input, effectiveLevel, out.data() + headerReserveBytes, bound);
     if (written == 0) {
         out.clear();
         return false;
     }
-    out.resize(written);
+    out.resize(headerReserveBytes + written);
     return true;
 #else
     (void)input;
     (void)level;
+    (void)headerReserveBytes;
     return false;
 #endif
+}
+}  // namespace
+
+bool gzipCompressInto(std::string_view input, PooledString& out, int level) {
+    return gzipCompressIntoAt(input, out, level, 0);
+}
+
+bool gzipCompressInto(std::string_view input, PooledString& out, int level,
+                      std::size_t headerReserveBytes) {
+    return gzipCompressIntoAt(input, out, level, headerReserveBytes);
 }
 
 bh_http::Middleware makeCompressionMiddleware(CompressionConfig cfg) {
@@ -866,12 +881,17 @@ bh_http::Middleware makeCompressionMiddleware(CompressionConfig cfg) {
 
         // Keep the compressed buffer reusable per worker thread; a successful
         // response moves the PooledString into Response without an extra copy.
+        // Reserve generic response-header space so the compressed body keeps
+        // the same contiguous prefix send fast path as uncompressed JSON.
+        constexpr auto reserve = bh_http::Response::kHeaderReserveBytes;
         thread_local PooledString compressed(BlockMemPool::global());
-        if (!gzipCompressInto(res.body(), compressed, cfg.level) ||
-            compressed.empty() || compressed.size() >= res.body().size()) {
+        const auto originalSize = res.body().size();
+        if (!gzipCompressInto(res.body(), compressed, cfg.level, reserve) ||
+            compressed.size() <= reserve ||
+            compressed.size() - reserve >= originalSize) {
             return res;
         }
-        res.setPooledBody(std::move(compressed));
+        res.setPooledBodyReservingHeader(std::move(compressed));
         res.addHeader("Content-Encoding", "gzip");
         res.addHeader("Vary", "Accept-Encoding");
         return res;

@@ -205,13 +205,13 @@ namespace bh_http
             if (!append(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n"
                                   : "\r\nConnection: close\r\n\r\n"))
                 return false;
-#ifdef BH_HTTP_ENABLE_JSON
-            // HTTP and TLS both accept a contiguous response. Avoid building
-            // the header again through Http1Stream for medium JSON responses.
-            // send() owns any unsent tail. Keep large bodies on shared nodes.
+            // HTTP and TLS both accept a contiguous response. Any response
+            // buffer with reserved header space (JSON, gzip, protobuf, binary)
+            // can prepend the header in place and send once. send() owns any
+            // unsent tail. Keep large bodies on shared nodes.
             if (body.size() <= 16384 - used)
             {
-                const auto wire = res.prefixJson({out.data(), used});
+                const auto wire = res.prefixHeader({out.data(), used});
                 if (!wire.empty())
                 {
                     conn->send(wire.data(), wire.size());
@@ -219,7 +219,6 @@ namespace bh_http
                     return true;
                 }
             }
-#endif
             if (body.size() > out.size() - used)
             {
                 // An owned view may be shared or immutable. Never prepend into it.
@@ -365,11 +364,7 @@ namespace bh_http
                 }
                 else
                 {
-#ifdef BH_HTTP_ENABLE_JSON
-                    auto bodyOwner = make_segmented_shared<PooledString>(res.takeJsonStorage());
-#else
-                    auto bodyOwner = make_segmented_shared<PooledString>(std::move(res.mutableBody()));
-#endif
+                    auto bodyOwner = make_segmented_shared<PooledString>(res.takeStorage());
                     const auto v = bodyOwner->view().substr(bodyOwner->size() - view.size());
                     conn->sendBuffers(headerBuf, std::move(bodyOwner), v);
                 }

@@ -671,6 +671,9 @@ private:
 
 class Response {
 public:
+    // 通用响应缓冲区头部预留字节数：JSON、gzip 压缩、Protobuf 等连续缓冲可在
+    // 正文前预留此空间，发送时把 HTTP 响应头直接写入预留区并一次 send。
+    static constexpr std::size_t kHeaderReserveBytes = 256;
     explicit Response(Status status = Status::Ok) : status_(status) {}
 
     Status status() const noexcept { return status_; }
@@ -712,6 +715,14 @@ public:
         clearOwners();
         body_.takePooled(std::move(body));
     }
+    // Adopt a pooled storage whose first kHeaderReserveBytes bytes are reserved
+    // for response headers; the body starts at offset kHeaderReserveBytes.
+    void setPooledBodyReservingHeader(PooledString&& storage) {
+        clearOwners();
+        const bool reserved = storage.size() >= kHeaderReserveBytes;
+        body_.takePooled(std::move(storage));
+        headerSpace_ = reserved;
+    }
     void setSharedBody(std::shared_ptr<const PooledString> body) {
         clearOwners();
         body_.clear();
@@ -732,31 +743,38 @@ public:
     // Move a serialized JSON buffer (already backed by a PooledString) into the
     // Response without copying.
     void setJsonBody(bh_net::json::Encoded&& encoded) {
+        static_assert(bh_net::json::Encoded::headerCapacity == kHeaderReserveBytes,
+                      "JSON header reserve must match Response header reserve");
         if (!encoded) {
             clearOwners();
             body_.clear();
             return;
         }
-        const bool reserved = encoded.hasHeaderSpace();
-        setPooledBody(encoded.releaseStorage());
-        headerSpace_ = reserved;
+        if (encoded.hasHeaderSpace())
+            setPooledBodyReservingHeader(encoded.releaseStorage());
+        else
+            setPooledBody(encoded.releaseStorage());
     }
-    // Only the private, value-owned JSON buffer can be prefixed in place.
-    std::string_view prefixJson(std::string_view header) {
-        constexpr auto capacity = bh_net::json::Encoded::headerCapacity;
-        if (!headerSpace_ || header.size() > capacity || body_.view().size() < capacity)
+#endif
+    // Only the private, value-owned reserved buffer can be prefixed in place.
+    // Returns a contiguous header+body view or empty when not applicable.
+    std::string_view prefixHeader(std::string_view header) {
+        if (!headerSpace_ || header.size() > kHeaderReserveBytes ||
+            body_.view().size() < kHeaderReserveBytes)
             return {};
         auto& data = body_.materialize();
-        auto* start = data.data() + capacity - header.size();
+        auto* start = data.data() + kHeaderReserveBytes - header.size();
         if (!header.empty()) std::memcpy(start, header.data(), header.size());
-        return {start, data.size() - capacity + header.size()};
+        return {start, data.size() - kHeaderReserveBytes + header.size()};
     }
-    // Keep the offset when transferring a large response to scatter/gather.
-    PooledString takeJsonStorage() {
+    // Backward-compatible alias for JSON callers.
+    std::string_view prefixJson(std::string_view header) { return prefixHeader(header); }
+    // Keep the reserved offset when transferring a large response to scatter/gather.
+    PooledString takeStorage() {
         headerSpace_ = false;
         return std::move(body_.materialize());
     }
-#endif
+    PooledString takeJsonStorage() { return takeStorage(); }
     void sendFile(std::string_view path, std::size_t size, std::size_t offset = 0) {
         filePath_ = path;
         fileOffset_ = offset;
@@ -765,10 +783,8 @@ public:
 
     std::string_view body() const noexcept {
         if (bodyOwner_) return bodyOwnerView_;
-#ifdef BH_HTTP_ENABLE_JSON
-        if (headerSpace_ && !body_.view().empty())
-            return body_.view().substr(bh_net::json::Encoded::headerCapacity);
-#endif
+        if (headerSpace_ && body_.view().size() >= kHeaderReserveBytes)
+            return body_.view().substr(kHeaderReserveBytes);
         return sharedBody_ ? sharedBody_->view() : body_.view();
     }
     PooledString& mutableBody() noexcept {
@@ -780,12 +796,11 @@ public:
             body_.assign(sharedBody_->view());
             sharedBody_.reset();
         }
-#ifdef BH_HTTP_ENABLE_JSON
         if (headerSpace_) {
-            body_.materialize().assign(body());
+            const auto view = body();
+            body_.materialize().assign(view);
             headerSpace_ = false;
         }
-#endif
         return body_.materialize();
     }
     const std::shared_ptr<const PooledString>& sharedBody() const noexcept { return sharedBody_; }
@@ -817,9 +832,7 @@ public:
 
 private:
     void clearOwners() noexcept {
-#ifdef BH_HTTP_ENABLE_JSON
         headerSpace_ = false;
-#endif
         bodyOwner_.reset();
         bodyOwnerView_ = {};
         sharedBody_.reset();
@@ -837,9 +850,7 @@ private:
     PooledString cacheControl_{BlockMemPool::global()};
     bool defaultContentType_ = true;
     bool defaultCacheControl_ = true;
-#ifdef BH_HTTP_ENABLE_JSON
     bool headerSpace_ = false;
-#endif
     PooledString setCookie_{BlockMemPool::global()};
     PooledVector<std::pair<PooledString, PooledString>> extraHeaders_{BlockMemPool::global()};
 };
