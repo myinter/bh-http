@@ -226,7 +226,7 @@ namespace bh_http
         return false;
     }
 
-    bool WebSocketConnection::onData(trantor::MsgBuffer &buffer)
+    bool WebSocketConnection::onData(trantor::MsgBuffer &buffer) try
     {
         if (invalidText_) {
             buffer.retrieveAll();
@@ -261,6 +261,10 @@ namespace bh_http
             }
         }
         return drainFrames(buffer);
+    }
+    catch (...) {
+        buffer.retrieveAll();
+        return false;
     }
 
     // ThinLTO otherwise folds the 16 KiB stack probe into every single-frame read.
@@ -441,7 +445,50 @@ namespace bh_http
     {
         if (auto close = std::exchange(handlers_.onClose, {}))
         {
-            close(shared_from_this());
+            try { close(shared_from_this()); } catch (...) {}
+        }
+    }
+
+    bool WebSocketConnection::reservePost(std::size_t bytes)
+    {
+        auto used = posted_.load(std::memory_order_acquire);
+        do {
+            if (maxPendingWriteBytes_ && (bytes > maxPendingWriteBytes_ ||
+                used > maxPendingWriteBytes_ - bytes ||
+                conn_->pendingWriteBytes() > maxPendingWriteBytes_ - bytes - used)) {
+                conn_->forceClose();
+                return false;
+            }
+        } while (!posted_.compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel));
+        return true;
+    }
+
+    // Build the wire image once on the producer. Keep the reservation until
+    // send() has consumed the bytes or charged the unsent tail to the transport.
+    void WebSocketConnection::postFrame(std::uint8_t opcode, std::string_view payload)
+    {
+        const auto prefix = frameHeaderSize(payload.size());
+        const auto bytes = prefix + payload.size();
+        if (!reservePost(bytes)) return;
+        try {
+            PooledString frame(BlockMemPool::global());
+            frame.resizeForOverwrite(bytes);
+            encodeHeader(frame.data(), opcode, payload.size(), prefix);
+            if (!payload.empty()) std::memcpy(frame.data() + prefix, payload.data(), payload.size());
+            conn_->getLoop()->queueInLoop([self = shared_from_this(), frame = std::move(frame)] {
+                const auto n = frame.size();
+                try {
+                    if (self->maxPendingWriteBytes_ &&
+                        self->conn_->pendingWriteBytes() > self->maxPendingWriteBytes_ - n)
+                        self->conn_->forceClose();
+                    else
+                        self->conn_->send(frame.data(), n);
+                } catch (...) { self->conn_->forceClose(); }
+                self->posted_.fetch_sub(n, std::memory_order_release);
+            });
+        } catch (...) {
+            posted_.fetch_sub(bytes, std::memory_order_release);
+            throw;
         }
     }
 
@@ -454,6 +501,10 @@ namespace bh_http
         auto *batch = WriteBatch::active;
         if (batch && batch->socket != conn_.get())
             batch = nullptr;
+        if (!batch && !conn_->getLoop()->isInLoopThread()) {
+            postFrame(opcode, payload);
+            return;
+        }
         // No batch for a single short message. The transport copies any
         // unsent tail (and takes its own copy when called from a Worker).
         if (!batch && len <= 125)
@@ -525,6 +576,21 @@ namespace bh_http
         if (!payload || !conn_ || !conn_->connected())
             return;
         const std::size_t len = payload->size();
+        if (!conn_->getLoop()->isInLoopThread()) {
+            const auto bytes = frameHeaderSize(len) + len;
+            if (!reservePost(bytes)) return;
+            try {
+                conn_->getLoop()->queueInLoop([self = shared_from_this(), bytes, payload, binary] {
+                    try { self->sendShared(payload, binary); }
+                    catch (...) { self->conn_->forceClose(); }
+                    self->posted_.fetch_sub(bytes, std::memory_order_release);
+                });
+            } catch (...) {
+                posted_.fetch_sub(bytes, std::memory_order_relaxed);
+                throw;
+            }
+            return;
+        }
         auto *activeBatch = WriteBatch::active;
         const bool sameBatch = activeBatch && activeBatch->socket == conn_.get();
         if (sameBatch)
@@ -572,7 +638,7 @@ namespace bh_http
                                           [cb](const trantor::TcpConnectionPtr &, std::size_t pending)
                                           {
                                               if (cb)
-                                                  cb(pending);
+                                                  { try { cb(pending); } catch (...) {} }
                                           },
                                           bytes); });
     }

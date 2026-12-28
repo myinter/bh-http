@@ -23,7 +23,7 @@ public:
                 return;
             }
         }
-        if (callback) callback();
+        if (callback) { try { callback(); } catch (...) {} }
     }
 
     void cancel() {
@@ -34,7 +34,7 @@ public:
             aborted_ = true;
             notify_.swap(callback);
         }
-        if (callback) callback();
+        if (callback) { try { callback(); } catch (...) {} }
     }
 
 private:

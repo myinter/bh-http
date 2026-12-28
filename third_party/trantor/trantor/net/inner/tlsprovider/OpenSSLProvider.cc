@@ -1,3 +1,4 @@
+#include <trantor/net/inner/TlsDiagnostics.h>
 #ifdef BH_LINUX_BIO_PROBE
 #include <cstdlib>
 #include <cstring>
@@ -863,51 +864,104 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             SSL_set_tlsext_host_name(ssl_, contextPtr_->hostname.c_str());
     }
 
-    // One weak timer per active connection. I/O updates only the deadline;
-    // the timer rechecks on the owning loop without retaining the socket.
+    // Group hot server connections on the owning loop. A batch has one
+    // deadline and at most 64 weak references, never owning a connection.
+    // Low fan-out retains the precise per-connection idle deadline.
     using Clock = std::chrono::steady_clock;
+    static constexpr size_t batchLimit = 64;
+    struct IdleBatch {
+        std::array<std::weak_ptr<TLSProvider>, batchLimit> entries;
+        size_t count = 0;
+        std::chrono::seconds delay{};
+    };
+    struct IdleGroup {
+        std::atomic<size_t> live{0};
+        std::weak_ptr<IdleBatch> collecting;
+    };
+    std::shared_ptr<IdleGroup> group_;
     std::chrono::seconds idleDelay_{0};
     Clock::time_point idleDeadline_{};
     bool idleArmed_ = false;
+    bool batched_ = false;
+    bool touched_ = false;
+
+    void expireIdle()
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL)
+        idleArmed_ = false;
+        const bool retry = touched_;
+        touched_ = batched_ = false;
+        if (processedSslError_ || !SSL_is_init_finished(ssl_)) return;
+        if (retry) {
+            BH_TLS_TRACE(++tls_diag::deferred;)
+            return noteActivity();
+        }
+        if (Clock::now() < idleDeadline_) return armIdleRelease();
+        // Never discard a partial record, a write retry or unconsumed plaintext.
+        if (getBufferedData().readableBytes() == 0 &&
+            BIO_pending(rbio_) == 0 && BIO_pending(wbio_) == 0 &&
+            !SSL_has_pending(ssl_) && SSL_free_buffers(ssl_) == 1)
+        {
+            BH_TLS_TRACE(++tls_diag::releases;)
+            if (recvBuffer_.readableBytes() == 0) recvBuffer_.releaseStorage();
+            writeBuffer_.releaseStorage();
+        }
+#endif
+    }
 
     void armIdleRelease()
     {
-#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL)
         idleArmed_ = true;
-        loop_->runAtSteady(idleDeadline_, [weak = weak_from_this()] {
-            auto owner = weak.lock();
-            if (!owner) return;
-            auto &self = static_cast<OpenSSLProvider &>(*owner);
-            self.idleArmed_ = false;
-            if (self.processedSslError_ || !SSL_is_init_finished(self.ssl_)) return;
-            if (Clock::now() < self.idleDeadline_)
-                return self.armIdleRelease();
-            // OpenSSL refuses to free buffers containing partial records.
-            // A new read/write will re-arm the timer, never discard data.
-            if (self.getBufferedData().readableBytes() == 0 &&
-                BIO_pending(self.rbio_) == 0 && BIO_pending(self.wbio_) == 0 &&
-                !SSL_has_pending(self.ssl_))
-            {
-                if (SSL_free_buffers(self.ssl_) == 1)
-                {
-                    if (self.recvBuffer_.readableBytes() == 0)
-                        self.recvBuffer_.releaseStorage();
-                    self.writeBuffer_.releaseStorage();
-                }
+        if (group_ && group_->live.load(std::memory_order_relaxed) >= batchLimit) {
+            batched_ = true;
+            auto batch = group_->collecting.lock();
+            if (!batch || batch->count == batchLimit || batch->delay != idleDelay_) {
+                batch = make_segmented_shared<IdleBatch>();
+                batch->delay = idleDelay_;
+                group_->collecting = batch;
+                loop_->runAtSteady(idleDeadline_, [batch] {
+                    BH_TLS_TRACE(tls_diag::Span timer{tls_diag::timers};)
+                    const auto n = batch->count;
+                    // Retire before rearming so no entry joins an expiring batch.
+                    batch->count = batchLimit;
+                    for (size_t i = 0; i < n; ++i)
+                        if (auto p = batch->entries[i].lock())
+                            static_cast<OpenSSLProvider&>(*p).expireIdle();
+                });
             }
+            batch->entries[batch->count++] = weak_from_this();
+            return;
+        }
+        loop_->runAtSteady(idleDeadline_, [weak = weak_from_this()] {
+            BH_TLS_TRACE(tls_diag::Span timer{tls_diag::timers};)
+            if (auto p = weak.lock())
+                static_cast<OpenSSLProvider&>(*p).expireIdle();
         });
-#endif
     }
 
     void noteActivity()
     {
         if (idleDelay_.count() <= 0) return;
+        if (batched_) {
+            // A hot batch only marks activity. After a quiet interval, free
+            // idle buffers even if the number of open connections stays high.
+            touched_ = true;
+            return;
+        }
+        if (!group_ && direct) {
+            // First I/O runs on the owning thread, construction may not.
+            static thread_local std::weak_ptr<IdleGroup> current;
+            group_ = current.lock();
+            if (!group_) current = group_ = make_segmented_shared<IdleGroup>();
+            group_->live.fetch_add(1, std::memory_order_relaxed);
+        }
         idleDeadline_ = Clock::now() + idleDelay_;
         if (!idleArmed_) armIdleRelease();
     }
 
     virtual ~OpenSSLProvider()
     {
+        if (group_) group_->live.fetch_sub(1, std::memory_order_relaxed);
         releaseConfiguredSession(false);
         SSL_free(ssl_);
     }
@@ -1013,6 +1067,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         {
             if (!started_ || processedSslError_) return;
             if (shutdownPending_) return;
+            BH_TLS_TRACE(tls_diag::Span service{tls_diag::service};)
             if (SSL_is_init_finished(ssl_) || processHandshake())
                 processApplicationData();
             auto n = BIO_number_read(rbio_);
@@ -1114,6 +1169,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             if (trunkLen > maxSend)
                 trunkLen = maxSend;
             ERR_clear_error();
+            BH_TLS_TRACE(++tls_diag::writes;)
             int n = SSL_write(ssl_, data + hasSent, (int)trunkLen);
             if (n <= 0 && len != 0)
             {
@@ -1462,10 +1518,21 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             // After a full record, the next SSL_read normally returns
             // WANT_READ. Reuse its remaining space instead of doubling a
             // full-sized plaintext block just to probe for more data.
+            BH_TLS_TRACE(++tls_diag::reads;)
             const auto pending = direct ? SSL_pending(ssl_) : BIO_pending(rbio_);
-            if (pending > 0 || recvBuffer_.writableBytes() == 0)
-                recvBuffer_.ensureWritableBytes(
-                    std::clamp<size_t>(pending, 1024, maxSingleRead));
+            BH_TLS_TRACE(if (static_cast<size_t>(pending) > recvBuffer_.writableBytes() || !recvBuffer_.writableBytes()) ++tls_diag::growth;)
+            const auto room = recvBuffer_.writableBytes();
+            if (room == 0 || (pending > 0 && static_cast<size_t>(pending) > room))
+            {
+                auto need = std::clamp<size_t>(pending, 1024, maxSingleRead);
+                // A large record already uses the 16 KiB pool class. Expose the
+                // whole class on growth, without increasing the 2 KiB cold start.
+                constexpr size_t limit = 16384 - MsgBuffer::kBufferOffset;
+                const auto live = recvBuffer_.readableBytes();
+                if (direct && live < limit && need <= limit - live && live + need > 8192)
+                    need = limit - live;
+                recvBuffer_.ensureWritableBytes(need);
+            }
             // clamp to int, because that's what SSL_read accepts
             const size_t wrtibleSize =
                 (std::min)(maxWritibleBytes, recvBuffer_.writableBytes());

@@ -330,6 +330,19 @@ class TRANTOR_EXPORT MsgBuffer
      */
     void ensureWritableBytes(size_t len);
 
+    // Leave private space before a fresh large read. Never shift live data.
+    void reserveEmptyPrefix(size_t prefix) noexcept
+    {
+        if (head_ == tail_ && prefix <= capacity_ && prefix >= kBufferOffset)
+            head_ = tail_ = prefix;
+    }
+
+    // Only consumed bytes are writable here. The readable body stays immutable.
+    char *prefixStorage(size_t len) noexcept
+    {
+        return data_ && len <= head_ ? data_ + head_ - len : nullptr;
+    }
+
     /**
      * @brief Move the write pointer forward when the new data has been written
      * to the buffer.

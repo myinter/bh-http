@@ -1,3 +1,4 @@
+#include <trantor/net/inner/TlsDiagnostics.h>
 #include "BodyReuse.hpp"
 #include <cstdlib>
 #include <optional>
@@ -157,14 +158,21 @@ namespace bh_http
             };
             auto appendUint = [&](std::uint64_t value) -> bool
             {
-                char num[24];
-                const auto r = std::to_chars(num, num + sizeof(num), value);
-                return append(std::string_view(num, static_cast<std::size_t>(r.ptr - num)));
+                const auto r = std::to_chars(out.data() + used, out.data() + out.size(), value);
+                if (r.ec != std::errc{}) return false;
+                used = static_cast<std::size_t>(r.ptr - out.data());
+                return true;
             };
-            if (!append("HTTP/1.1 ") || !appendUint(static_cast<std::uint16_t>(res.status())) ||
+            if (res.status() == Status::Ok)
+                append("HTTP/1.1 200 OK");
+            else if (!append("HTTP/1.1 ") || !appendUint(static_cast<std::uint16_t>(res.status())) ||
                 !append(" ") || !append(reasonPhrase(res.status())))
                 return false;
-            if (!res.contentType().empty() && !hasHeaderControl(res.contentType()))
+            if (res.contentType() == "application/json; charset=utf-8")
+            {
+                if (!append("\r\nContent-Type: application/json; charset=utf-8")) return false;
+            }
+            else if (!res.contentType().empty() && !hasHeaderControl(res.contentType()))
             {
                 if (!append("\r\nContent-Type: ") || !append(res.contentType()))
                     return false;
@@ -221,7 +229,7 @@ namespace bh_http
             }
             if (body.size() > out.size() - used)
             {
-                // An owned view may be shared or immutable. Never prepend into it.
+                // Only a parser-owned private prefix may be written, never the body.
                 // Bound the copy to a single TLS fragment. send() synchronously
                 // consumes or owns any unsent suffix before this scratch is reused.
                 if ((!res.bodyOwner() && !res.sharedBody()) || body.size() > 16384 - used)
@@ -239,7 +247,16 @@ namespace bh_http
                     return true;
                 }
 #endif
+                const auto prefixed = detail::BodyReuse::prepend(res.bodyOwner(), body, {out.data(), used});
+                if (!prefixed.empty())
+                {
+                    BH_TLS_TRACE(++trantor::tls_diag::prepend;)
+                    conn->send(prefixed.data(), prefixed.size());
+                    if (!keepAlive) conn->shutdown();
+                    return true;
+                }
                 thread_local std::array<char, 16384> record;
+                BH_TLS_TRACE(++trantor::tls_diag::copies;)
                 std::memcpy(record.data(), out.data(), used);
                 std::memcpy(record.data() + used, body.data(), body.size());
                 conn->send(record.data(), used + body.size());
@@ -458,7 +475,8 @@ namespace bh_http
                     if (!overflow_.empty())
                     {
                         overflow_.clear();
-                        std::vector<std::shared_ptr<Http1Stream>>().swap(overflow_);
+                        if (overflow_.capacity() > 8)
+                            std::vector<std::shared_ptr<Http1Stream>>().swap(overflow_);
                     }
                     inlineCount_ = 0;
                     head_ = 0;
@@ -597,7 +615,7 @@ namespace bh_http
             // Reserve before posting so worker completions waiting on the loop count too.
             // Files remain on disk until their turn. Never drop a completed write's reply
             // in favour of a retryable error: close on an exhausted response budget.
-            const auto bytes = value.body().size();
+            const auto bytes = value.queuedBytes();
             auto available = ctx->remaining.load();
             do
             {
@@ -767,12 +785,24 @@ namespace bh_http
             co_return;
         }
 
+        // Stream submission is one-shot on all protocols, including after a partial handler success.
+        void asyncFailed(void *ptr) noexcept
+        {
+            auto &stream = *static_cast<IHttpStream *>(ptr);
+            try {
+                if (!stream.cancelled())
+                    stream.sendResponse(Response::text(Status::InternalServerError, "Internal server error"));
+            } catch (...) {
+                try { stream.reset(); } catch (...) {}
+            }
+        }
+
         // Protocol adapters deliver a normalized Request and their own stream.
         // Scheduling and application routing never depend on TCP or H1 ordering.
         void dispatchRequest(const Router &router, bh_net::CoroutinePool &pool, bh_net::BlockingPool &blocking,
                              std::string_view allowedOrigin, std::size_t maxQueuedResponseBytes,
                              std::size_t maxQuicMemoryBytes,
-                             Request &&request, HttpStreamPtr stream)
+                             Request &&request, HttpStreamPtr stream, const RouteRef *resolved = nullptr)
         {
             RequestRecycler recycler{request};
             // CORS preflight fast path
@@ -786,7 +816,7 @@ namespace bh_http
                 return;
             }
 
-            const auto matched = router.matchRef(request.method(), request.path(), request.params());
+            const auto matched = resolved ? *resolved : router.matchRef(request.method(), request.path(), request.params());
             if (!matched.found)
             {
                 const auto code = matched.methodNotAllowed ? Status::MethodNotAllowed : Status::NotFound;
@@ -798,29 +828,23 @@ namespace bh_http
                 recycler.active = false;
                 // Dispatch::Inline async routes stay on the current I/O loop: coroutine timers
                 // and offload/async-client continuations resume on that loop via CoroutineContext.
-                if (matched.dispatch == Dispatch::Inline &&
-                    bh_net::detail::canStartCoroutineOnCurrentContext())
-                {
-                    try
-                    {
-                        bh_net::Task task = (*matched.asyncHandler)(std::move(request), std::move(stream));
-                        (void)bh_net::detail::startCoroutineOnCurrentContext(task);
+                auto create = [&] {
+                    auto task = (*matched.asyncHandler)(std::move(request), stream);
+                    if (task.valid()) task.onFailure(stream, asyncFailed);
+                    else asyncFailed(stream.get());
+                    return task;
+                };
+                try {
+                    if (matched.dispatch == Dispatch::Inline &&
+                        bh_net::detail::canStartCoroutineOnCurrentContext()) {
+                        auto task = create();
+                        if (task.valid() && !bh_net::detail::startCoroutineOnCurrentContext(task))
+                            asyncFailed(stream.get());
+                    } else if (!pool.dispatchLazy(create)) {
+                        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
                     }
-                    catch (const std::exception &e)
-                    {
-                        std::cerr << "bh_http async handler: " << e.what() << '\n';
-                    }
-                    catch (...)
-                    {
-                        std::cerr << "bh_http async handler: unknown exception\n";
-                    }
-                    return;
-                }
-                if (!pool.dispatchLazy([&]
-                                       { return (*matched.asyncHandler)(std::move(request), stream); }))
-                {
-                    recycler.active = true;
-                    stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+                } catch (...) {
+                    asyncFailed(stream.get());
                 }
             }
             else if (matched.dispatch == Dispatch::Inline)
@@ -1223,7 +1247,7 @@ namespace bh_http
                 {
                     if (!poolFor(role).dispatchTo(ch->id(), bh_net::makeTask(
                                                                 [fn, ch, doc = std::move(doc)]() mutable
-                                                                { fn(ch, std::move(doc)); })))
+                                                                { try { fn(ch, std::move(doc)); } catch (...) { ch->close(); } })))
                         ch->close();
                 };
             }
@@ -1438,7 +1462,10 @@ namespace bh_http
                                 config.maxQueuedResponseBytes);
                             ctx->ws = wsConn;
                             if (wsIt->second.onOpen)
-                                wsIt->second.onOpen(wsConn, item.request);
+                            {
+                                try { wsIt->second.onOpen(wsConn, item.request); }
+                                catch (...) { conn->forceClose(); return; }
+                            }
                             // Release idle HTTP parser/response state after upgrade.
                             ctx->parser.reset();
                             ctx->pending.clear();
@@ -1466,7 +1493,7 @@ namespace bh_http
                             Response res = executeRouteRef(matched, item.request);
                             // No queued stream here. Oversized replies still go through
                             // Http1Stream's normal budget rejection before any bytes are sent.
-                            if (res.body().size() <= config.maxQueuedResponseBytes &&
+                            if (res.queuedBytes() <= config.maxQueuedResponseBytes &&
                                 tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
                                                            ctx->allowedOriginView(), origin,
                                                            ctx->altSvcView()))
@@ -1482,6 +1509,15 @@ namespace bh_http
                             stream->sendResponse(std::move(res));
                             continue;
                         }
+                        // Reuse the lookup and captured path parameters on the slow path too.
+                        auto stream = ctx->open(conn, item.keepAlive, origin, false);
+                        if (stopped)
+                            stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
+                        else
+                            dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker), *blockingPool,
+                                config.allowedOrigin, config.maxQueuedResponseBytes, config.maxQuicMemoryBytes,
+                                std::move(item.request), std::move(stream), &matched);
+                        continue;
                     }
                     auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
                     dispatch(std::move(item.request), std::move(stream));
@@ -1659,7 +1695,7 @@ namespace bh_http
                     Request owned = request;
                     owned.mutableBody(); // detach parser-owned bytes before returning to I/O
                     if (!p->poolFor(ThreadRole::WebSocketWorker).dispatchTo(ch->id(), bh_net::makeTask([fn, ch, req = std::move(owned)]
-                                                                                                       { fn(ch, req); })))
+                                                                                                       { try { fn(ch, req); } catch (...) { ch->close(); } })))
                         ch->close();
                 };
             }
@@ -1676,7 +1712,7 @@ namespace bh_http
                 if (!targetPool.dispatchTo(
                         ch->id(),
                         bh_net::makeTask([origMsg, ch, data = std::move(copy), binary]()
-                                         { origMsg(ch, data.view(), binary); })))
+                                         { try { origMsg(ch, data.view(), binary); } catch (...) { ch->close(); } })))
                 {
                     // A dropped stream message would leave the peer out of sync.
                     ch->close();

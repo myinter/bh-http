@@ -3,6 +3,7 @@
 #include "HttpTypes.hpp"
 #include "WebSocketUtf8.hpp"
 #include <array>
+#include <atomic>
 #include "bh_net/Channel.hpp"
 
 #include <trantor/net/TcpConnection.h>
@@ -67,6 +68,9 @@ public:
 
 private:
     bool drainFrames(trantor::MsgBuffer& buffer);
+    std::atomic<std::size_t> posted_{0};
+    void postFrame(std::uint8_t opcode, std::string_view payload);
+    bool reservePost(std::size_t bytes);
     void sendFrame(std::uint8_t opcode, std::string_view payload);
 
     std::uint64_t id_;

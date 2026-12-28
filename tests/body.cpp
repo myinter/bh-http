@@ -133,6 +133,41 @@ void testBorrowedBodyDetach() {
 }
 
 
+void testPrivateEchoPrefix() {
+    const auto payload = makePayload(10240);
+    const auto wire = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10240\r\n\r\n" + payload;
+    const std::string header(192, 'H');
+    HttpParser parser;
+    trantor::MsgBuffer input(16384 - trantor::MsgBuffer::kBufferOffset);
+    for (bool reserve : {false, true}) {
+        if (reserve) input.reserveEmptyPrefix(256);
+        input.append(wire);
+        Response echo;
+        {
+            detail::BodyReuse scope(input);
+            ParsedRequest item;
+            check(parser.parseOne(input, item) == ParseStatus::Complete);
+            echo.setOwnedBody(item.request.shareBody());
+            auto& owner = echo.bodyOwner();
+            auto body = echo.body();
+            auto alias = std::shared_ptr<const void>(owner.get(), [](auto*){});
+            check(detail::BodyReuse::prepend(alias, body, header).empty());
+            check(detail::BodyReuse::prepend(owner, body.substr(1), header).empty());
+            check(detail::BodyReuse::prepend(owner, body, std::string(512, 'x')).empty());
+            const auto joined = detail::BodyReuse::prepend(owner, body, header);
+            check(joined.empty() == !reserve);
+            if (reserve) {
+                check(joined == header + payload);
+                check(joined.data() + header.size() == body.data());
+            }
+            check(item.request.body() == payload);
+        }
+        check(detail::BodyReuse::prepend(echo.bodyOwner(), echo.body(), header).empty());
+        check(echo.body() == payload);
+        input = trantor::MsgBuffer(16384 - trantor::MsgBuffer::kBufferOffset);
+    }
+}
+
 void testPlaintextReuse() {
     const auto payload = makePayload(10240);
     const auto wire = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10240\r\n\r\n" + payload;
@@ -238,6 +273,7 @@ void testSharedBodyFallback() {
 int main() {
     testZeroCopyBodyLifetimeAndReuse();
     testChunkedBodyUnaffected();
+    testPrivateEchoPrefix();
     testPlaintextReuse();
     testPipelinedZeroCopyBody();
     testBorrowedBodyDetach();

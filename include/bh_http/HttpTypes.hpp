@@ -126,6 +126,7 @@ struct Cookie {
 };
 
 class Request {
+    friend class RequestPool;
 public:
     // Way B flat-arena thresholds: keep small/typical headers in a single contiguous
     // buffer for L1 cache locality; automatically promote to PooledHashMap if exceeded.
@@ -280,7 +281,7 @@ public:
         flatHeaderCount_ = 0;
         flatQueryCount_ = 0;
         params_.clear();
-        if (usingQueryMap_) {
+        if (usingQueryMap_ || !query_.empty()) {
             query_.clear();
             usingQueryMap_ = false;
         }
@@ -342,6 +343,7 @@ public:
                 }
                 const auto valOff = static_cast<std::uint16_t>(queryArena_.size());
                 queryArena_.append(value);
+                if (!query_.empty()) query_.clear();
                 s.valOff = valOff;
                 s.valLen = static_cast<std::uint16_t>(value.size());
                 return;
@@ -406,7 +408,20 @@ public:
     }
 
     const PooledHashMap<PooledString, PooledString, std::hash<std::string_view>>&
-    queryParams() const noexcept {
+    queryParams() const {
+        // Materialize only for callers requesting the legacy map. Keep existing flat views valid.
+        if (usingQueryMap_ || !flatQueryCount_) return query_;
+        // Concurrent read-only users may request the legacy map at the same time.
+        // No lock or map construction on queryParam()/forEachQueryParam().
+        static std::mutex materialization;
+        std::lock_guard<std::mutex> guard(materialization);
+        if (query_.size() != flatQueryCount_) {
+            query_.clear();
+            forEachQueryParam([this](auto key, auto value) {
+                query_[PooledString(key, BlockMemPool::global())] =
+                    PooledString(value, BlockMemPool::global());
+            });
+        }
         return query_;
     }
 
@@ -463,6 +478,9 @@ private:
     }
 
     Method method_;
+    static_assert(kFlatHeaderMaxCount <= UINT8_MAX && kFlatQueryMaxCount <= UINT8_MAX);
+    std::uint8_t flatHeaderCount_ = 0, flatQueryCount_ = 0;
+    bool usingHeaderMap_ = false, usingQueryMap_ = false;
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
     std::optional<std::string_view> borrowedBody_;
@@ -470,15 +488,11 @@ private:
     PooledString remoteIp_{BlockMemPool::global()};
     PooledString headerArena_{BlockMemPool::global()};
     std::array<HeaderSlice, kFlatHeaderMaxCount> flatHeaders_{};
-    std::size_t flatHeaderCount_ = 0;
-    bool usingHeaderMap_ = false;
     PooledString queryArena_{BlockMemPool::global()};
     std::array<HeaderSlice, kFlatQueryMaxCount> flatQueries_{};
-    std::size_t flatQueryCount_ = 0;
-    bool usingQueryMap_ = false;
     PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> headers_{
         BlockMemPool::global()};
-    PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{
+    mutable PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{
         BlockMemPool::global()};
     PathParams params_;
 };
@@ -511,7 +525,9 @@ public:
         if (!tls.empty()) {
             Request req = std::move(tls.back());
             tls.pop_back();
-            req.resetForReuse(method, target);
+            // release() already discarded owners, fields and oversized buffers.
+            req.setMethod(method);
+            if (!target.empty()) req.target_ = target;
             return req;
         }
         return Request(method, target);
@@ -698,6 +714,14 @@ public:
     void setCookie(const Cookie& cookie) { setCookie_ = cookie.serialize(); }
     void setRawCookie(std::string_view raw) { setCookie_ = raw; }
     std::string_view setCookieHeader() const noexcept { return setCookie_.view(); }
+
+    std::size_t queuedBytes() const noexcept {
+        std::size_t bytes = body().size() + setCookie_.size() + cacheControl_.size();
+        if (contentType_.view().size() > InlineString64::kCapacity) bytes += contentType_.view().size();
+        for (const auto& [name, value] : extraHeaders_)
+            bytes += name.size() + value.size() + 4;
+        return bytes;
+    }
 
     void addHeader(std::string_view name, std::string_view value) {
         extraHeaders_.emplace_back(PooledString(name, BlockMemPool::global()),

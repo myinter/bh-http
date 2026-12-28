@@ -89,9 +89,9 @@ namespace bh_http
         std::string allowedOrigin;
         std::string tlsCertPath;
         std::string tlsKeyPath;
-        // OpenSSL TCP record buffers: 0 release immediately (default), negative
-        // retain until close, positive release after this many idle seconds.
-        int tlsBufferIdleSeconds = 0;
+        // OpenSSL TCP record buffers: 0 release immediately, negative
+        // retain until close, positive idle delay (3s by default; busy loops batch checks).
+        int tlsBufferIdleSeconds = 3;
         // Request Linux kernel TLS when supported. Socket BIO stays active either way.
         bool tlsEnableKtls = false;
         bool tlsEnableSessionTickets = true; // Stateless server session tickets (static certificate path)

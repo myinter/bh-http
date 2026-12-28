@@ -194,19 +194,23 @@ Connection migration is on by default. 0-RTT is off by default. Set `cfg.earlyDa
 
 POSIX listeners use a socket BIO for initial TLS and request kTLS by default on Linux. Each unsupported direction stays in user space. Set `ServerConfig::tlsEnableKtls = false` to keep TLS in user space with the same socket BIO. Clients, STARTTLS and Windows retain memory BIOs.
 
-HTTP/1 的简单响应在已有正文所有者且头部和正文合计不超过 16 KiB 时，复用线程内暂存区合并发送。更大的正文继续使用共享节点，JSON 的预留头部路径优先。
+同步 TLS HTTP/1 回显若持有本次解析分离的完整正文，优先把响应头写入正文之前的私有空间。正文始终只读。其他已有所有者的简单响应在总长不超过 16 KiB 时，复用线程内暂存区合并发送。更大的正文继续使用共享节点，JSON 的预留头部路径优先。
 
 TLS HTTP/1 同步请求会把独占的明文正文块归还给原连接。仅处理至少 4 KiB、可放入 16 KiB 缓冲且后面没有流水线数据的定长正文。若处理结束仍有响应或其他线程持有正文，沿用原有共享所有权。默认的 OpenSSL 记录释放策略不会逐请求清空这个明文块。正数空闲超时在安全释放记录缓冲后也会释放空明文块。
 
-For synchronous TLS HTTP/1 requests, the last body owner can return the plaintext block to its connection. Pipelined trailing data and outstanding references prevent recycling. A positive idle timeout also releases empty plaintext storage after OpenSSL buffers are safely released.
+A synchronous TLS echo can prepend its header in private space before the exact detached view. The shared body stays read-only. For synchronous TLS HTTP/1 requests, the last body owner can return the plaintext block to its connection. Pipelined trailing data and outstanding references prevent recycling. A positive idle timeout also releases empty plaintext storage after OpenSSL buffers are safely released.
 
 TCP 的 `initialReadBufferBytes` 包含 8 字节前缀。配置至少 512 字节时，清空后可复用总容量不超过 16 KiB 的扩容块。分段增长时，若数据和前缀仍能放入 16 KiB，就限制扩容预留，避免因倍增跨过回收线。较大初始容量仍保留原有的两倍容量规则。小于 512 字节时沿用小缓冲回收策略。Socket BIO 直连的 TLS 明文缓冲独立从 2 KiB 开始，按需分配。
 
 TCP `initialReadBufferBytes` includes an 8-byte prefix. Starting at 512 bytes, buffers retain up to 16 KiB including the prefix, or more for large initial capacities. Growth avoids crossing that boundary solely for spare capacity. Direct socket BIO connections use a separate lazy 2 KiB TLS plaintext buffer.
 
-`ServerConfig::tlsBufferIdleSeconds` 控制 OpenSSL 记录缓冲。默认值 `0` 开启 `SSL_MODE_RELEASE_BUFFERS`。设为 `-1` 让活跃和空闲连接都保留缓冲，设为正数（例如 `3`）允许活跃连接复用，并在连续空闲指定秒数后尝试释放。尚有不完整记录或密文待写时跳过释放。该参数独立于 `idleTimeoutSeconds`，不改变 QUIC。释放给分配器后 RSS 可能维持原值。
+同一 I/O 线程上启用延时回收的直连 TLS 连接达到 64 条时，按最多 64 条合并检查。活跃连接只标记活动，低于阈值后在下次检查恢复独立计时。持续高连接数时仍回收真正空闲的缓冲，通常在一到两个空闲周期内完成，未收齐的记录和待写数据除外。
 
-`ServerConfig::tlsBufferIdleSeconds` controls OpenSSL record buffers. The default `0` enables `SSL_MODE_RELEASE_BUFFERS`. Use `-1` to retain buffers or a positive value such as `3` to reuse them until the connection has been idle for that many seconds. Partial records and queued ciphertext can delay reclamation. This setting is independent of the connection timeout and does not affect QUIC.
+At 64 direct TLS connections with delayed reclamation on one I/O thread, checks run in groups of up to 64. Active connections mark activity and return to individual deadlines on the next check after fan-out drops. Idle buffers remain eligible even under sustained load, normally after one to two idle intervals.
+
+`ServerConfig::tlsBufferIdleSeconds` 控制 OpenSSL 记录缓冲。默认值为 `3` 秒。`0` 开启 `SSL_MODE_RELEASE_BUFFERS`。设为 `-1` 让活跃和空闲连接都保留缓冲，设为正数（例如 `3`）允许活跃连接复用，并在连续空闲指定秒数后尝试释放。尚有不完整记录或密文待写时跳过释放。该参数独立于 `idleTimeoutSeconds`，不改变 QUIC。释放给分配器后 RSS 可能维持原值。
+
+`ServerConfig::tlsBufferIdleSeconds` controls OpenSSL record buffers. The default is `3` seconds. Setting `0` enables `SSL_MODE_RELEASE_BUFFERS`. Use `-1` to retain buffers or a positive value such as `3` to reuse them until the connection has been idle for that many seconds. Partial records and queued ciphertext can delay reclamation. This setting is independent of the connection timeout and does not affect QUIC.
 
 `res.setOwnedBody(req.shareBody())` 可将解析器独占的大正文传给响应。正文有稳定所有者时复用该所有者，短正文、分块正文、无所有者视图及修改后的正文使用全局池快照。手动构建 HTTP JSON 时传入 `bh_net::json::Encoded::Layout::Http` 预留响应头，或直接使用 `Response::json`。
 

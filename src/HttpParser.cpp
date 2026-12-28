@@ -238,9 +238,6 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             }
 
             const std::string_view line(buffer.peek(), lineLen);
-            if (hasCtlInLine(line)) {
-                return ParseStatus::BadRequest;
-            }
             const char* colonPtr = simd::findByte(line.data(), line.size(), ':');
             if (!colonPtr || colonPtr == line.data()) {
                 return ParseStatus::BadRequest;
@@ -255,7 +252,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 for (std::size_t i = 0; i < rawName.size(); ++i) {
                     const char c = src[i];
                     // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
-                    if (c == ' ' || c == '\t') {
+                    if (c == ' ' || c == '\t' || c == '\0' || c == '\r' || c == '\n') {
                         return ParseStatus::BadRequest;
                     }
                     lowerStack[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
@@ -263,13 +260,14 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 name = std::string_view(lowerStack, rawName.size());
             } else {
                 // RFC 9112 §5.1: no whitespace allowed between field-name and colon.
-                if (rawName.find_first_of(" \t") != std::string_view::npos) {
+                if (hasCtlInLine(rawName) || rawName.find_first_of(" \t") != std::string_view::npos) {
                     return ParseStatus::BadRequest;
                 }
                 lowerHeap.emplace(toLowerAscii(rawName));
                 name = lowerHeap->view();
             }
             const std::string_view value = trimSpaces(line.substr(colon + 1));
+            if (hasCtlInLine(value)) return ParseStatus::BadRequest;
             const char first = name.empty() ? '\0' : name[0];
             if (first == 'c' && name == "cookie") {
                 const auto existing = current_.header("cookie");
@@ -304,8 +302,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 }
             } else if (first == 't' && name == "transfer-encoding") {
                 hasTransferEncoding_ = true;
-                const auto lowerTe = toLowerAscii(value);
-                if (lowerTe.view() == "chunked") {
+                if (value.size() == 7 && containsIgnoreCase(value, "chunked")) {
                     chunked_ = true;
                 } else {
                     return ParseStatus::BadRequest;
@@ -337,7 +334,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 if (!trailing && contentLength_ <= 16384 - trantor::MsgBuffer::kBufferOffset &&
                     detail::BodyReuse::accepts(buffer)) {
                     auto owner = make_segmented_shared<detail::BodyReuse::Detached>(buffer);
-                    detail::BodyReuse::track(*owner);
+                    detail::BodyReuse::track(owner);
                     const std::string_view view(owner->bytes.peek(), contentLength_);
                     current_.borrowBody(view, std::move(owner));
                     return finish(out);

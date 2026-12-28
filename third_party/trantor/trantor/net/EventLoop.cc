@@ -1,3 +1,4 @@
+#include <trantor/net/inner/TlsDiagnostics.h>
 // Copyright 2010, Shuo Chen.  All rights reserved.
 // http://code.google.com/p/muduo/
 //
@@ -240,6 +241,7 @@ void EventLoop::loop()
 #endif
             // TODO sort channel by priority
             // std::cout<<"after ->poll()"<<std::endl;
+            BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
             eventHandling_ = true;
             for (auto it = activeChannels_.begin(); it != activeChannels_.end();
                  ++it)
@@ -248,6 +250,7 @@ void EventLoop::loop()
                 currentActiveChannel_->handleEvent();
             }
             currentActiveChannel_ = nullptr;
+            BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
             eventHandling_ = false;
             // std::cout << "looping" << endl;
             doRunInLoopFuncs();

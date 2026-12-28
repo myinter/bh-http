@@ -546,6 +546,8 @@ namespace bh_net
         struct promise_type
         {
             std::exception_ptr error;
+            std::shared_ptr<void> failureOwner;
+            void (*failureHandler)(void *) noexcept = nullptr;
             // Intrusive membership links owned by a host coroutine executor (for
             // example IoCoroutineLoop); avoids per-request hash-set allocations.
             void *externalOwner = nullptr;
@@ -587,7 +589,11 @@ namespace bh_net
             std::suspend_always initial_suspend() noexcept { return {}; }
             std::suspend_always final_suspend() noexcept { return {}; }
             void return_void() noexcept {}
-            void unhandled_exception() noexcept { error = std::current_exception(); }
+            void unhandled_exception() noexcept
+            {
+                error = std::current_exception();
+                if (failureHandler) failureHandler(failureOwner.get());
+            }
         };
 
         using Handle = std::coroutine_handle<promise_type>;
@@ -606,6 +612,11 @@ namespace bh_net
         }
 
         bool valid() const noexcept { return static_cast<bool>(handle_); }
+        void onFailure(std::shared_ptr<void> owner, void (*handler)(void *) noexcept) noexcept
+        {
+            handle_.promise().failureOwner = std::move(owner);
+            handle_.promise().failureHandler = handler;
+        }
         Handle release() noexcept { return std::exchange(handle_, {}); }
 
     private:
