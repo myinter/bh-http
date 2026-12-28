@@ -1,7 +1,7 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/myinter/BHCppHPToolKit.git"
-    REF "4d7b09141ebe57a219ac80ee53c976e8737a9928"
+    REF "b92b0841eb879c217af03fb21b1e7916a1dbc49d"
     HEAD_REF main
 )
 
