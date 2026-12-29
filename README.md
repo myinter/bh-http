@@ -494,6 +494,10 @@ bh_net::Task fetchWithHttpClient(trantor::EventLoop* ioLoop) {
 
 ### 2. 异步 WebSocket · Raw TCP · Raw UDP 客户端
 
+WebSocket 客户端优先交付给已等待的 `recv()`，其次交给 `onMessage`，否则按 FIFO 暂存。默认每连接最多暂存 1,024 条消息、8 MiB 正文，分别由 `WebSocketClientConfig::maxPendingMessages` 和 `maxPendingMessageBytes` 控制。零值表示相应预算为零。超过任一预算时拒绝本条并关闭连接，已排队消息仍可依次读出，排空后的 `recv()` 返回 `ClientError::Overloaded`。主动关闭或重新连接会清空原队列。应用需要连续无损交付时，请在生产端限制发送速率，并在重连后按业务序号恢复。
+
+The WebSocket client delivers to waiting receivers first, then to the message callback. Otherwise it buffers up to 1,024 messages and 8 MiB of payload per connection by default. On overflow it rejects the incoming message and closes the session. Drain the FIFO before reconnecting to retrieve accepted messages followed by `ClientError::Overloaded`. Explicit close and reconnect discard the old queue.
+
 ```cpp
 #include <bh_http/WebSocketClient.hpp>
 #include <bh_net/TcpClient.hpp>

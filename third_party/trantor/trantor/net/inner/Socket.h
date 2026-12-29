@@ -93,7 +93,7 @@ class Socket : NonCopyable
     int accept(InetAddress *peeraddr);
     void closeWrite();
     int read(char *buffer, uint64_t len);
-    int fd()
+    int fd() const
     {
         return sockFd_;
     }

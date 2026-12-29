@@ -114,6 +114,14 @@ void KQueue::fillActiveChannels(int numEvents,
                                 ChannelList *activeChannels) const
 {
     assert(static_cast<size_t>(numEvents) <= events_.size());
+    // kqueue can return both filters for one fd in either order. Preserve
+    // both bits and dispatch once, without a map or a second single-fd pass.
+    if (numEvents > 1) {
+        for (int i = 0; i < numEvents; ++i) {
+            if (events_[i].filter == EVFILT_READ || events_[i].filter == EVFILT_WRITE)
+                static_cast<Channel *>(events_[i].udata)->setRevents(0);
+        }
+    }
     for (int i = 0; i < numEvents; ++i)
     {
 #ifdef __APPLE__
@@ -127,21 +135,22 @@ void KQueue::fillActiveChannels(int numEvents,
 #endif
         Channel *channel = static_cast<Channel *>(events_[i].udata);
         assert(channels_.find(channel->fd()) != channels_.end());
+        const int previous = numEvents > 1 ? channel->revents() : 0;
         int events = events_[i].filter;
         if (events == EVFILT_READ)
         {
-            channel->setRevents(POLLIN);
+            channel->setRevents(previous | POLLIN);
         }
         else if (events == EVFILT_WRITE)
         {
-            channel->setRevents(POLLOUT);
+            channel->setRevents(previous | POLLOUT);
         }
         else
         {
             LOG_ERROR << "events=" << events;
             continue;
         }
-        activeChannels->push_back(channel);
+        if (!previous) activeChannels->push_back(channel);
     }
 }
 

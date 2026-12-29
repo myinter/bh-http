@@ -226,7 +226,12 @@ namespace bh_http
         return false;
     }
 
-    bool WebSocketConnection::onData(trantor::MsgBuffer &buffer) try
+    bool WebSocketConnection::onData(trantor::MsgBuffer &buffer)
+    {
+        return onOwnedData(buffer, {});
+    }
+
+    bool WebSocketConnection::onOwnedData(trantor::MsgBuffer &buffer, const bh_net::ChannelPtr &owner) try
     {
         if (invalidText_) {
             buffer.retrieveAll();
@@ -239,6 +244,13 @@ namespace bh_http
         if (n >= 6 && n <= 131 && !fragmented_ && !WriteBatch::active)
         {
             const auto *data = reinterpret_cast<const unsigned char *>(buffer.peek());
+            // Standalone masked empty close: no payload to decode or batch.
+            if (n == 6 && data[0] == 0x88 && data[1] == 0x80) {
+                buffer.retrieveAll();
+                sendFrame(0x8, {});
+                close();
+                return true;
+            }
             const auto len = n - 6;
             if ((data[0] == 0x81 || data[0] == 0x82) && data[1] == (0x80 | len) &&
                 len <= maxMessageBytes_
@@ -254,8 +266,12 @@ namespace bh_http
                 if (!binary && !text_.consume({decoded, len}, true)) return rejectText();
                 if (handlers_.onMessage)
                 {
-                    bh_net::ChannelPtr channel = shared_from_this();
-                    handlers_.onMessage(channel, std::string_view(decoded, len), binary);
+                    // The server holds the context throughout dispatch. Borrow its
+                    // channel instead of upgrading a weak_ptr for every small frame.
+                    if (owner)
+                        handlers_.onMessage(owner, {decoded, len}, binary);
+                    else
+                        handlers_.onMessage(shared_from_this(), {decoded, len}, binary);
                 }
                 return true;
             }
@@ -619,7 +635,7 @@ namespace bh_http
 
     void WebSocketConnection::sendPing(std::string_view payload)
     {
-        sendFrame(0x9, payload);
+        if (payload.size() <= 125) sendFrame(0x9, payload);
     }
 
     void WebSocketConnection::close()

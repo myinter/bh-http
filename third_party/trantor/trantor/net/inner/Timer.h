@@ -15,7 +15,7 @@
 #pragma once
 
 #include <trantor/utils/NonCopyable.h>
-#include <trantor/net/callbacks.h>
+#include <trantor/utils/PooledFunc.h>
 #include <functional>
 #include <atomic>
 #include <iostream>
@@ -29,10 +29,10 @@ using TimeInterval = std::chrono::microseconds;
 class Timer : public NonCopyable
 {
   public:
-    Timer(const TimerCallback &cb,
+    Timer(const PooledFunc &cb,
           const TimePoint &when,
           const TimeInterval &interval);
-    Timer(TimerCallback &&cb,
+    Timer(PooledFunc &&cb,
           const TimePoint &when,
           const TimeInterval &interval);
     ~Timer()
@@ -57,7 +57,13 @@ class Timer : public NonCopyable
     }
 
   private:
-    TimerCallback callback_;
+    friend class TimerQueue;
+    // Only the loop accesses this index. Expired callbacks are held by
+    // expiredScratch_ and may cancel themselves or another expired timer.
+    static constexpr std::size_t detached = static_cast<std::size_t>(-1);
+    std::size_t heapIndex_ = detached;
+    // Keep EventLoop::Func inline or pooled all the way into the timer.
+    PooledFunc callback_;
     TimePoint when_;
     const TimeInterval interval_;
     const bool repeat_;

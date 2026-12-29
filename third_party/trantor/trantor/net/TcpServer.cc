@@ -69,7 +69,7 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
     {
         nextLoopIdx_ = 0;
     }
-    TcpConnectionPtr newPtr;
+    std::shared_ptr<TcpConnectionImpl> newPtr;
     if (policyPtr_)
     {
         assert(sslContextPtr_);
@@ -84,11 +84,6 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
             tcpNoDelay_, tcpKeepAlive_);
     }
 
-    if (idleTimeout_ > 0)
-    {
-        assert(timingWheelMap_[ioLoop]);
-        newPtr->enableKickingOff(idleTimeout_, timingWheelMap_[ioLoop]);
-    }
     newPtr->setRecvMsgCallback(recvMessageCallback_);
 
     newPtr->setConnectionCallback(
@@ -106,7 +101,14 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
         connectionClosed(closeConnPtr);
     });
     connSet_.try_emplace(newPtr, uint8_t{1});
-    newPtr->connectEstablished();
+    if (idleTimeout_ > 0)
+    {
+        // Publish a fully initialized connection once. Registering idle
+        // expiry separately used to wake the I/O loop before callbacks were set.
+        newPtr->establish(idleTimeout_, timingWheelMap_.at(ioLoop));
+    }
+    else
+        newPtr->connectEstablished();
 }
 
 void TcpServer::start()

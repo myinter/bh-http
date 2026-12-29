@@ -16,6 +16,8 @@
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/net/TcpConnection.h>
+#include <trantor/net/Channel.h>
+#include <trantor/net/inner/Socket.h>
 #include <trantor/utils/TimingWheel.h>
 #include <trantor/net/inner/TLSProvider.h>
 #include <trantor/net/inner/BufferNode.h>
@@ -30,8 +32,6 @@
 
 namespace trantor
 {
-class Channel;
-class Socket;
 class TcpServer;
 class TcpConnectionImpl : public TcpConnection,
                           public NonCopyable,
@@ -186,6 +186,7 @@ class TcpConnectionImpl : public TcpConnection,
 
   private:
     /// Internal use only.
+    void establish(size_t timeout, std::shared_ptr<TimingWheel> wheel);
 
     std::weak_ptr<TimingWheel> timingWheelWeakPtr_;
     std::atomic<size_t> idleTimeout_{0};
@@ -204,8 +205,9 @@ class TcpConnectionImpl : public TcpConnection,
         Disconnecting
     };
     EventLoop *loop_;
-    SegmentedUniquePtr<Channel> ioChannelPtr_;
-    SegmentedUniquePtr<Socket> socketPtr_;
+    // Stable for the entire connection. No independent pool allocations.
+    Channel ioChannel_;
+    Socket socket_;
     // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 1024 B，含 8 B 头部偏移），
     // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 16 KiB 的空闲
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。

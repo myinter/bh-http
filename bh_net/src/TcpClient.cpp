@@ -182,7 +182,7 @@ ClientAwaitable<void> TcpClient::connect() {
             self->ensureClientOnLoop();
             if (self->config.connectTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(self->config.connectTimeout).count();
-                self->loop->runAfter(sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
+                st->armDeadline(self->loop, sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
                     auto owner = weak.lock();
                     auto state = op.lock();
                     if (!owner || !state) return;
@@ -273,7 +273,7 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
                 if (timeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(timeout).count();
                     // A long deadline must not keep a closed client or its callbacks alive.
-                    self->loop->runAfter(sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
+                    st->armDeadline(self->loop, sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
                         auto self = weak.lock();
                         auto st = op.lock();
                         if (!self || !st || st->isCompleted()) return;

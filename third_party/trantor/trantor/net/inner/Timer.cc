@@ -19,7 +19,7 @@
 namespace trantor
 {
 std::atomic<TimerId> Timer::timersCreated_{InvalidTimerId};
-Timer::Timer(const TimerCallback &cb,
+Timer::Timer(const PooledFunc &cb,
              const TimePoint &when,
              const TimeInterval &interval)
     : callback_(cb),
@@ -29,7 +29,7 @@ Timer::Timer(const TimerCallback &cb,
       id_(++timersCreated_)
 {
 }
-Timer::Timer(TimerCallback &&cb,
+Timer::Timer(PooledFunc &&cb,
              const TimePoint &when,
              const TimeInterval &interval)
     : callback_(std::move(cb)),

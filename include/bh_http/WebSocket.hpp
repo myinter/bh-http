@@ -67,6 +67,8 @@ public:
 #endif
 
 private:
+    friend class Server;
+    bool onOwnedData(trantor::MsgBuffer& buffer, const bh_net::ChannelPtr& owner);
     bool drainFrames(trantor::MsgBuffer& buffer);
     std::atomic<std::size_t> posted_{0};
     void postFrame(std::uint8_t opcode, std::string_view payload);

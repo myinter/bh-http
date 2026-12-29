@@ -444,7 +444,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             }
             if (effectiveTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(effectiveTimeout).count();
-                pc->loop->runAfter(sec, [pc, sid, state]() {
+                state->armDeadline(pc->loop, sec, [pc, sid, state]() {
                     if (state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout))) {
                         pc->h2States.erase(sid);
                         pc->h2Responses.erase(sid);
@@ -590,7 +590,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 reused->conn->send(wire.data(), wire.size());
                 if (effectiveTimeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(effectiveTimeout).count();
-                    reused->loop->runAfter(sec, [reused, state]() {
+                    state->armDeadline(reused->loop, sec, [reused, state]() {
                         if (state->tryComplete(
                                 bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout))) {
                             reused->activeState.reset();
@@ -809,7 +809,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
 
             if (effectiveTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(effectiveTimeout).count();
-                loop->runAfter(sec, [pc, state]() {
+                state->armDeadline(loop, sec, [pc, state]() {
                     if (state->tryComplete(
                             bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout))) {
                         pc->activeState.reset();

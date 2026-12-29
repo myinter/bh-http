@@ -519,7 +519,12 @@ namespace bh_http
 #ifdef BH_HTTP_ENABLE_H2
             std::shared_ptr<Http2Session> h2;
 #endif
-            std::shared_ptr<WebSocketConnection> ws;
+            // Assigned only on successful WebSocket upgrade and never reset
+            // while this context is alive. Handlers can copy the owning channel.
+            bh_net::ChannelPtr ws;
+            WebSocketConnection& webSocket() const noexcept {
+                return static_cast<WebSocketConnection&>(*ws);
+            }
             PendingStreams pending;
             // 响应头序列化缓冲：同一连接同一时刻只允许一个响应占用发送队列（flushReady 串行化），
             // 因此整条连接复用一个块池化 MsgBuffer，常规响应头零堆分配、零块池重复分配。
@@ -1353,7 +1358,7 @@ namespace bh_http
 #endif
                         ctx->pending.cancel_all();
                         if (ctx->ws)
-                            ctx->ws->onDisconnected();
+                            ctx->webSocket().onDisconnected();
                     }
                     conn->clearContext();
                 }
@@ -1388,9 +1393,7 @@ namespace bh_http
                 }
                 if (ctx->ws)
                 {
-                    if (stopped)
-                        return;
-                    if (!ctx->ws->onData(*buf) && !ctx->ws->invalidText())
+                    if (!ctx->webSocket().onOwnedData(*buf, ctx->ws) && !ctx->webSocket().invalidText())
                         conn->forceClose();
                     return;
                 }
@@ -1399,8 +1402,6 @@ namespace bh_http
                     buf->retrieveAll();
                     ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
                 };
-                if (ctx->remoteIp.empty())
-                    ctx->remoteIp = conn->peerAddr().toIp();
                 while (!ctx->closing && buf->readableBytes() && !stopped)
                 {
                     if (ctx->pending.size() >= config.maxPipelineDepth)
@@ -1416,7 +1417,10 @@ namespace bh_http
                         return fail(Status::PayloadTooLarge);
                     if (status != ParseStatus::Complete)
                         return;
-                    item.request.setRemoteIp(ctx->remoteIp.view());
+                    auto attachPeer = [&] {
+                        if (ctx->remoteIp.empty()) ctx->remoteIp = conn->peerAddr().toIp();
+                        item.request.setRemoteIp(ctx->remoteIp.view());
+                    };
 
                     if (item.isWebSocketUpgrade && item.request.method() == Method::Get)
                     {
@@ -1435,6 +1439,7 @@ namespace bh_http
                             ctx->ws = wsConn;
                             if (wsIt->second.onOpen)
                             {
+                                attachPeer();
                                 try { wsIt->second.onOpen(wsConn, item.request); }
                                 catch (...) { conn->forceClose(); return; }
                             }
@@ -1448,6 +1453,7 @@ namespace bh_http
                             return;
                         }
                     }
+                    attachPeer();
                     const bool isHead = item.request.method() == Method::Head;
                     const auto origin = ctx->allowedOriginView().empty() ? std::string_view{}
                                                                          : item.request.header("origin");

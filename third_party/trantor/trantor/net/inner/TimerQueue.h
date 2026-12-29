@@ -17,7 +17,7 @@
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/callbacks.h>
 #include "Timer.h"
-#include <queue>
+#include <vector>
 #include <memory>
 #include <atomic>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
@@ -28,23 +28,15 @@ namespace trantor
 class EventLoop;
 class Channel;
 using TimerPtr = std::shared_ptr<Timer>;
-struct TimerPtrComparer
-{
-    bool operator()(const TimerPtr &x, const TimerPtr &y) const
-    {
-        return *x > *y;
-    }
-};
-
 class TimerQueue : NonCopyable
 {
   public:
     explicit TimerQueue(EventLoop *loop);
     ~TimerQueue();
-    TimerId addTimer(const TimerCallback &cb,
+    TimerId addTimer(const PooledFunc &cb,
                      const TimePoint &when,
                      const TimeInterval &interval);
-    TimerId addTimer(TimerCallback &&cb,
+    TimerId addTimer(PooledFunc &&cb,
                      const TimePoint &when,
                      const TimeInterval &interval);
     void addTimerInLoop(const TimerPtr &timer);
@@ -62,8 +54,10 @@ class TimerQueue : NonCopyable
     std::shared_ptr<Channel> timerfdChannelPtr_;
     void handleRead();
 #endif
-    std::priority_queue<TimerPtr, std::vector<TimerPtr>, TimerPtrComparer>
-        timers_;
+    std::vector<TimerPtr> timers_;
+    void place(std::size_t index, TimerPtr value);
+    void siftUp(std::size_t index, TimerPtr value);
+    TimerPtr removeAt(std::size_t index);
 
     bool callingExpiredTimers_;
     bool insert(const TimerPtr &timePtr);
@@ -71,7 +65,7 @@ class TimerQueue : NonCopyable
     void reset(const PooledVector<TimerPtr> &expired, const TimePoint &now);
 
   private:
-    PooledHashMap<uint64_t, uint8_t> timerIdSet_{BlockMemPool::global()};
+    PooledHashMap<uint64_t, Timer*> byId_{BlockMemPool::global()};
     PooledVector<TimerPtr> expiredScratch_{BlockMemPool::global()};
 };
 }  // namespace trantor

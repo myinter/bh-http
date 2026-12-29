@@ -1,5 +1,6 @@
 #include <trantor/net/inner/TcpConnectionImpl.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/Channel.h>
 #include <trantor/net/EventLoopThread.h>
 #include <atomic>
 #include <trantor/utils/MsgBuffer.h>
@@ -22,6 +23,30 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testDuplexReadiness() {
+    trantor::EventLoop loop;
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "duplex socket pair");
+    trantor::Channel channel(&loop, pair[0]);
+    int calls = 0, ready = 0;
+    channel.setEventCallback([&] {
+        ++calls;
+        ready = channel.revents();
+        loop.quit();
+    });
+    channel.enableReading();
+    channel.enableWriting();
+    require(write(pair[1], "x", 1) == 1, "prime duplex read");
+    loop.runAfter(1.0, [&] { loop.quit(); });
+    loop.loop();
+    channel.disableAll();
+    channel.remove();
+    close(pair[0]);
+    close(pair[1]);
+    require(calls == 1 && (ready & channel.kReadEvent) && (ready & channel.kWriteEvent),
+            "simultaneous read/write readiness must dispatch once with both bits");
 }
 
 void testConcurrentQuit() {
@@ -325,6 +350,7 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    testDuplexReadiness();
     testConcurrentQuit();
     testIdleWheelBursts();
     testIdleRenewal();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bh_net/Runtime.hpp"
+#include <trantor/net/EventLoop.h>
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
@@ -183,6 +184,28 @@ class ClientOpState : public std::enable_shared_from_this<ClientOpState<T>> {
 public:
     using Result = ClientResult<T>;
 
+    // Install on the owning loop. A fast response may win before the
+    // registration task, or concurrently with runAtSteady.
+    template<class Fn>
+    void armDeadline(trantor::EventLoop* loop, double seconds, Fn cb) {
+        const auto when = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(seconds));
+        loop->runInLoop([self = this->shared_from_this(), loop, when, cb = std::move(cb)]() mutable {
+            if (self->isCompleted()) return;
+            const auto id = loop->runAtSteady(when, std::move(cb));
+            {
+                std::lock_guard lock(self->mu_);
+                if (!self->completed_) {
+                    self->deadlineLoop_ = loop;
+                    self->deadline_ = id;
+                    return;
+                }
+            }
+            loop->invalidateTimer(id);
+        });
+    }
+
     bool tryComplete(Result res) {
         std::coroutine_handle<> toResume;
         EventLoop* originLoop = nullptr;
@@ -200,6 +223,8 @@ public:
                 hasResumeContext = true;
             }
         }
+        // Once completed_ is published armDeadline cannot change these.
+        if (deadline_) deadlineLoop_->invalidateTimer(deadline_);
         if (toResume) {
             if (originLoop) {
                 originLoop->resume(Task::Handle::from_address(toResume.address()));
@@ -241,6 +266,8 @@ public:
 
 private:
     mutable std::mutex mu_;
+    trantor::EventLoop* deadlineLoop_ = nullptr;
+    trantor::TimerId deadline_ = 0;
     bool completed_ = false;
     Result result_{};
     std::coroutine_handle<> waiter_{};

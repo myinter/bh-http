@@ -142,12 +142,20 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                     self->waiters.push_back(st);
                 }
                 if (!self->sendOnLoop(data.view())) {
+                    {
+                        std::lock_guard lock(self->mu);
+                        std::erase(self->waiters, st);
+                    }
                     st->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectFailed));
                     return;
                 }
                 if (timeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(timeout).count();
-                    self->loop->runAfter(sec, [st]() {
+                    st->armDeadline(self->loop, sec, [st, weak = self->weak_from_this()]() {
+                        if (auto owner = weak.lock()) {
+                            std::lock_guard lock(owner->mu);
+                            if (!std::erase(owner->waiters, st)) return;
+                        }
                         st->tryComplete(ClientResult<PooledString>::fail(ClientError::Timeout));
                     });
                 }

@@ -23,6 +23,10 @@ struct WebSocketClientConfig {
     std::chrono::milliseconds connectTimeout{3000};
     std::size_t maxMessageBytes = 4 * 1024 * 1024;
     bool verifyTls = true;
+    // Unconsumed payloads only. Zero disables buffering, not the limit.
+    // Overflow closes the session. Drain queued messages before Overloaded.
+    std::size_t maxPendingMessages = 1024;
+    std::size_t maxPendingMessageBytes = 8 * 1024 * 1024;
 };
 
 // Coroutine-native RFC 6455 WebSocket client (ws:// and wss://) with SIMD frame masking.

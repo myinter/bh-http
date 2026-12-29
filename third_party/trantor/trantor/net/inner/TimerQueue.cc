@@ -16,6 +16,7 @@
 #include <trantor/net/EventLoop.h>
 
 #include "TimerQueue.h"
+#include <algorithm>
 #include "Channel.h"
 #ifdef __linux__
 #include <sys/timerfd.h>
@@ -91,7 +92,7 @@ void TimerQueue::handleRead()
     // safe to callback outside critical section
     for (auto const &timerPtr : expiredScratch_)
     {
-        if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
+        if (byId_.find(timerPtr->id()) != byId_.end())
         {
             timerPtr->run();
         }
@@ -119,7 +120,7 @@ void TimerQueue::processTimers()
     if (timers_.empty())
         return;
     const auto now = std::chrono::steady_clock::now();
-    if (timers_.top()->when() >= now)
+    if (timers_.front()->when() >= now)
         return;
 
     expiredScratch_.clear();
@@ -130,7 +131,7 @@ void TimerQueue::processTimers()
     // safe to callback outside critical section
     for (auto const &timerPtr : expiredScratch_)
     {
-        if (timerIdSet_.find(timerPtr->id()) != timerIdSet_.end())
+        if (byId_.find(timerPtr->id()) != byId_.end())
         {
             timerPtr->run();
         }
@@ -173,7 +174,7 @@ void TimerQueue::reset()
         timerfdChannelPtr_->enableReading();
         if (!timers_.empty())
         {
-            const auto nextExpire = timers_.top()->when();
+            const auto nextExpire = timers_.front()->when();
             resetTimerfd(timerfd_, nextExpire);
         }
     });
@@ -192,7 +193,7 @@ TimerQueue::~TimerQueue()
 #endif
 }
 
-TimerId TimerQueue::addTimer(const TimerCallback &cb,
+TimerId TimerQueue::addTimer(const PooledFunc &cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
@@ -202,7 +203,7 @@ TimerId TimerQueue::addTimer(const TimerCallback &cb,
     loop_->runInLoop([this, timerPtr]() { addTimerInLoop(timerPtr); });
     return timerPtr->id();
 }
-TimerId TimerQueue::addTimer(TimerCallback &&cb,
+TimerId TimerQueue::addTimer(PooledFunc &&cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
@@ -215,8 +216,11 @@ TimerId TimerQueue::addTimer(TimerCallback &&cb,
 void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 {
     loop_->assertInLoopThread();
-    timerIdSet_.try_emplace(timer->id(), uint8_t{1});
-    if (insert(timer))
+    byId_.try_emplace(timer->id(), timer.get());
+    bool earliest;
+    try { earliest = insert(timer); }
+    catch (...) { byId_.erase(timer->id()); throw; }
+    if (earliest)
     {
 // the earliest timer changed
 #ifdef __linux__
@@ -227,21 +231,62 @@ void TimerQueue::addTimerInLoop(const TimerPtr &timer)
 
 void TimerQueue::invalidateTimer(TimerId id)
 {
-    loop_->runInLoop([this, id]() { timerIdSet_.erase(id); });
+    loop_->runInLoop([this, id]() {
+        auto it = byId_.find(id);
+        if (it == byId_.end()) return;
+        const auto index = it->second->heapIndex_;
+        byId_.erase(it);
+        // Destroy captured objects only after restoring both indexes.
+        // An already armed timerfd may wake early, reset() rearms it.
+        if (index != Timer::detached) removeAt(index);
+    });
+}
+
+void TimerQueue::place(std::size_t index, TimerPtr value)
+{
+    value->heapIndex_ = index;
+    timers_[index] = std::move(value);
+}
+
+void TimerQueue::siftUp(std::size_t index, TimerPtr value)
+{
+    while (index) {
+        const auto parent = (index - 1) / 2;
+        if (!(*value < *timers_[parent])) break;
+        place(index, std::move(timers_[parent]));
+        index = parent;
+    }
+    place(index, std::move(value));
+}
+
+TimerPtr TimerQueue::removeAt(std::size_t index)
+{
+    auto removed = std::move(timers_[index]);
+    removed->heapIndex_ = Timer::detached;
+    auto last = std::move(timers_.back());
+    timers_.pop_back();
+    if (index == timers_.size()) return removed;
+    if (index && *last < *timers_[(index - 1) / 2]) {
+        siftUp(index, std::move(last));
+        return removed;
+    }
+    while (index < timers_.size() / 2) {
+        auto child = 2 * index + 1;
+        if (child + 1 < timers_.size() && *timers_[child + 1] < *timers_[child]) ++child;
+        if (!(*timers_[child] < *last)) break;
+        place(index, std::move(timers_[child]));
+        index = child;
+    }
+    place(index, std::move(last));
+    return removed;
 }
 
 bool TimerQueue::insert(const TimerPtr &timerPtr)
 {
     loop_->assertInLoopThread();
-    bool earliestChanged = false;
-    if (timers_.size() == 0 || *timerPtr < *timers_.top())
-    {
-        earliestChanged = true;
-    }
-    timers_.push(timerPtr);
-    // std::cout<<"after push new
-    // timer:"<<timerPtr->when().microSecondsSinceEpoch()/1000000<<std::endl;
-    return earliestChanged;
+    timers_.emplace_back();
+    siftUp(timers_.size() - 1, timerPtr);
+    return timerPtr->heapIndex_ == 0;
 }
 #ifndef __linux__
 int64_t TimerQueue::getTimeout() const
@@ -253,7 +298,7 @@ int64_t TimerQueue::getTimeout() const
     }
     else
     {
-        return howMuchTimeFromNow(timers_.top()->when());
+        return howMuchTimeFromNow(timers_.front()->when());
     }
 }
 #endif
@@ -263,10 +308,10 @@ void TimerQueue::getExpired(const TimePoint &now,
 {
     while (!timers_.empty())
     {
-        if (timers_.top()->when() < now)
+        if (timers_.front()->when() < now)
         {
-            expired.push_back(timers_.top());
-            timers_.pop();
+            expired.push_back(timers_.front());
+            removeAt(0);
         }
         else
             break;
@@ -278,8 +323,8 @@ void TimerQueue::reset(const PooledVector<TimerPtr> &expired,
     loop_->assertInLoopThread();
     for (auto const &timerPtr : expired)
     {
-        auto iter = timerIdSet_.find(timerPtr->id());
-        if (iter != timerIdSet_.end())
+        auto iter = byId_.find(timerPtr->id());
+        if (iter != byId_.end())
         {
             if (timerPtr->isRepeat())
             {
@@ -288,14 +333,14 @@ void TimerQueue::reset(const PooledVector<TimerPtr> &expired,
             }
             else
             {
-                timerIdSet_.erase(iter);
+                byId_.erase(iter);
             }
         }
     }
 #ifdef __linux__
     if (!timers_.empty())
     {
-        const auto nextExpire = timers_.top()->when();
+        const auto nextExpire = timers_.front()->when();
         resetTimerfd(timerfd_, nextExpire);
     }
 #endif

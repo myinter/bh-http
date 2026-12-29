@@ -119,7 +119,8 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     WebSocketClientConfig config;
     std::shared_ptr<trantor::TcpClient> client;
     trantor::TcpConnectionPtr conn;
-    std::atomic<bool> open{false};
+    // Zero while disconnected. Queued writes must stay with the original session.
+    std::atomic<uint64_t> openGeneration{0};
     std::atomic<bool> closed{false};
     // I/O loop only. Reject late callbacks from superseded connection attempts.
     uint64_t generation = 0;
@@ -139,21 +140,48 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     };
     uint64_t nextReceive = 0;
     std::deque<Receive> recvWaiters;
-    std::deque<WebSocketMessage> pendingMessages;
+    // Retain the decoded global-pool buffer. A trailing NUL would move
+    // power-of-two payloads into the next allocation class while queued.
+    struct BufferedMessage {
+        PooledBuffer payload;
+        bool binary;
+    };
+    std::deque<BufferedMessage> pendingMessages;
+    std::size_t pendingBytes = 0;
+    bool overloaded = false;
+
+    WebSocketMessage popMessageLocked() {
+        const auto& front = pendingMessages.front();
+        WebSocketMessage msg{PooledString(front.payload.view(), BlockMemPool::global()), front.binary};
+        pendingMessages.pop_front();
+        pendingBytes -= msg.payload.size();
+        return msg;
+    }
     std::function<void(WebSocketMessage&&)> onMessageCb;
     bool closeNotified = false;  // guarded by mu, once per connection attempt
     std::function<void()> onCloseCb;
 
     Impl(trantor::EventLoop* l, WebSocketClientConfig cfg) : loop(l), config(cfg) {}
 
-    void deliverMessage(PooledBuffer&& payload, bool binary) {
+    bool sendCopy(std::string_view payload, std::uint8_t opcode) {
+        const auto session = openGeneration.load(std::memory_order_acquire);
+        if (!session) return false;
+        PooledString copy(payload, BlockMemPool::global());
+        loop->runInLoop([self = shared_from_this(), session, data = std::move(copy), opcode]() {
+            if (self->openGeneration.load(std::memory_order_acquire) == session)
+                writeMaskedFrame(self->conn, opcode, data.view());
+        });
+        return true;
+    }
+
+    bool deliverMessage(PooledBuffer&& payload, bool binary) {
         // Existing consumers own a PooledString; materialize it only at this boundary.
-        WebSocketMessage msg{PooledString(payload.view(), BlockMemPool::global()), binary};
+        bool overflow = false;
         std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> waiter;
         std::function<void(WebSocketMessage&&)> cb;
         {
             std::lock_guard<std::mutex> lock(mu);
-            if (closed.load(std::memory_order_acquire)) return;
+            if (closed.load(std::memory_order_acquire) || overloaded) return false;
             if (!recvWaiters.empty()) {
                 waiter = std::move(recvWaiters.front().state);
                 recvWaiters.pop_front();
@@ -162,15 +190,29 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
                 if (onMessageCb) {
                     cb = onMessageCb;
                 } else {
-                    pendingMessages.push_back(std::move(msg));
+                    if (pendingMessages.size() < config.maxPendingMessages &&
+                        payload.size() <= config.maxPendingMessageBytes - pendingBytes) {
+                        const auto bytes = payload.size();
+                        pendingMessages.push_back({std::move(payload), binary});
+                        pendingBytes += bytes;
+                        return true;
+                    }
+                    overloaded = overflow = true;
+                    openGeneration.store(0, std::memory_order_release);
                 }
             }
         }
+        if (overflow) {
+            if (conn) conn->forceClose();
+            return false;
+        }
+        WebSocketMessage msg{PooledString(payload.view(), BlockMemPool::global()), binary};
         if (waiter) {
             waiter->tryComplete(bh_net::ClientResult<WebSocketMessage>::ok(std::move(msg)));
         } else if (cb) {
             cb(std::move(msg));
         }
+        return true;
     }
 
     void failAll(bh_net::ClientError err) {
@@ -181,7 +223,10 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
             std::lock_guard<std::mutex> lock(mu);
             cState = std::exchange(connectState, nullptr);
             rWaiters.swap(recvWaiters);
-            if (closed.load(std::memory_order_acquire)) pendingMessages.clear();
+            if (closed.load(std::memory_order_acquire)) {
+                pendingMessages.clear();
+                pendingBytes = 0;
+            }
             if (!std::exchange(closeNotified, true)) closeCb = onCloseCb;
         }
         if (cState) cState->tryComplete(bh_net::ClientResult<void>::fail(err));
@@ -230,7 +275,9 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
                 }
                 offset += 8;
             }
-            if (payloadLen > config.maxMessageBytes) {
+            if (payloadLen > config.maxMessageBytes ||
+                (opcode == 0 && fragmented && payloadLen > config.maxMessageBytes - fragmentBuf.size()) ||
+                (opcode >= 8 && (!fin || payloadLen > 125))) {
                 if (conn) conn->forceClose();
                 return;
             }
@@ -240,7 +287,7 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
                 std::memcpy(maskKey, data + offset, 4);
                 offset += 4;
             }
-            if (buf.readableBytes() < offset + payloadLen) return;
+            if (payloadLen > buf.readableBytes() - offset) return;
 
             PooledBuffer payload(BlockMemPool::global());
             payload.resizeForOverwrite(static_cast<std::size_t>(payloadLen));
@@ -279,23 +326,19 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
             }
             if (opcode == 0x1 || opcode == 0x2) {
                 if (fin) {
-                    deliverMessage(std::move(payload), opcode == 0x2);
+                    if (!deliverMessage(std::move(payload), opcode == 0x2)) return;
                 } else {
                     fragmented = true;
                     fragmentedBinary = (opcode == 0x2);
                     fragmentBuf = std::move(payload);
                 }
             } else if (opcode == 0x0 && fragmented) {
-                if (fragmentBuf.size() + payload.size() > config.maxMessageBytes) {
-                    if (conn) conn->forceClose();
-                    return;
-                }
                 fragmentBuf.append(payload.view());
                 if (fin) {
                     fragmented = false;
                     PooledBuffer complete = std::move(fragmentBuf);
                     fragmentBuf.clear();
-                    deliverMessage(std::move(complete), fragmentedBinary);
+                    if (!deliverMessage(std::move(complete), fragmentedBinary)) return;
                 }
             }
         }
@@ -326,10 +369,12 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                     std::lock_guard<std::mutex> lock(self->mu);
                     if (self->closed.load(std::memory_order_acquire))
                         error = bh_net::ClientError::Cancelled;
-                    else if (self->connectState || self->open.load(std::memory_order_acquire))
+                    else if (self->connectState || self->openGeneration.load(std::memory_order_acquire))
                         error = bh_net::ClientError::Overloaded;
                     else {
                         self->pendingMessages.clear();  // Never deliver an earlier session's frames.
+                        self->pendingBytes = 0;
+                        self->overloaded = false;
                         self->closeNotified = false;
                         self->connectState = st;
                     }
@@ -364,14 +409,14 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                                           "Sec-WebSocket-Version: 13\r\n\r\n";
                         c->send(req);
                     } else {
-                        s->open.store(false, std::memory_order_release);
+                        s->openGeneration.store(0, std::memory_order_release);
                         s->conn.reset();
                         s->failAll(bh_net::ClientError::ConnectionClosed);
                     }
                 });
                 self->client->setConnectionErrorCallback([weak, attempt]() {
                     if (auto s = weak.lock(); s && s->generation == attempt && !s->closed.load()) {
-                        s->open.store(false, std::memory_order_release);
+                        s->openGeneration.store(0, std::memory_order_release);
                         s->failAll(bh_net::ClientError::ConnectFailed);
                     }
                 });
@@ -394,7 +439,7 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                         {
                             std::lock_guard<std::mutex> lock(s->mu);
                             if (s->closed.load() || !s->connectState) return;
-                            s->open.store(true, std::memory_order_release);
+                            s->openGeneration.store(attempt, std::memory_order_release);
                             cState = std::exchange(s->connectState, nullptr);
                         }
                         if (cState) cState->tryComplete(bh_net::ClientResult<void>::ok());
@@ -406,7 +451,7 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                 self->client->connect();
                 if (effectiveTimeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(effectiveTimeout).count();
-                    self->loop->runAfter(sec, [weak, attempt]() {
+                    st->armDeadline(self->loop, sec, [weak, attempt]() {
                         auto s = weak.lock();
                         if (!s || s->generation != attempt) return;
                         std::shared_ptr<bh_net::ClientOpState<void>> pending;
@@ -426,33 +471,23 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
 }
 
 bool WebSocketClient::send(std::string_view payload, bool binary) {
-    if (!impl_->open.load(std::memory_order_acquire)) return false;
-    PooledString copy(payload, BlockMemPool::global());
-    auto self = impl_;
-    self->loop->runInLoop([self, data = std::move(copy), binary]() {
-        writeMaskedFrame(self->conn, binary ? 0x2 : 0x1, data.view());
-    });
-    return true;
+    return impl_->sendCopy(payload, binary ? 0x2 : 0x1);
 }
 
 bool WebSocketClient::send(std::shared_ptr<const PooledString> payload, bool binary) {
-    if (!payload || !impl_->open.load(std::memory_order_acquire)) return false;
+    if (!payload) return false;
     if (&payload->memoryPool() != &BlockMemPool::global()) return send(payload->view(), binary);
-    auto self = impl_;
-    self->loop->runInLoop([self, payload = std::move(payload), binary]() {
-        writeMaskedFrame(self->conn, binary ? 0x2 : 0x1, payload->view());
+    const auto session = impl_->openGeneration.load(std::memory_order_acquire);
+    if (!session) return false;
+    impl_->loop->runInLoop([self = impl_, session, payload = std::move(payload), binary]() {
+        if (self->openGeneration.load(std::memory_order_acquire) == session)
+            writeMaskedFrame(self->conn, binary ? 0x2 : 0x1, payload->view());
     });
     return true;
 }
 
 bool WebSocketClient::sendPing(std::string_view payload) {
-    if (!impl_->open.load(std::memory_order_acquire)) return false;
-    PooledString copy(payload, BlockMemPool::global());
-    auto self = impl_;
-    self->loop->runInLoop([self, data = std::move(copy)]() {
-        writeMaskedFrame(self->conn, 0x9, data.view());
-    });
-    return true;
+    return payload.size() <= 125 && impl_->sendCopy(payload, 0x9);
 }
 
 bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::milliseconds timeout) {
@@ -460,8 +495,7 @@ bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::mil
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         if (!impl_->pendingMessages.empty()) {
-            auto msg = std::move(impl_->pendingMessages.front());
-            impl_->pendingMessages.pop_front();
+            auto msg = impl_->popMessageLocked();
             state->tryComplete(bh_net::ClientResult<WebSocketMessage>::ok(std::move(msg)));
             return bh_net::ClientAwaitable<WebSocketMessage>(std::move(state));
         }
@@ -473,14 +507,13 @@ bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::mil
             {
                 std::lock_guard<std::mutex> lock(self->mu);
                 if (!self->pendingMessages.empty()) {
-                    auto msg = std::move(self->pendingMessages.front());
-                    self->pendingMessages.pop_front();
+                    auto msg = self->popMessageLocked();
                     st->tryComplete(bh_net::ClientResult<WebSocketMessage>::ok(std::move(msg)));
                     return;
                 }
-                if (!self->open.load(std::memory_order_acquire)) {
+                if (!self->openGeneration.load(std::memory_order_acquire)) {
                     st->tryComplete(
-                        bh_net::ClientResult<WebSocketMessage>::fail(bh_net::ClientError::ConnectionClosed));
+                        bh_net::ClientResult<WebSocketMessage>::fail(self->overloaded ? bh_net::ClientError::Overloaded : bh_net::ClientError::ConnectionClosed));
                     return;
                 }
                 id = ++self->nextReceive;
@@ -489,7 +522,7 @@ bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::mil
             if (timeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(timeout).count();
                 try {
-                    self->loop->runAfter(sec, [weak = self->weak_from_this(), id]() {
+                    st->armDeadline(self->loop, sec, [weak = self->weak_from_this(), id]() {
                         if (auto owner = weak.lock()) owner->expireReceive(id, bh_net::ClientError::Timeout);
                     });
                 } catch (...) {
@@ -510,14 +543,14 @@ void WebSocketClient::onClose(std::function<void()> cb) {
 }
 
 bool WebSocketClient::isOpen() const noexcept {
-    return impl_->open.load(std::memory_order_acquire);
+    return impl_->openGeneration.load(std::memory_order_acquire);
 }
 
 void WebSocketClient::close() {
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-        impl_->open.store(false, std::memory_order_release);
+        impl_->openGeneration.store(0, std::memory_order_release);
     }
     impl_->failAll(bh_net::ClientError::ConnectionClosed);
     auto self = impl_;
