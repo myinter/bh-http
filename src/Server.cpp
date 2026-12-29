@@ -18,6 +18,7 @@
 #include "bh_http/HttpParser.hpp"
 #include "bh_net/ClientTypes.hpp"
 #include "SimdScan.hpp"
+#include "Scratch.hpp"
 #include <fstream>
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
@@ -219,9 +220,11 @@ namespace bh_http
             // unsent tail. Keep large bodies on shared nodes.
             if (body.size() <= 16384 - used)
             {
+                BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::ownedPrependAttempts;)
                 const auto wire = res.prefixHeader({out.data(), used});
                 if (!wire.empty())
                 {
+                    BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::ownedPrependHits;)
                     conn->send(wire.data(), wire.size());
                     if (!keepAlive) conn->shutdown();
                     return true;
@@ -247,16 +250,18 @@ namespace bh_http
                     return true;
                 }
 #endif
+                BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::prependAttempts;)
                 const auto prefixed = detail::BodyReuse::prepend(res.bodyOwner(), body, {out.data(), used});
                 if (!prefixed.empty())
                 {
-                    BH_TLS_TRACE(++trantor::tls_diag::prepend;)
+                    BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::prepend;)
                     conn->send(prefixed.data(), prefixed.size());
                     if (!keepAlive) conn->shutdown();
                     return true;
                 }
-                thread_local std::array<char, 16384> record;
-                BH_TLS_TRACE(++trantor::tls_diag::copies;)
+                auto recordLease = ThreadScratch<detail::HttpWriteScratch>::acquire();
+                auto& record = recordLease->tlsRecord;
+                BH_TLS_TRACE(if (conn->isSSLConnection()) { ++trantor::tls_diag::copies; trantor::tls_diag::copyBytes += used + body.size(); })
                 std::memcpy(record.data(), out.data(), used);
                 std::memcpy(record.data() + used, body.data(), body.size());
                 conn->send(record.data(), used + body.size());
@@ -747,40 +752,10 @@ namespace bh_http
 
         // All parameters are taken by value so C++20 stores them inside the coroutine frame
         // rather than dangling on a temporary lambda closure.
-        bh_net::Task runWorkerRequest(bh_net::BlockingPool &blocking, HttpStreamPtr stream, Request request, RouteRef matched,
-                                      std::size_t maxQueuedResponseBytes, std::size_t maxQuicMemoryBytes)
+        bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteRef matched)
         {
             RequestRecycler recycler{request};
             auto res = executeRouteRef(matched, request);
-            const std::size_t maxFileBudget = stream->protocol() == HttpProtocol::Http3
-                                                  ? std::min(maxQueuedResponseBytes, maxQuicMemoryBytes)
-                                                  : maxQueuedResponseBytes;
-            if (!res.filePath().empty() && res.fileSize() > 0 &&
-                res.fileSize() <= maxFileBudget &&
-                stream->protocol() != HttpProtocol::Http1)
-            {
-                PooledString path(res.filePath(), BlockMemPool::global());
-                const auto offset = res.fileOffset();
-                const auto size = res.fileSize();
-                auto loaded = co_await bh_net::offload(blocking, [path = std::move(path), offset, size]() -> PooledString
-                                                       {
-            std::ifstream file(path.c_str(), std::ios::binary);
-            if (!file) return PooledString(BlockMemPool::global());
-            file.seekg(static_cast<std::streamoff>(offset));
-            PooledString content(BlockMemPool::global());
-            content.resize(size);
-            if (!file.read(content.data(), static_cast<std::streamsize>(size))) {
-                content.clear();
-            }
-            return content; });
-                if (!loaded || loaded.value.size() != size)
-                {
-                    stream->sendResponse(Response::text(Status::InternalServerError, "Failed to read file"));
-                    co_return;
-                }
-                res.sendFile({}, 0, 0);
-                res.setPooledBody(std::move(loaded.value));
-            }
             stream->sendResponse(std::move(res));
             co_return;
         }
@@ -799,9 +774,8 @@ namespace bh_http
 
         // Protocol adapters deliver a normalized Request and their own stream.
         // Scheduling and application routing never depend on TCP or H1 ordering.
-        void dispatchRequest(const Router &router, bh_net::CoroutinePool &pool, bh_net::BlockingPool &blocking,
-                             std::string_view allowedOrigin, std::size_t maxQueuedResponseBytes,
-                             std::size_t maxQuicMemoryBytes,
+        void dispatchRequest(const Router &router, bh_net::CoroutinePool &pool,
+                             std::string_view allowedOrigin,
                              Request &&request, HttpStreamPtr stream, const RouteRef *resolved = nullptr)
         {
             RequestRecycler recycler{request};
@@ -860,8 +834,7 @@ namespace bh_http
             // it (six pointers/flags) avoids per-request std::function/vector copies.
             if (stream->protocol() == HttpProtocol::Http1)
                 return runHttp1Worker(stream, std::move(request), matched);
-            return runWorkerRequest(blocking, stream, std::move(request), matched,
-                                    maxQueuedResponseBytes, maxQuicMemoryBytes); }))
+            return runWorkerRequest(stream, std::move(request), matched); }))
                 {
                     recycler.active = true;
                     stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
@@ -1327,9 +1300,8 @@ namespace bh_http
                     stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                     return;
                 }
-                dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker), *blockingPool,
-                                owner->config_.allowedOrigin, owner->config_.maxQueuedResponseBytes,
-                                owner->config_.maxQuicMemoryBytes, std::move(req), std::move(stream));
+                dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
+                                owner->config_.allowedOrigin, std::move(req), std::move(stream));
             };
         }
 
@@ -1364,7 +1336,7 @@ namespace bh_http
 #ifdef BH_HTTP_ENABLE_H2
                     if (conn->applicationProtocol() == "h2")
                     {
-                        ctx->h2 = Http2Session::create(conn, config, dispatch);
+                        ctx->h2 = Http2Session::create(conn, config, dispatch, *blockingPool);
                         if (!ctx->h2)
                             return conn->forceClose();
                         ctx->h2->flush();
@@ -1514,9 +1486,8 @@ namespace bh_http
                         if (stopped)
                             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                         else
-                            dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker), *blockingPool,
-                                config.allowedOrigin, config.maxQueuedResponseBytes, config.maxQuicMemoryBytes,
-                                std::move(item.request), std::move(stream), &matched);
+                            dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
+                                config.allowedOrigin, std::move(item.request), std::move(stream), &matched);
                         continue;
                     }
                     auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
@@ -2107,13 +2078,17 @@ namespace bh_http
         if (impl_->stopped || impl_->started.exchange(true))
             return;
 
+#ifndef __APPLE__
+        if (config_.fileReadNoCache)
+            throw std::invalid_argument("fileReadNoCache requires macOS F_NOCACHE");
+#endif
         prepareRuntime();
 #ifdef BH_HTTP_ENABLE_H3
         if (config_.enableHttp3)
         {
             auto dispatch = impl_->makeDispatch();
             onLoop(impl_->mainLoop, [&]
-                   { impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch, impl_->quicResources); });
+                   { impl_->h3 = Http3Server::start(impl_->mainLoop, config_, dispatch, impl_->quicResources, *impl_->blockingPool); });
         }
 #endif
         HttpListenerConfig defaultListener;

@@ -1,13 +1,17 @@
 #include "bh_http/WebSocketClient.hpp"
 #include "SimdScan.hpp"
+#include "Scratch.hpp"
 #include "bh_http/WebSocketUtf8.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
 
 #include <openssl/rand.h>
 #include <trantor/net/TcpClient.h>
 #include <trantor/net/TcpConnection.h>
 #include <trantor/utils/MsgBuffer.h>
 
+#include <array>
 #include <atomic>
+#include <limits>
 #include <charconv>
 #include <cstring>
 #include <deque>
@@ -82,14 +86,30 @@ void writeMaskedFrame(trantor::TcpConnectionPtr& conn, std::uint8_t opcode, std:
     std::memcpy(header + headerLen, mask, 4);
     headerLen += 4;
 
-    PooledString frame(BlockMemPool::threadLocal());
-    frame.resize(headerLen + len);
-    std::memcpy(frame.data(), header, headerLen);
+    if (len > std::numeric_limits<std::size_t>::max() - headerLen) return;
+    const auto frameSize = headerLen + len;
+    if (frameSize <= 256) {
+        std::array<std::byte, 256> small;
+        std::memcpy(small.data(), header, headerLen);
+        if (len > 0) {
+            simd::xorMask4(reinterpret_cast<char*>(small.data() + headerLen),
+                           reinterpret_cast<const unsigned char*>(payload.data()), len, mask);
+        }
+        conn->send(small.data(), frameSize);
+        return;
+    }
+    // 同线程多次发送复用已扩容的编码缓冲区；RAII 租约支持 send 回调重入。
+    auto lease = ThreadScratch<detail::WebSocketClientScratch>::acquire();
+    auto& frame = lease->frame;
+    frame.clear();
+    frame.resizeForOverwrite(frameSize);
+    auto* bytes = frame.data();
+    std::memcpy(bytes, header, headerLen);
     if (len > 0) {
-        simd::xorMask4(frame.data() + headerLen,
+        simd::xorMask4(reinterpret_cast<char*>(bytes + headerLen),
                        reinterpret_cast<const unsigned char*>(payload.data()), len, mask);
     }
-    conn->send(frame.data(), frame.size());
+    conn->send(bytes, frameSize);
 }
 
 }  // namespace
@@ -107,7 +127,7 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     bool invalidText = false;
     bool fragmented = false;
     bool fragmentedBinary = false;
-    PooledString fragmentBuf{BlockMemPool::global()};
+    PooledBuffer fragmentBuf{BlockMemPool::global()};
 
     std::mutex mu;
     std::shared_ptr<bh_net::ClientOpState<void>> connectState;
@@ -118,8 +138,9 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 
     Impl(trantor::EventLoop* l, WebSocketClientConfig cfg) : loop(l), config(cfg) {}
 
-    void deliverMessage(PooledString&& payload, bool binary) {
-        WebSocketMessage msg{std::move(payload), binary};
+    void deliverMessage(PooledBuffer&& payload, bool binary) {
+        // Existing consumers own a PooledString; materialize it only at this boundary.
+        WebSocketMessage msg{PooledString(payload.view(), BlockMemPool::global()), binary};
         std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> waiter;
         std::function<void(WebSocketMessage&&)> cb;
         {
@@ -200,11 +221,11 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
             }
             if (buf.readableBytes() < offset + payloadLen) return;
 
-            PooledString payload(BlockMemPool::global());
-            payload.resize(static_cast<std::size_t>(payloadLen));
+            PooledBuffer payload(BlockMemPool::global());
+            payload.resizeForOverwrite(static_cast<std::size_t>(payloadLen));
             if (payloadLen > 0) {
                 if (masked) {
-                    simd::xorMask4(payload.data(), data + offset, static_cast<std::size_t>(payloadLen), maskKey);
+                    simd::xorMask4(reinterpret_cast<char*>(payload.data()), data + offset, static_cast<std::size_t>(payloadLen), maskKey);
                 } else {
                     std::memcpy(payload.data(), data + offset, static_cast<std::size_t>(payloadLen));
                 }
@@ -251,7 +272,7 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
                 fragmentBuf.append(payload.view());
                 if (fin) {
                     fragmented = false;
-                    PooledString complete = std::move(fragmentBuf);
+                    PooledBuffer complete = std::move(fragmentBuf);
                     fragmentBuf.clear();
                     deliverMessage(std::move(complete), fragmentedBinary);
                 }

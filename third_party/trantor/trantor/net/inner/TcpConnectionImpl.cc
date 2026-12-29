@@ -18,6 +18,7 @@
 #endif
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "TcpConnectionImpl.h"
+#include "TlsDiagnostics.h"
 #include "Socket.h"
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
@@ -658,6 +659,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     }
     if (length > 0 && status_ == ConnStatus::Connected)
     {
+        BH_TLS_TRACE(if (tlsProviderPtr_) tls_diag::queuedBytes += length;)
         if (writeBufferList_.empty() || !writeBufferList_.back()->canAppend())
         {
             writeBufferList_.push_back(BufferNode::newMemBufferNode());
@@ -889,6 +891,7 @@ void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
         if (!ioChannelPtr_->isWriting())
             ioChannelPtr_->enableWriting();
         const auto remaining = node->remainingBytes();
+        BH_TLS_TRACE(if (tlsProviderPtr_) tls_diag::queuedBytes += static_cast<size_t>(remaining);)
         if (isTrackedPendingNode(node))
             pendingWriteBytes_.fetch_add(static_cast<std::size_t>(remaining),
                                          std::memory_order_relaxed);
@@ -1113,6 +1116,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
                 // Scratch belongs to this I/O thread. No MsgBuffer growth or
                 // retrieveAll shrink cycle, even for repeated 10 KiB frames.
                 thread_local std::array<char, recordSize> tlsGather;
+                BH_TLS_TRACE(++tls_diag::gatherCopies; tls_diag::gatherBytes += len + next.size();)
                 std::memcpy(tlsGather.data(), data, len);
                 std::memcpy(tlsGather.data() + len, next.data(), next.size());
                 const size_t combined = len + next.size();
@@ -1130,6 +1134,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
             nodePtr->retrieve(nWritten);
             if (static_cast<std::size_t>(nWritten) < len)
             {
+                BH_TLS_TRACE(if (tlsProviderPtr_) tls_diag::blockedBytes += len - static_cast<std::size_t>(nWritten);)
                 break;
             }
             continue;

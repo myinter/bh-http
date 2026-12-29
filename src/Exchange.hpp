@@ -1,6 +1,7 @@
 #pragma once
 #include "bh_http/HttpParser.hpp"
 #include "bh_http/Server.hpp"
+#include "Scratch.hpp"
 #include <charconv>
 #include <fstream>
 
@@ -13,6 +14,8 @@ inline std::string altSvc(const ServerConfig& cfg) {
 // HTTP/2 and HTTP/3 share HTTP semantics with pooled containers. Codecs own the wire
 // format, transport flow control, and stream lifecycle.
 // HTTP/2 与 HTTP/3 共享基于池化容器的 HTTP 语义结构；编解码层各自负责帧格式、流控与流生命周期。
+using ResponseFields = PooledVector<std::pair<PooledString, PooledString>>;
+
 struct Exchange {
     PooledString method{BlockMemPool::global()};
     PooledString target{BlockMemPool::global()};
@@ -38,7 +41,9 @@ struct Exchange {
         if (scheme.view() != "https" || target.empty() || target.view().front() != '/') return false;
         request = makeRequest(method.view(), target.view());
         if (forceHeaderMap) request.forceHeaderMapMode();
-        PooledString cookies(BlockMemPool::threadLocal());
+        auto cookieLease = ThreadScratch<HttpParserScratch>::acquire();
+        auto& cookies = cookieLease->cookieJoin;
+        cookies.clear();
         for (const auto& [key, val] : headers) {
             const auto kv = key.view();
             const auto vv = val.view();
@@ -70,9 +75,9 @@ struct Exchange {
         return true;
     }
 
-    auto responseHeaders(std::string_view allowedOrigin) const {
+    void responseHeaders(std::string_view allowedOrigin, ResponseFields& fields) const {
         const auto& r = response;
-        PooledVector<std::pair<PooledString, PooledString>> fields(BlockMemPool::threadLocal());
+        fields.clear();
         auto add = [&](std::string_view key, std::string_view value) {
             fields.emplace_back(PooledString(key, BlockMemPool::threadLocal()),
                                 PooledString(value, BlockMemPool::threadLocal()));
@@ -85,7 +90,7 @@ struct Exchange {
         add(":status", intStr(static_cast<int>(r.status())));
         add("content-type", r.contentType());
         if (r.status() != Status::NoContent && r.status() != Status::NotModified)
-            add("content-length", intStr(r.body().size()));
+            add("content-length", intStr(r.fileSize() ? r.fileSize() : r.body().size()));
         if (!r.cacheControl().empty()) add("cache-control", r.cacheControl());
         if (!r.setCookieHeader().empty()) add("set-cookie", r.setCookieHeader());
         if (!allowedOrigin.empty() && origin.view() == allowedOrigin) {
@@ -105,21 +110,8 @@ struct Exchange {
                 kv == "content-length" || kv == "te") continue;
             fields.emplace_back(std::move(k), PooledString(val.view(), BlockMemPool::threadLocal()));
         }
-        return fields;
     }
 
-    void prepareResponse(Response&& value) {
-        const auto bytes = value.fileSize();
-        if (value.fileSize()) {
-            PooledString filePath(value.filePath(), BlockMemPool::threadLocal());
-            std::ifstream file(filePath.c_str(), std::ios::binary);
-            PooledString content(BlockMemPool::global());
-            content.resize(bytes);
-            if (!file.seekg(value.fileOffset()) || !file.read(content.data(), static_cast<std::streamsize>(bytes)))
-                value = Response::text(Status::InternalServerError, "Media read failed");
-            else value.setPooledBody(std::move(content));
-        }
-        response = std::move(value);
-    }
+
 };
 } // namespace bh_http::detail

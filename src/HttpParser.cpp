@@ -1,6 +1,7 @@
 #include "bh_http/HttpParser.hpp"
 #include "SimdScan.hpp"
 #include "BodyReuse.hpp"
+#include "Scratch.hpp"
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
@@ -34,11 +35,10 @@ std::string_view trimSpaces(std::string_view s) noexcept {
     return s;
 }
 
-PooledString toLowerAscii(std::string_view s) {
-    PooledString out(BlockMemPool::threadLocal());
-    out.resize(s.size());
+std::string_view toLowerAsciiInto(std::string_view s, PooledString& out) {
+    out.resizeForOverwrite(s.size());
     simd::toLowerAscii(out.data(), s.data(), s.size());
-    return out;
+    return out.view();
 }
 
 bool containsIgnoreCase(std::string_view haystack, std::string_view needle) noexcept {
@@ -67,8 +67,8 @@ int hexVal(char c) noexcept {
     return -1;
 }
 
-PooledString urlDecode(std::string_view s) {
-    PooledString out(BlockMemPool::threadLocal());
+std::string_view urlDecodeInto(std::string_view s, PooledString& out) {
+    out.clear();
     out.reserve(s.size());
     for (std::size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '+') {
@@ -86,7 +86,7 @@ PooledString urlDecode(std::string_view s) {
             out.push_back(s[i]);
         }
     }
-    return out;
+    return out.view();
 }
 
 bool hasCtlInLine(std::string_view line) noexcept {
@@ -104,15 +104,14 @@ bool needsUrlDecode(std::string_view raw) noexcept {
 }
 
 void parseQueryString(Request& req, std::string_view query) {
-    std::optional<PooledString> keyBuf;
-    std::optional<PooledString> valBuf;
-    auto decodeIfNeeded = [](std::string_view raw, std::optional<PooledString>& scratch) -> std::string_view {
+    const bool anyDecode = query.find_first_of("%+") != std::string_view::npos;
+    std::optional<ThreadScratch<detail::HttpParserScratch>::Lease> lease;
+    if (anyDecode) lease.emplace(ThreadScratch<detail::HttpParserScratch>::acquire());
+    auto decodeIfNeeded = [&](std::string_view raw, PooledString& buf) -> std::string_view {
         if (!needsUrlDecode(raw)) {
             return raw;
         }
-        if (!scratch) scratch.emplace(BlockMemPool::threadLocal());
-        *scratch = urlDecode(raw);
-        return scratch->view();
+        return urlDecodeInto(raw, buf);
     };
     std::size_t pos = 0;
     while (pos < query.size()) {
@@ -123,10 +122,14 @@ void parseQueryString(Request& req, std::string_view query) {
         if (!pair.empty()) {
             const std::size_t eq = pair.find('=');
             if (eq == std::string_view::npos) {
-                req.setQueryParam(decodeIfNeeded(pair, keyBuf), "");
+                const auto key = anyDecode ? decodeIfNeeded(pair, lease->get().queryKey) : pair;
+                req.setQueryParam(key, "");
             } else {
-                req.setQueryParam(decodeIfNeeded(pair.substr(0, eq), keyBuf),
-                                  decodeIfNeeded(pair.substr(eq + 1), valBuf));
+                const auto rawKey = pair.substr(0, eq);
+                const auto rawValue = pair.substr(eq + 1);
+                const auto key = anyDecode ? decodeIfNeeded(rawKey, lease->get().queryKey) : rawKey;
+                const auto value = anyDecode ? decodeIfNeeded(rawValue, lease->get().queryValue) : rawValue;
+                req.setQueryParam(key, value);
             }
         }
         if (amp == std::string_view::npos) break;
@@ -148,6 +151,7 @@ void HttpParser::resetState() noexcept {
     headerBytes_ = 0;
     contentLength_ = 0;
     chunkRemaining_ = 0;
+    bodyConsumed_ = 0;
     hasContentLength_ = false;
     hasTransferEncoding_ = false;
     chunked_ = false;
@@ -245,7 +249,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             const std::size_t colon = static_cast<std::size_t>(colonPtr - line.data());
             const std::string_view rawName = line.substr(0, colon);
             char lowerStack[64];
-            std::optional<PooledString> lowerHeap;
+            std::optional<ThreadScratch<detail::HttpParserScratch>::Lease> lowerLease;
             std::string_view name;
             if (rawName.size() <= sizeof(lowerStack)) {
                 const char* src = rawName.data();
@@ -263,8 +267,8 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 if (hasCtlInLine(rawName) || rawName.find_first_of(" \t") != std::string_view::npos) {
                     return ParseStatus::BadRequest;
                 }
-                lowerHeap.emplace(toLowerAscii(rawName));
-                name = lowerHeap->view();
+                lowerLease.emplace(ThreadScratch<detail::HttpParserScratch>::acquire());
+                name = toLowerAsciiInto(rawName, lowerLease->get().lowerHeader);
             }
             const std::string_view value = trimSpaces(line.substr(colon + 1));
             if (hasCtlInLine(value)) return ParseStatus::BadRequest;
@@ -272,7 +276,10 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (first == 'c' && name == "cookie") {
                 const auto existing = current_.header("cookie");
                 if (!existing.empty()) {
-                    PooledString joined(existing, BlockMemPool::threadLocal());
+                    auto lease = ThreadScratch<detail::HttpParserScratch>::acquire();
+                    auto& joined = lease->cookieJoin;
+                    joined.clear();
+                    joined.append(existing);
                     joined.append("; ");
                     joined.append(value);
                     current_.setHeader(name, joined.view());
@@ -316,6 +323,15 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
         }
 
         if (state_ == State::ExpectBody) {
+            if (bodyConsumer_) {
+                const auto n = std::min(buffer.readableBytes(), contentLength_ - bodyConsumed_);
+                if (!n) return ParseStatus::NeedMore;
+                if (!bodyConsumer_(current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                buffer.retrieve(n);
+                bodyConsumed_ += n;
+                if (bodyConsumed_ == contentLength_) return finish(out);
+                continue;
+            }
             if (buffer.readableBytes() < contentLength_) {
                 // A fragmented body has already started. Bound speculative
                 // growth to one pool block and avoid reserving on headers alone.
@@ -354,7 +370,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                 }
                 current_.borrowBody(bodyView, std::move(owner));
             } else {
-                current_.mutableBody() = std::string_view(buffer.peek(), contentLength_);
+                current_.appendBody(std::string_view(buffer.peek(), contentLength_));
                 buffer.retrieve(contentLength_);
             }
             return finish(out);
@@ -383,7 +399,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (chunkLen == 0) {
                 state_ = State::ExpectTrailer;
             } else {
-                if (chunkLen > maxBodyBytes_ - current_.mutableBody().size()) {
+                if (chunkLen > maxBodyBytes_ - (bodyConsumer_ ? bodyConsumed_ : current_.body().size())) {
                     return ParseStatus::PayloadTooLarge;
                 }
                 chunkRemaining_ = chunkLen;
@@ -393,13 +409,17 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
         }
 
         if (state_ == State::ExpectChunkData) {
-            if (buffer.readableBytes() < chunkRemaining_) {
-                return ParseStatus::NeedMore;
+            const auto n = std::min(buffer.readableBytes(), chunkRemaining_);
+            if (n == 0) return ParseStatus::NeedMore;
+            if (bodyConsumer_) {
+                if (!bodyConsumer_(current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                bodyConsumed_ += n;
+            } else {
+                current_.appendBody(std::string_view(buffer.peek(), n));
             }
-            current_.mutableBody().append(std::string_view(buffer.peek(), chunkRemaining_));
-            buffer.retrieve(chunkRemaining_);
-            chunkRemaining_ = 0;
-            state_ = State::ExpectChunkCrlf;
+            buffer.retrieve(n);
+            chunkRemaining_ -= n;
+            if (chunkRemaining_ == 0) state_ = State::ExpectChunkCrlf;
             continue;
         }
 
@@ -441,8 +461,8 @@ ParseStatus HttpParser::parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequ
             out.push_back(std::move(item));
             continue;
         }
-        if (status == ParseStatus::NeedMore) {
-            return out.empty() ? ParseStatus::NeedMore : ParseStatus::Complete;
+        if (status == ParseStatus::NeedMore || status == ParseStatus::BodyBlocked) {
+            return out.empty() ? status : ParseStatus::Complete;
         }
         return status;
     }

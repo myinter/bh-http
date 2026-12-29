@@ -1,5 +1,7 @@
 #include "Http3Server.hpp"
 #include "Exchange.hpp"
+#include "FileRead.hpp"
+#include "bh_net/ClientTypes.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
@@ -13,12 +15,29 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 #include <unordered_map>
 #include <atomic>
+#include <bit>
 
 namespace bh_http {
 namespace {
+struct Http3Scratch {
+    detail::ResponseFields fields{BlockMemPool::threadLocal()};
+    PooledVector<nghttp3_nv> headers{BlockMemPool::threadLocal()};
+
+    void clear() noexcept {
+        fields.clear();
+        headers.clear();
+    }
+    void trim() noexcept {
+        fields.clear();
+        headers.clear();
+        if (fields.capacity() > 256) fields.shrink_to_fit();
+        if (headers.capacity() > 256) headers.shrink_to_fit();
+    }
+};
 constexpr size_t cidSize = 16;
 using detail::QuicResources;
 constexpr size_t maxHeaders = 64 * 1024;
@@ -39,6 +58,7 @@ struct Listener final : Http3Server {
     trantor::EventLoop* loop;
     const ServerConfig& cfg;
     Dispatch dispatch;
+    bh_net::BlockingPool& blocking;
     std::shared_ptr<QuicResources> resources;
     ngtcp2_mem transportMem{resources.get(), QuicResources::allocate, QuicResources::freeBlock,
                            QuicResources::zeroed, QuicResources::resize};
@@ -53,7 +73,7 @@ struct Listener final : Http3Server {
     bh_net::UdpEndpoint socket;
 
     Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn,
-             std::shared_ptr<QuicResources> limits);
+             std::shared_ptr<QuicResources> limits, bh_net::BlockingPool& pool);
     ~Listener() override;
     void receive(const bh_net::UdpPeer& peer, std::string_view packet);
     void drain() override;
@@ -62,10 +82,13 @@ struct Listener final : Http3Server {
 
 struct Budget {
     std::atomic<size_t> input, output;
+    const size_t maxFileChunk;
+    const bool fileReadNoCache;
     std::shared_ptr<QuicResources> resources;
     Budget(const ServerConfig& cfg, std::shared_ptr<QuicResources> limits)
         : input(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)), output(cfg.maxQueuedResponseBytes),
-          resources(std::move(limits)) {}
+          maxFileChunk(std::min({cfg.fileChunkBytes, cfg.maxQueuedResponseBytes, cfg.maxQuicMemoryBytes}) > 1
+                           ? std::bit_floor(std::min({cfg.fileChunkBytes, cfg.maxQueuedResponseBytes, cfg.maxQuicMemoryBytes})) : 0), fileReadNoCache(cfg.fileReadNoCache), resources(std::move(limits)) {}
 };
 
 struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
@@ -74,6 +97,10 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
     size_t responseHeaderBytes = 0;
+    PooledBuffer fileChunk{BlockMemPool::global()};
+    size_t fileRead = 0, fileAcked = 0;
+    bool reading = false, fileProvided = false;
+    void readFileChunk();
     bool headersDone = false;
     std::atomic<bool> submitted{false};
 
@@ -155,6 +182,19 @@ struct Session : std::enable_shared_from_this<Session> {
     int setupHttp() {
         if (http) return 0;
         nghttp3_callbacks cb{};
+        cb.acked_stream_data = [](nghttp3_conn* h, int64_t id, uint64_t n, void* p, void*) {
+            auto* stream = get(p).find(id);
+            if (!stream || !stream->response.fileSize() || !stream->fileProvided) return 0;
+            if (n > stream->fileChunk.size() - stream->fileAcked) return h3Failure;
+            stream->fileAcked += static_cast<size_t>(n);
+            if (stream->fileAcked == stream->fileChunk.size()) {
+                stream->fileChunk.clear();
+                stream->fileAcked = 0;
+                stream->fileProvided = false;
+                if (stream->fileRead < stream->response.fileSize() && nghttp3_conn_resume_stream(h, id)) return h3Failure;
+            }
+            return 0;
+        };
         cb.begin_headers = [](nghttp3_conn*, int64_t id, void* p, void*) {
             auto& s = get(p);
             if (s.find(id) != nullptr) return 0; // Trailer HEADERS on an existing stream.
@@ -204,7 +244,7 @@ struct Session : std::enable_shared_from_this<Session> {
             else {
                 s.budget->input.fetch_sub(len);
                 stream->received += len;
-                stream->request.mutableBody().append({reinterpret_cast<const char*>(data), len});
+                stream->request.appendBody({reinterpret_cast<const char*>(data), len});
             }
             return 0;
         };
@@ -396,13 +436,16 @@ struct Session : std::enable_shared_from_this<Session> {
 
     void reply(Stream& stream) {
         if (dead || stream.cancelled() || find(stream.id) != &stream) return;
-        auto fields = stream.responseHeaders(server.cfg.allowedOrigin);
-        PooledVector<nghttp3_nv> headers(BlockMemPool::threadLocal());
-        headers.reserve(fields.size());
-        for (auto& [key, value] : fields) {
-            headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(value.data()),
-                               key.size(), value.size(), static_cast<uint8_t>(
-                                   key == "set-cookie" ? NGHTTP3_NV_FLAG_NEVER_INDEX : NGHTTP3_NV_FLAG_NONE)});
+        auto lease = ThreadScratch<Http3Scratch>::acquire();
+        auto& scratch = lease.get();
+        stream.responseHeaders(server.cfg.allowedOrigin, scratch.fields);
+        scratch.headers.reserve(scratch.fields.size());
+        for (auto& [key, value] : scratch.fields) {
+            scratch.headers.push_back({reinterpret_cast<uint8_t*>(key.data()),
+                                       reinterpret_cast<uint8_t*>(value.data()),
+                                       key.size(), value.size(), static_cast<uint8_t>(
+                                           key == "set-cookie" ? NGHTTP3_NV_FLAG_NEVER_INDEX
+                                                               : NGHTTP3_NV_FLAG_NONE)});
         }
         // ngtcp2 can retransmit these bytes until stream_close2. Keep the
         // response owner in streams even after nghttp3 has emitted FIN.
@@ -411,14 +454,27 @@ struct Session : std::enable_shared_from_this<Session> {
                               uint32_t* flags, void* p, void*) -> nghttp3_ssize {
             auto* stream = get(p).find(id);
             if (!stream) return h3Failure;
+            if (stream->response.fileSize()) {
+                if (stream->fileChunk.empty()) {
+                    stream->readFileChunk();
+                    return NGHTTP3_ERR_WOULDBLOCK;
+                }
+                if (stream->fileProvided) return NGHTTP3_ERR_WOULDBLOCK;
+                stream->fileProvided = true;
+                vec[0].base = reinterpret_cast<uint8_t*>(stream->fileChunk.data());
+                vec[0].len = stream->fileChunk.size();
+                if (stream->fileRead == stream->response.fileSize()) *flags |= NGHTTP3_DATA_FLAG_EOF;
+                return 1;
+            }
             auto body = stream->response.body();
             vec[0].base = reinterpret_cast<uint8_t*>(const_cast<char*>(body.data()));
             vec[0].len = body.size();
             *flags |= NGHTTP3_DATA_FLAG_EOF;
             return 1;
         };
-        const bool noBody = stream.method == "HEAD" || stream.response.body().empty();
-        if (nghttp3_conn_submit_response(http, stream.id, headers.data(), headers.size(),
+        const bool noBody = stream.method == "HEAD" || (stream.response.body().empty() && !stream.response.fileSize());
+        if (nghttp3_conn_submit_response(http, stream.id, scratch.headers.data(),
+                                         scratch.headers.size(),
                                          noBody ? nullptr : &reader)) return stream.reset();
         flush();
     }
@@ -509,9 +565,47 @@ struct Session : std::enable_shared_from_this<Session> {
     }
 };
 
+void Stream::readFileChunk() {
+    auto session = owner.lock();
+    if (!session || session->dead || reading || cancelled() || fileRead >= response.fileSize()) return;
+    reading = true;
+    const auto count = std::min(budget->maxFileChunk, response.fileSize() - fileRead);
+    const auto offset = response.fileOffset() + fileRead;
+    PooledString path(response.filePath(), BlockMemPool::global());
+    auto self = shared_from_this();
+    const bool noCache = budget->fileReadNoCache;
+    const bool queued = session->server.blocking.enqueue([self, eventLoop = loop, path = std::move(path), chunk = std::move(fileChunk), offset, count, noCache]() mutable {
+        try { detail::readFileChunk(path, offset, count, noCache, chunk); }
+        catch (...) { chunk.clear(); }
+        eventLoop->queueInLoop([self, chunk = std::move(chunk), count]() mutable {
+            if (self->cancelled()) return;
+            auto session = self->owner.lock();
+            if (!session || session->dead || session->find(self->id) != self.get()) return;
+            self->reading = false;
+            if (chunk.size() != count) return self->reset();
+            self->fileRead += count;
+            self->fileChunk = std::move(chunk);
+            if (nghttp3_conn_resume_stream(session->http, self->id)) return self->reset();
+            session->flush();
+        });
+    });
+    if (!queued) {
+        reading = false;
+        loop->queueInLoop([self] { self->reset(); });
+    }
+}
+
 StreamResult Stream::sendResponse(Response&& value) {
+    const auto maxOffset = static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max());
+    if (value.fileSize() &&
+        (value.fileOffset() > maxOffset || value.fileSize() > maxOffset - value.fileOffset()))
+        value = Response::text(Status::InternalServerError, "Invalid file range");
     if (cancelled() || submitted.exchange(true)) return StreamResult::Closed;
-    const size_t bytes = value.fileSize() ? value.fileSize() : value.body().size();
+    if (value.fileSize() && method != "HEAD" && !budget->maxFileChunk) {
+        loop->queueInLoop([self = shared_from_this()] { self->reset(); });
+        return StreamResult::Closed;
+    }
+    const size_t bytes = value.fileSize() ? (method == "HEAD" ? 0 : std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), budget->maxFileChunk)))) : value.body().size();
     auto left = budget->output.load();
     do {
         if (bytes > left) {
@@ -532,7 +626,7 @@ StreamResult Stream::sendResponse(Response&& value) {
     }
     responseHeaderBytes = headers;
     reserved = bytes;
-    prepareResponse(std::move(value));
+    response = std::move(value);
     loop->queueInLoop([self = shared_from_this()] {
         if (auto session = self->owner.lock()) session->reply(*self);
     });
@@ -549,8 +643,8 @@ void Stream::reset() {
 }
 
 Listener::Listener(trantor::EventLoop* eventLoop, const ServerConfig& config, Dispatch fn,
-                       std::shared_ptr<QuicResources> limits)
-    : loop(eventLoop), cfg(config), dispatch(std::move(fn)), resources(std::move(limits)),
+                       std::shared_ptr<QuicResources> limits, bh_net::BlockingPool& pool)
+    : loop(eventLoop), cfg(config), dispatch(std::move(fn)), blocking(pool), resources(std::move(limits)),
       socket(loop, cfg.host, cfg.port, {.onDatagram = [this](auto&, const auto& peer, auto data) {
           receive(peer, data);
       }}) {
@@ -640,7 +734,7 @@ Listener::~Listener() {
 } // namespace
 
 std::unique_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn,
-                                                  std::shared_ptr<QuicResources> limits) {
-    return std::make_unique<Listener>(loop, cfg, std::move(fn), std::move(limits));
+                                                  std::shared_ptr<QuicResources> limits, bh_net::BlockingPool& pool) {
+    return std::make_unique<Listener>(loop, cfg, std::move(fn), std::move(limits), pool);
 }
 } // namespace bh_http

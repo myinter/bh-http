@@ -432,7 +432,7 @@ namespace bh_http
                     fragmented_ = false;
                     auto complete = std::move(fragmentBuffer_);
                     fragmentBuffer_.clear();
-                    deliver(complete, fragmentedBinary_);
+                    deliver(complete.view(), fragmentedBinary_);
                 }
                 continue;
             }

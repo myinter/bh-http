@@ -125,8 +125,11 @@ int serve(char** argv) {
     cfg.maxQuicMemoryBytes = std::stoull(argv[4]);
     Server server(cfg);
     server.get("/large", [](const Request&) {
+        // An in-memory body still has to fit the listener's QUIC budget.
+        return Response::text(Status::Ok, std::string(2 * 1024 * 1024, 'x'));
+    });
+    server.get("/missing-file", [](const Request&) {
         Response response;
-        // The listener budget must reject this before trying to read the file.
         response.sendFile("not-a-real-file", 2 * 1024 * 1024);
         return response;
     });

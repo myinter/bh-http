@@ -9,6 +9,7 @@
 #endif
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
@@ -150,16 +151,21 @@ public:
         return q == std::string_view::npos ? view : view.substr(0, q);
     }
 
-    std::string_view body() const noexcept { return borrowedBody_.value_or(body_.view()); }
+    std::string_view body() const noexcept {
+        if (borrowedBody_) return *borrowedBody_;
+        return binaryBody_ ? binaryBody_->view() : body_.view();
+    }
     struct SharedBody {
         std::shared_ptr<const void> owner;
         std::string_view view;
     };
-    // Only parser-owned bytes can outlive the Request without a snapshot.
-    // Inline, chunked, materialized and externally borrowed data need a copy.
+    // Parser-owned and binary-buffer bytes can be shared without a copy.
+    // Inline, text-materialized and externally borrowed bytes need a snapshot.
     SharedBody shareBody() const {
         if (borrowedBody_ && borrowedBodyOwner_)
             return {borrowedBodyOwner_, *borrowedBody_};
+        if (!borrowedBody_ && binaryBody_ && !binaryBody_->empty())
+            return {binaryBody_, binaryBody_->view()};
         if (body().empty()) return {};
         auto owned = make_segmented_shared<PooledString>(body(), BlockMemPool::global());
         return {owned, owned->view()};
@@ -183,13 +189,41 @@ public:
         borrowedBody_ = bytes;
         borrowedBodyOwner_ = std::move(owner);
     }
+    // Compatibility entry point: materialize NUL-terminated text on demand.
     PooledString& mutableBody() {
         if (borrowedBody_) {
             body_ = *borrowedBody_;
             borrowedBody_.reset();
             borrowedBodyOwner_.reset();
+            binaryBody_.reset();
+        } else if (binaryBody_) {
+            body_ = binaryBody_->view();
+            binaryBody_.reset();
         }
         return body_;
+    }
+    // Incremental binary ingestion. Shared snapshots remain immutable.
+    void appendBody(std::string_view bytes) {
+        if (bytes.empty()) return;
+        // Keep tiny requests on the existing inline/text fast path.
+        if (!borrowedBody_ && (!binaryBody_ || binaryBody_->empty()) &&
+            body_.size() <= 128 && bytes.size() <= 128 - body_.size()) {
+            binaryBody_.reset();
+            body_.append(bytes);
+            return;
+        }
+        if (borrowedBody_ || !binaryBody_) {
+            auto next = make_segmented_shared<PooledBuffer>(BlockMemPool::global());
+            next->append(body());
+            next->append(bytes);
+            body_.clear();
+            borrowedBody_.reset();
+            borrowedBodyOwner_.reset();
+            binaryBody_ = std::move(next);
+        } else {
+            if (binaryBody_.use_count() != 1) binaryBody_ = make_segmented_shared<PooledBuffer>(*binaryBody_);
+            binaryBody_->append(bytes);
+        }
     }
 
     void setHeader(std::string_view lowerName, std::string_view value) {
@@ -277,6 +311,10 @@ public:
         method_ = m;
         borrowedBody_.reset();
         borrowedBodyOwner_.reset();
+        if (binaryBody_) {
+            if (binaryBody_.use_count() != 1 || binaryBody_->capacity() > 8192) binaryBody_.reset();
+            else binaryBody_->clear();
+        }
         remoteIp_.clear();
         flatHeaderCount_ = 0;
         flatQueryCount_ = 0;
@@ -483,6 +521,7 @@ private:
     bool usingHeaderMap_ = false, usingQueryMap_ = false;
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
+    std::shared_ptr<PooledBuffer> binaryBody_;
     std::optional<std::string_view> borrowedBody_;
     std::shared_ptr<const void> borrowedBodyOwner_;
     PooledString remoteIp_{BlockMemPool::global()};

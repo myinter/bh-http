@@ -1,19 +1,38 @@
 #include "Http2Session.hpp"
 #include "Exchange.hpp"
+#include "FileRead.hpp"
 #include "CancellableStream.hpp"
 #include "bh_http/Server.hpp"
+#include "bh_net/ClientTypes.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/net/EventLoop.h>
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <unordered_map>
 
 namespace bh_http {
 namespace {
+struct Http2Scratch {
+    detail::ResponseFields fields{BlockMemPool::threadLocal()};
+    PooledVector<nghttp2_nv> headers{BlockMemPool::threadLocal()};
+
+    void clear() noexcept {
+        fields.clear();
+        headers.clear();
+    }
+    void trim() noexcept {
+        fields.clear();
+        headers.clear();
+        if (fields.capacity() > 256) fields.shrink_to_fit();
+        if (headers.capacity() > 256) headers.shrink_to_fit();
+    }
+};
 constexpr uint32_t maxHeaders = 64 * 1024;
 constexpr uint32_t maxStreams = 128;
 struct Session;
@@ -23,6 +42,10 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     int32_t id;
     std::atomic<bool> submitted{false};
     size_t offset = 0;
+    PooledBuffer fileChunk{BlockMemPool::global()};
+    size_t chunkOffset = 0, fileRead = 0;
+    bool reading = false;
+    void readFileChunk();
     Stream(std::weak_ptr<Session> owner, int32_t number) : session(owner), id(number) {}
     ~Stream() override;
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http2; }
@@ -34,10 +57,11 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
 
 struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     std::weak_ptr<trantor::TcpConnection> connection;
-    const size_t maxBody;
-    const bool forceHeaderMap;
+    const size_t maxBody, maxFileChunk;
+    const bool forceHeaderMap, fileReadNoCache;
     const PooledString allowedOrigin, altSvc, remoteIp;
     DispatchRequest dispatch;
+    bh_net::BlockingPool& blocking;
     std::atomic<size_t> available;
     std::atomic<size_t> inputAvailable;
     PooledHashMap<int32_t, std::shared_ptr<Stream>> streams{BlockMemPool::global()};
@@ -45,12 +69,12 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     bool draining = false, closed = false;
     int32_t lastAccepted = 0;
 
-    Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn)
-        : connection(conn), maxBody(cfg.maxBodyBytes), forceHeaderMap(cfg.forceHeaderMap),
+    Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn, bh_net::BlockingPool& pool)
+        : connection(conn), maxBody(cfg.maxBodyBytes), maxFileChunk(std::min(cfg.fileChunkBytes, cfg.maxQueuedResponseBytes) > 1 ? std::bit_floor(std::min(cfg.fileChunkBytes, cfg.maxQueuedResponseBytes)) : 0), forceHeaderMap(cfg.forceHeaderMap), fileReadNoCache(cfg.fileReadNoCache),
           allowedOrigin(cfg.allowedOrigin, BlockMemPool::global()),
           altSvc(detail::altSvc(cfg), BlockMemPool::global()),
           remoteIp(conn ? conn->peerAddr().toIp() : std::string{}, BlockMemPool::global()),
-          dispatch(std::move(fn)), available(cfg.maxQueuedResponseBytes),
+          dispatch(std::move(fn)), blocking(pool), available(cfg.maxQueuedResponseBytes),
           inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
 
     Stream* find(int32_t id) {
@@ -90,7 +114,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         else {
             self.inputAvailable.fetch_sub(len);
             s->received += len;
-            s->request.mutableBody().append(std::string_view(reinterpret_cast<const char*>(bytes), len));
+            s->request.appendBody(std::string_view(reinterpret_cast<const char*>(bytes), len));
         }
         return 0;
     }
@@ -132,6 +156,21 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     static nghttp2_ssize readBody(nghttp2_session*, int32_t, uint8_t* out, size_t len,
                                   uint32_t* flags, nghttp2_data_source* source, void*) {
         auto& s = *static_cast<Stream*>(source->ptr);
+        if (s.response.fileSize()) {
+            if (s.fileChunk.empty()) {
+                s.readFileChunk();
+                return NGHTTP2_ERR_DEFERRED;
+            }
+            const auto count = std::min(len, s.fileChunk.size() - s.chunkOffset);
+            std::memcpy(out, s.fileChunk.data() + s.chunkOffset, count);
+            s.chunkOffset += count;
+            if (s.chunkOffset == s.fileChunk.size()) {
+                s.fileChunk.clear();
+                s.chunkOffset = 0;
+                if (s.fileRead == s.response.fileSize()) *flags |= NGHTTP2_DATA_FLAG_EOF;
+            }
+            return static_cast<nghttp2_ssize>(count);
+        }
         auto body = s.response.body().substr(s.offset);
         const auto count = std::min(len, body.size());
         std::memcpy(out, body.data(), count);
@@ -143,20 +182,24 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     void reply(Stream& s) {
         if (closed || find(s.id) != &s || s.cancelled()) return;
         const auto& r = s.response;
-        auto fields = s.responseHeaders(allowedOrigin);
-        if (!altSvc.empty()) fields.emplace_back("alt-svc", altSvc);
-        PooledVector<nghttp2_nv> headers(BlockMemPool::threadLocal());
-        headers.reserve(fields.size());
-        for (auto& [key, val] : fields) {
-            headers.push_back({reinterpret_cast<uint8_t*>(key.data()), reinterpret_cast<uint8_t*>(val.data()),
-                               key.size(), val.size(), static_cast<uint8_t>(
-                                   key == "set-cookie" ? NGHTTP2_NV_FLAG_NO_INDEX : NGHTTP2_NV_FLAG_NONE)});
+        auto lease = ThreadScratch<Http2Scratch>::acquire();
+        auto& scratch = lease.get();
+        s.responseHeaders(allowedOrigin, scratch.fields);
+        if (!altSvc.empty()) scratch.fields.emplace_back("alt-svc", altSvc);
+        scratch.headers.reserve(scratch.fields.size());
+        for (auto& [key, val] : scratch.fields) {
+            scratch.headers.push_back({reinterpret_cast<uint8_t*>(key.data()),
+                                       reinterpret_cast<uint8_t*>(val.data()),
+                                       key.size(), val.size(), static_cast<uint8_t>(
+                                           key == "set-cookie" ? NGHTTP2_NV_FLAG_NO_INDEX
+                                                               : NGHTTP2_NV_FLAG_NONE)});
         }
         nghttp2_data_provider2 provider{};
         provider.source.ptr = &s;
         provider.read_callback = readBody;
-        if (nghttp2_submit_response2(codec.get(), s.id, headers.data(), headers.size(),
-                                    r.body().empty() || s.method == "HEAD" ? nullptr : &provider) < 0)
+        if (nghttp2_submit_response2(codec.get(), s.id, scratch.headers.data(),
+                                    scratch.headers.size(),
+                                    (r.body().empty() && !r.fileSize()) || s.method == "HEAD" ? nullptr : &provider) < 0)
             nghttp2_submit_rst_stream(codec.get(), 0, s.id, NGHTTP2_INTERNAL_ERROR);
         flush();
     }
@@ -223,6 +266,39 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     }
 };
 
+void Stream::readFileChunk() {
+    auto owner = session.lock();
+    if (!owner || reading || cancelled() || fileRead >= response.fileSize()) return;
+    auto conn = owner->connection.lock();
+    if (!conn) return;
+    reading = true;
+    const auto count = std::min(owner->maxFileChunk, response.fileSize() - fileRead);
+    const auto offset = response.fileOffset() + fileRead;
+    PooledString path(response.filePath(), BlockMemPool::global());
+    auto self = shared_from_this();
+    auto* loop = conn->getLoop();
+    const bool noCache = owner->fileReadNoCache;
+    const bool queued = owner->blocking.enqueue([self, loop, path = std::move(path), chunk = std::move(fileChunk), offset, count, noCache]() mutable {
+        try { detail::readFileChunk(path, offset, count, noCache, chunk); }
+        catch (...) { chunk.clear(); }
+        loop->queueInLoop([self, chunk = std::move(chunk), count]() mutable {
+            if (self->cancelled()) return;
+            auto owner = self->session.lock();
+            if (!owner || owner->closed || owner->find(self->id) != self.get()) return;
+            self->reading = false;
+            if (chunk.size() != count) return self->reset();
+            self->fileRead += count;
+            self->fileChunk = std::move(chunk);
+            if (nghttp2_session_resume_data(owner->codec.get(), self->id)) return self->reset();
+            owner->flush();
+        });
+    });
+    if (!queued) {
+        reading = false;
+        loop->queueInLoop([self] { self->reset(); });
+    }
+}
+
 Stream::~Stream() {
     if (auto owner = session.lock()) {
         owner->available.fetch_add(reserved);
@@ -239,11 +315,19 @@ void Stream::reset() {
 }
 
 StreamResult Stream::sendResponse(Response&& value) {
+    const auto maxOffset = static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max());
+    if (value.fileSize() &&
+        (value.fileOffset() > maxOffset || value.fileSize() > maxOffset - value.fileOffset()))
+        value = Response::text(Status::InternalServerError, "Invalid file range");
     auto owner = session.lock();
     if (!owner || cancelled() || submitted.exchange(true)) return StreamResult::Closed;
     auto conn = owner->connection.lock();
     if (!conn) return StreamResult::Closed;
-    size_t bytes = value.fileSize() ? value.fileSize() : value.body().size();
+    if (value.fileSize() && method != "HEAD" && !owner->maxFileChunk) {
+        conn->getLoop()->queueInLoop([self = shared_from_this()] { self->reset(); });
+        return StreamResult::Closed;
+    }
+    size_t bytes = value.fileSize() ? (method == "HEAD" ? 0 : std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), owner->maxFileChunk)))) : value.body().size();
     auto free = owner->available.load();
     do {
         if (bytes > free) {
@@ -253,7 +337,7 @@ StreamResult Stream::sendResponse(Response&& value) {
     } while (!owner->available.compare_exchange_weak(free, free - bytes));
     reserved = bytes;
 
-    prepareResponse(std::move(value));
+    response = std::move(value);
     // Always post, even for Inline handlers: never reenter nghttp2 from a callback.
     conn->getLoop()->queueInLoop([owner, self = shared_from_this()] { owner->reply(*self); });
     return StreamResult::Accepted;
@@ -261,8 +345,8 @@ StreamResult Stream::sendResponse(Response&& value) {
 } // namespace
 
 std::shared_ptr<Http2Session> Http2Session::create(const trantor::TcpConnectionPtr& conn,
-                                                  const ServerConfig& cfg, DispatchRequest dispatch) {
-    auto session = make_segmented_shared<Session>(conn, cfg, std::move(dispatch));
+                                                  const ServerConfig& cfg, DispatchRequest dispatch, bh_net::BlockingPool& pool) {
+    auto session = make_segmented_shared<Session>(conn, cfg, std::move(dispatch), pool);
     if (!session->init()) return {};
     return session;
 }

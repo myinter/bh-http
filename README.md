@@ -411,6 +411,12 @@ server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispat
 
 ---
 
+## HTTP/1 解析器正文流接口
+
+直接使用 `HttpParser` 时，可在两次请求之间设置 `setBodyConsumer`。回调在解析线程收到已验证请求头和一段正文，返回 `true` 表示已消费；返回 `false` 时 `parseOne` 返回 `BodyBlocked` 且不消费这段数据。调用方应暂停接收，并在消费者可写时使用同一 `MsgBuffer` 再次解析。`Complete` 表示正文结束，且该请求的 `body()` 为空；回调中的视图仅在回调期间有效。正文长度限制对流模式同样生效。
+
+该接口目前只面向直接使用 HTTP/1 解析器的调用方，尚未接入 `Server` 路由或 HTTP/2、HTTP/3 接收端。
+
 ## 协程原生异步客户端（Coroutine-Native Async Clients）
 
 `bh-http` 与 `bh-net` 内置全套非阻塞异步客户端，原生支持 C++20 `co_await`。在 `CoroutinePool` 业务协程中发起出站请求时，等待网络 I/O 会自动挂起协程、释放 Worker 线程，响应或超时到达后自动回池恢复执行。
@@ -423,6 +429,8 @@ server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispat
 | **`bh_http::WebSocketClient`** | RFC 6455 `ws://` / `wss://`、分片重组、`Ping/Pong`、SIMD `xorMask4` 发包掩码 | 长连接全双工复用（`co_await recv()` / `onMessage()`）           |
 | **`bh_net::TcpClient`**        | 复用 `ICodec`（默认 4 字节长度前缀 `LengthFieldCodec`）、TLS、推流与请求-响应    | 单连接长连复用                                                      |
 | **`bh_net::UdpClient`**        | 非阻塞 UDP socket + `trantor::Channel`、`send()` 与 `co_await request()`       | 复用本地 UDP socket                                                 |
+
+`TcpClient::request` 按发送顺序匹配响应，不支持带请求 ID 的乱序匹配。一次请求超时会关闭该连接，超时请求返回 `Timeout`，其他待处理请求返回 `ConnectionClosed`；需要继续请求时应创建新的客户端。`TcpClientConfig::maxPendingRequests` 和 `maxPendingRequestBytes` 分别限制已启动但尚未完成的请求数和正文总字节数，超限返回 `Overloaded`。`request` 支持 `string_view`、`PooledString&&` 和 `shared_ptr<const PooledString>`；跨线程的所有权应使用全局内存池。默认 Codec 可通过传输层分散发送长度头和共享正文，自定义 Codec 使用其 `encode` 方法。
 
 ### 1. 异步 HTTP/1.1 · HTTP/2 · HTTP/3 客户端（`bh_http::HttpClient`）
 

@@ -23,6 +23,8 @@ struct TcpClientConfig {
     std::chrono::milliseconds connectTimeout{3000};
     std::size_t maxMessageBytes = 4 * 1024 * 1024;
     bool verifyTls = true;
+    std::size_t maxPendingRequests = 1024;
+    std::size_t maxPendingRequestBytes = 16 * 1024 * 1024;
 };
 
 // Coroutine-native async TCP client sharing a trantor::EventLoop and ICodec.
@@ -39,6 +41,11 @@ public:
 
     ClientAwaitable<void> connect();
     ClientAwaitable<PooledString> request(std::string_view payload,
+                                          std::chrono::milliseconds timeout = std::chrono::seconds(3));
+
+    ClientAwaitable<PooledString> request(PooledString&& payload,
+                                          std::chrono::milliseconds timeout = std::chrono::seconds(3));
+    ClientAwaitable<PooledString> request(std::shared_ptr<const PooledString> payload,
                                           std::chrono::milliseconds timeout = std::chrono::seconds(3));
 
     bool send(std::string_view payload);

@@ -83,7 +83,7 @@ private:
     bool invalidText_ = false;
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
-    PooledString fragmentBuffer_{BlockMemPool::global()};
+    PooledBuffer fragmentBuffer_{BlockMemPool::global()};
 };
 
 }  // namespace bh_http

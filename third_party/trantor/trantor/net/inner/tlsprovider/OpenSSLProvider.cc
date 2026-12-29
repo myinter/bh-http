@@ -844,6 +844,16 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     {
         ssl_ = SSL_new(contextPtr_->ctx());
         if (!ssl_) throw std::bad_alloc();
+        BH_TLS_TRACE(SSL_set_msg_callback(ssl_, +[](int write, int, int type, const void* data,
+                                                   size_t size, SSL*, void*) {
+            if (write && type == SSL3_RT_HEADER && size == 5) {
+                const auto* header = static_cast<const unsigned char*>(data);
+                if (header[0] == SSL3_RT_APPLICATION_DATA) {
+                    ++tls_diag::records;
+                    tls_diag::recordBytes += 5 + (static_cast<size_t>(header[3]) << 8) + header[4];
+                }
+            }
+        });)
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
@@ -1178,6 +1188,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 {
                     // Own this exact plaintext until SSL_write completes.
                     // Never retry against a coalesced or mutated queue node.
+                    BH_TLS_TRACE(tls_diag::queuedBytes += trunkLen;)
                     appendToWriteBuffer(data + hasSent, trunkLen);
                     hasSent += trunkLen;
                     writeNeedsRead = error == SSL_ERROR_WANT_READ;
@@ -1596,6 +1607,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         // protocol records while an earlier socket write is still buffered.
         if (getBufferedData().readableBytes() != 0)
         {
+            BH_TLS_TRACE(tls_diag::ciphertextQueuedBytes += static_cast<size_t>(len);)
             appendToWriteBuffer(static_cast<const char *>(data), len);
             (void)BIO_reset(wbio_);
             return len;
@@ -1605,6 +1617,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
         if (n >= 0 && n < len)
         {
+            BH_TLS_TRACE(tls_diag::ciphertextQueuedBytes += static_cast<size_t>(len - n);)
             appendToWriteBuffer(static_cast<const char *>(data) + n, len - n);
         }
         (void)BIO_reset(wbio_);

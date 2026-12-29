@@ -36,10 +36,20 @@ struct Span {
 };
 inline Histogram service, dispatch, timers;
 inline std::atomic<std::uint64_t> reads{}, writes{}, growth{}, prepend{}, copies{}, releases{}, deferred{};
+inline std::atomic<std::uint64_t> ownedPrependAttempts{}, ownedPrependHits{}, prependAttempts{}, copyBytes{}, gatherCopies{}, gatherBytes{}, blockedBytes{}, queuedBytes{}, ciphertextQueuedBytes{}, records{}, recordBytes{};
 inline void dump(std::ostream& out) {
     out << "reads=" << reads.exchange(0) << " writes=" << writes.exchange(0)
         << " growth=" << growth.exchange(0) << " prepend=" << prepend.exchange(0)
-        << " copies=" << copies.exchange(0) << " releases=" << releases.exchange(0)
+        << " prepend_attempts=" << prependAttempts.exchange(0)
+        << " owned_prepend_attempts=" << ownedPrependAttempts.exchange(0)
+        << " owned_prepend_hits=" << ownedPrependHits.exchange(0)
+        << " copies=" << copies.exchange(0) << " copy_bytes=" << copyBytes.exchange(0)
+        << " gather_copies=" << gatherCopies.exchange(0) << " gather_bytes=" << gatherBytes.exchange(0)
+        << " blocked_attempt_bytes=" << blockedBytes.exchange(0)
+        << " queued_plaintext_bytes=" << queuedBytes.exchange(0)
+        << " queued_ciphertext_bytes=" << ciphertextQueuedBytes.exchange(0)
+        << " records=" << records.exchange(0) << " record_bytes=" << recordBytes.exchange(0)
+        << " releases=" << releases.exchange(0)
         << " deferred=" << deferred.exchange(0) << " service=";
     service.dump(out);
     out << " dispatch=";

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Channel.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
+#include <BHCppHPToolKit/Memory/ThreadScratch.hpp>
 
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/InetAddress.h>
@@ -14,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <typeinfo>
 
 namespace bh_net {
 
@@ -23,6 +26,7 @@ struct ICodec {
     virtual ~ICodec() = default;
     virtual bool decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const = 0;
     virtual PooledString encode(std::string_view payload) const = 0;
+
 };
 
 // Classic IM / RPC framing: 4-byte big-endian unsigned length prefix + payload bytes.
@@ -33,6 +37,9 @@ public:
 
     bool decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const override;
     PooledString encode(std::string_view payload) const override;
+    PooledBuffer encodeBuffer(std::string_view payload) const;
+    // 将编码结果直接写入调用方复用的 ThreadScratch 缓冲区，避免分配/归还。
+    void encodeInto(std::string_view payload, PooledBuffer& out) const;
 
 private:
     std::size_t maxFrameBytes_;
@@ -46,6 +53,8 @@ public:
 
     bool decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const override;
     PooledString encode(std::string_view payload) const override;
+    PooledBuffer encodeBuffer(std::string_view payload) const;
+    void encodeInto(std::string_view payload, PooledBuffer& out) const;
 
 private:
     std::string delimiter_;
@@ -57,7 +66,46 @@ class RawStreamCodec : public ICodec {
 public:
     bool decode(trantor::MsgBuffer& buffer, const FrameCallback& onFrame) const override;
     PooledString encode(std::string_view payload) const override;
+    PooledBuffer encodeBuffer(std::string_view payload) const;
+    void encodeInto(std::string_view payload, PooledBuffer& out) const;
 };
+
+// TCP 编码工作区：同步 send 内复用，异常放大后归还底层内存块。
+struct TcpEncodeScratch {
+    PooledBuffer frame{BlockMemPool::threadLocal()};
+
+    void clear() noexcept { frame.clear(); }
+    void trim() noexcept {
+        if (frame.capacity() > 64 * 1024)
+            frame = PooledBuffer(BlockMemPool::threadLocal());
+    }
+};
+
+// Preserve ICodec's vtable for existing custom codec implementations. Exact
+// built-in types use the binary path; subclasses keep their encode() override.
+inline void encodeInto(const ICodec& codec, std::string_view payload, PooledBuffer& out) {
+    if (typeid(codec) == typeid(LengthFieldCodec)) {
+        static_cast<const LengthFieldCodec&>(codec).encodeInto(payload, out);
+        return;
+    }
+    if (typeid(codec) == typeid(DelimiterCodec)) {
+        static_cast<const DelimiterCodec&>(codec).encodeInto(payload, out);
+        return;
+    }
+    if (typeid(codec) == typeid(RawStreamCodec)) {
+        static_cast<const RawStreamCodec&>(codec).encodeInto(payload, out);
+        return;
+    }
+    auto text = codec.encode(payload);
+    out.clear();
+    out.append(text.view());
+}
+
+inline PooledBuffer encodeBuffer(const ICodec& codec, std::string_view payload) {
+    PooledBuffer result(BlockMemPool::threadLocal());
+    encodeInto(codec, payload, result);
+    return result;
+}
 
 struct TcpHandlers {
     std::function<void(const ChannelPtr&)> onConnect;

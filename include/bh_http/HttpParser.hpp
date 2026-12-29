@@ -5,6 +5,8 @@
 #include <trantor/utils/MsgBuffer.h>
 
 #include <cstddef>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace bh_http {
@@ -19,6 +21,9 @@ struct ParsedRequest {
 
 enum class ParseStatus : std::uint8_t {
     NeedMore,
+    // Body consumer declined the current bytes. Retry with the same buffer
+    // after the consumer is writable again.
+    BodyBlocked,
     Complete,
     BadRequest,
     PayloadTooLarge
@@ -40,6 +45,14 @@ public:
     void reset();
     void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
 
+    // Optional HTTP/1 parser-level body streaming. Called on the parsing
+    // thread after headers are validated; the view is valid only for this call.
+    // Returning false consumes no bytes. The caller must provide backpressure
+    // and retry parseOne when writable. Set only between requests. When set,
+    // the completed Request has an empty body; Complete signals end of body.
+    using BodyConsumer = std::function<bool(const Request&, std::string_view)>;
+    void setBodyConsumer(BodyConsumer consumer) { bodyConsumer_ = std::move(consumer); }
+
 private:
     void resetState() noexcept;
     ParseStatus finish(ParsedRequest& out);
@@ -60,6 +73,8 @@ private:
     std::size_t headerBytes_ = 0;
     std::size_t contentLength_ = 0;
     std::size_t chunkRemaining_ = 0;
+    std::size_t bodyConsumed_ = 0;
+    BodyConsumer bodyConsumer_;
     bool hasContentLength_ = false;
     bool hasTransferEncoding_ = false;
     bool chunked_ = false;

@@ -1,5 +1,9 @@
 #include "bh_http/HttpParser.hpp"
 #include "BodyReuse.hpp"
+#include "FileRead.hpp"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <thread>
 
 #include <cstdlib>
@@ -119,6 +123,82 @@ void testChunkedBodyUnaffected() {
     auto shared = item.request.shareBody();
     item.request.resetForReuse();
     check(shared.view == payload);
+}
+
+void testIncrementalChunkConsumption() {
+    HttpParser parser;
+    ParsedRequest item;
+    trantor::MsgBuffer buffer;
+    const std::string headers =
+        "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n";
+    buffer.append(headers.data(), headers.size());
+    buffer.append("abcd", 4);
+    check(parser.parseOne(buffer, item) == ParseStatus::NeedMore);
+    check(buffer.readableBytes() == 0);
+    buffer.append("efghijklmnop\r", 13);
+    check(parser.parseOne(buffer, item) == ParseStatus::NeedMore);
+    check(buffer.readableBytes() == 1);
+    buffer.append("\n0\r\n\r\n", 6);
+    check(parser.parseOne(buffer, item) == ParseStatus::Complete);
+    check(item.request.body() == "abcdefghijklmnop");
+}
+
+void testStreamingBodyConsumer() {
+    for (bool chunked : {false, true}) {
+        HttpParser parser(16);
+        ParsedRequest item;
+        trantor::MsgBuffer buffer;
+        std::string received;
+        bool blocked = true;
+        parser.setBodyConsumer([&](const Request& req, std::string_view part) {
+            check(req.path() == "/stream");
+            if (blocked) return false;
+            received.append(part);
+            return true;
+        });
+        const std::string prefix = chunked
+            ? "POST /stream HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc"
+            : "POST /stream HTTP/1.1\r\nHost: example.com\r\nContent-Length: 6\r\n\r\nabc";
+        buffer.append(prefix.data(), prefix.size());
+        check(parser.parseOne(buffer, item) == ParseStatus::BodyBlocked);
+        check(buffer.readableBytes() == 3);
+        blocked = false;
+        check(parser.parseOne(buffer, item) == ParseStatus::NeedMore);
+        check(buffer.readableBytes() == 0 && received == "abc");
+        const std::string suffix = chunked ? "def\r\n0\r\n\r\n" : "def";
+        buffer.append(suffix.data(), suffix.size());
+        check(parser.parseOne(buffer, item) == ParseStatus::Complete);
+        check(received == "abcdef" && item.request.body().empty());
+    }
+    HttpParser parser(4);
+    ParsedRequest item;
+    trantor::MsgBuffer buffer;
+    parser.setBodyConsumer([](const Request&, std::string_view) { return true; });
+    const std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\n";
+    buffer.append(wire.data(), wire.size());
+    check(parser.parseOne(buffer, item) == ParseStatus::PayloadTooLarge);
+}
+
+void testBinaryBodyCompatibility() {
+    Request req;
+    std::string bytes = makePayload(65536);
+    bytes[123] = '\0';
+    req.appendBody(std::string_view(bytes).substr(0, 100));
+    req.appendBody(std::string_view(bytes).substr(100));
+    check(req.body() == bytes);
+    auto snapshot = req.shareBody();
+    check(snapshot.view == bytes && snapshot.owner);
+    Request copy = req;
+    req.appendBody(req.body().substr(5, 37));
+    check(req.body().size() == bytes.size() + 37);
+    check(req.body().substr(bytes.size()) == std::string_view(bytes).substr(5, 37));
+    check(snapshot.view == bytes && copy.body() == bytes);
+    auto& text = copy.mutableBody();
+    check(text.view() == bytes);
+    text.append("extra");
+    check(snapshot.view == bytes && copy.body().size() == bytes.size() + 5);
+    req.resetForReuse();
+    check(req.body().empty() && snapshot.view == bytes);
 }
 
 void testBorrowedBodyDetach() {
@@ -250,6 +330,32 @@ void testPipelinedZeroCopyBody() {
     check(echo.body() == payload);
 }
 
+#ifndef _WIN32
+void testFileChunkReads() {
+    char name[] = "/tmp/bh-file-read-XXXXXX";
+    const int fd = mkstemp(name);
+    check(fd >= 0);
+    const std::string input = makePayload(10000);
+    check(::write(fd, input.data(), input.size()) == static_cast<ssize_t>(input.size()));
+    check(::fsync(fd) == 0);
+    check(::close(fd) == 0);
+    PooledString path(std::string_view(name), BlockMemPool::global());
+    PooledBuffer output(BlockMemPool::global());
+    for (bool noCache : {false, true}) {
+#ifndef __APPLE__
+        if (noCache) continue;
+#endif
+        check(detail::readFileChunk(path, 123, 4567, noCache, output));
+        check(output.view() == std::string_view(input).substr(123, 4567));
+        check(!detail::readFileChunk(path, 9990, 100, noCache, output));
+        check(output.empty());
+    }
+    check(::unlink(name) == 0);
+    check(!detail::readFileChunk(path, 0, 1, false, output));
+    check(output.empty());
+}
+#endif
+
 void testSharedBodyFallback() {
     auto req = parseContentLength(8192, true, false);
     req.borrowBody(req.body().substr(20));
@@ -273,11 +379,17 @@ void testSharedBodyFallback() {
 int main() {
     testZeroCopyBodyLifetimeAndReuse();
     testChunkedBodyUnaffected();
+    testIncrementalChunkConsumption();
+    testStreamingBodyConsumer();
+    testBinaryBodyCompatibility();
     testPrivateEchoPrefix();
     testPlaintextReuse();
     testPipelinedZeroCopyBody();
     testBorrowedBodyDetach();
     testSharedBodyFallback();
+#ifndef _WIN32
+    testFileChunkReads();
+#endif
     std::cout << "http body parser tests passed\n";
     return 0;
 }

@@ -7,12 +7,14 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <limits>
 
 namespace bh_net {
 
 struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
     trantor::EventLoop* loop = nullptr;
     TcpClientConfig config;
+    const bool defaultCodec;
     std::shared_ptr<ICodec> codec;
     std::shared_ptr<trantor::TcpClient> client;
     trantor::TcpConnectionPtr conn;
@@ -22,12 +24,35 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
     std::mutex mu;
     std::function<void(PooledString&&)> onMessageCb;
     std::deque<std::shared_ptr<ClientOpState<void>>> connectWaiters;
-    std::deque<std::shared_ptr<ClientOpState<PooledString>>> requestWaiters;
+    struct Pending {
+        std::shared_ptr<ClientOpState<PooledString>> state;
+        std::size_t bytes;
+    };
+    std::deque<Pending> requestWaiters;
+    std::size_t pendingCount = 0, pendingBytes = 0;
 
     Impl(trantor::EventLoop* l, TcpClientConfig cfg, std::shared_ptr<ICodec> c)
         : loop(l),
           config(std::move(cfg)),
+          defaultCodec(!c),
           codec(c ? std::move(c) : make_segmented_shared<LengthFieldCodec>(config.maxMessageBytes)) {}
+
+    void sendPayload(const std::shared_ptr<const PooledString>& payload) {
+        if (!defaultCodec) {
+            auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
+            auto& frame = lease->frame;
+            frame.clear();
+            bh_net::encodeInto(*codec, payload->view(), frame);
+            conn->send(frame.data(), frame.size());
+            return;
+        }
+        const auto n = static_cast<std::uint32_t>(payload->size());
+        const char bytes[] = {static_cast<char>(n >> 24), static_cast<char>(n >> 16),
+                              static_cast<char>(n >> 8), static_cast<char>(n)};
+        auto header = make_segmented_shared<trantor::MsgBuffer>(4);
+        header->append(bytes, sizeof(bytes));
+        conn->sendBuffers(std::move(header), payload, payload->view());
+    }
 
     void ensureClientOnLoop() {
         if (client || closed.load(std::memory_order_relaxed)) return;
@@ -75,13 +100,12 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
                 std::function<void(PooledString&&)> pushCb;
                 {
                     std::lock_guard<std::mutex> lock(self->mu);
-                    while (!self->requestWaiters.empty()) {
-                        auto candidate = std::move(self->requestWaiters.front());
+                    if (!self->requestWaiters.empty()) {
+                        auto pending = std::move(self->requestWaiters.front());
                         self->requestWaiters.pop_front();
-                        if (!candidate->isCompleted()) {
-                            waiter = std::move(candidate);
-                            break;
-                        }
+                        --self->pendingCount;
+                        self->pendingBytes -= pending.bytes;
+                        waiter = std::move(pending.state);
                     }
                     if (!waiter) pushCb = self->onMessageCb;
                 }
@@ -101,14 +125,18 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
 
     void failAllWaiters(ClientError err) {
         std::deque<std::shared_ptr<ClientOpState<void>>> cWaiters;
-        std::deque<std::shared_ptr<ClientOpState<PooledString>>> rWaiters;
+        std::deque<Pending> rWaiters;
         {
             std::lock_guard<std::mutex> lock(mu);
             cWaiters.swap(connectWaiters);
             rWaiters.swap(requestWaiters);
+            for (const auto& w : rWaiters) {
+                --pendingCount;
+                pendingBytes -= w.bytes;
+            }
         }
         for (auto& w : cWaiters) w->tryComplete(ClientResult<void>::fail(err));
-        for (auto& w : rWaiters) w->tryComplete(ClientResult<PooledString>::fail(err));
+        for (auto& w : rWaiters) w.state->tryComplete(ClientResult<PooledString>::fail(err));
     }
 };
 
@@ -151,26 +179,76 @@ ClientAwaitable<void> TcpClient::connect() {
 
 ClientAwaitable<PooledString> TcpClient::request(std::string_view payload,
                                                  std::chrono::milliseconds timeout) {
+    return request(PooledString(payload, BlockMemPool::global()), timeout);
+}
+
+ClientAwaitable<PooledString> TcpClient::request(PooledString&& payload,
+                                                 std::chrono::milliseconds timeout) {
+    if (&payload.memoryPool() != &BlockMemPool::global())
+        return request(payload.view(), timeout);
+    return request(make_segmented_shared<PooledString>(std::move(payload)), timeout);
+}
+
+ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledString> payload,
+                                                 std::chrono::milliseconds timeout) {
     auto state = make_segmented_shared<ClientOpState<PooledString>>();
+    if (!payload) {
+        state->tryComplete(ClientResult<PooledString>::fail(ClientError::InvalidArgument));
+        return ClientAwaitable<PooledString>(std::move(state));
+    }
+    if (&payload->memoryPool() != &BlockMemPool::global())
+        payload = make_segmented_shared<PooledString>(payload->view(), BlockMemPool::global());
     auto self = impl_;
-    PooledString copy(payload, BlockMemPool::global());
     return ClientAwaitable<PooledString>(
-        state, [self, data = std::move(copy), timeout](std::shared_ptr<ClientOpState<PooledString>> st) {
-            self->loop->runInLoop([self, data, timeout, st]() {
-                if (!self->connected.load(std::memory_order_acquire) || !self->conn) {
+        state, [self, payload = std::move(payload), timeout](std::shared_ptr<ClientOpState<PooledString>> st) {
+            const auto bytes = payload->size();
+            if (bytes > self->config.maxMessageBytes ||
+                (self->defaultCodec && bytes > std::numeric_limits<std::uint32_t>::max())) {
+                st->tryComplete(ClientResult<PooledString>::fail(ClientError::InvalidArgument));
+                return;
+            }
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lock(self->mu);
+                if (self->pendingCount < self->config.maxPendingRequests &&
+                    bytes <= self->config.maxPendingRequestBytes - self->pendingBytes) {
+                    ++self->pendingCount;
+                    self->pendingBytes += bytes;
+                    accepted = true;
+                }
+            }
+            if (!accepted) {
+                st->tryComplete(ClientResult<PooledString>::fail(ClientError::Overloaded));
+                return;
+            }
+            self->loop->runInLoop([self, payload, timeout, st, bytes]() {
+                bool connected = false;
+                {
+                    std::lock_guard<std::mutex> lock(self->mu);
+                    connected = self->connected.load(std::memory_order_acquire) && self->conn &&
+                                !self->closed.load(std::memory_order_acquire);
+                    if (connected) self->requestWaiters.push_back({st, bytes});
+                    else {
+                        --self->pendingCount;
+                        self->pendingBytes -= bytes;
+                    }
+                }
+                if (!connected) {
                     st->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectionClosed));
                     return;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(self->mu);
-                    self->requestWaiters.push_back(st);
-                }
-                const auto encoded = self->codec->encode(data.view());
-                self->conn->send(encoded.data(), encoded.size());
+                self->sendPayload(payload);
                 if (timeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(timeout).count();
-                    self->loop->runAfter(sec, [st]() {
+                    self->loop->runAfter(sec, [self, st]() {
+                        if (st->isCompleted()) return;
+                        // Without request IDs a missing response makes every later
+                        // response ambiguous. Tear down before resuming callers.
+                        self->connected.store(false, std::memory_order_release);
+                        auto connection = self->conn;
                         st->tryComplete(ClientResult<PooledString>::fail(ClientError::Timeout));
+                        self->failAllWaiters(ClientError::ConnectionClosed);
+                        if (connection) connection->forceClose();
                     });
                 }
             });
@@ -179,23 +257,19 @@ ClientAwaitable<PooledString> TcpClient::request(std::string_view payload,
 
 bool TcpClient::send(std::string_view payload) {
     if (!impl_->connected.load(std::memory_order_acquire)) return false;
-    PooledString copy(payload, BlockMemPool::global());
-    auto self = impl_;
-    self->loop->runInLoop([self, data = std::move(copy)]() {
-        if (!self->conn || !self->conn->connected()) return;
-        const auto encoded = self->codec->encode(data.view());
-        self->conn->send(encoded.data(), encoded.size());
-    });
-    return true;
+    return send(make_segmented_shared<PooledString>(payload, BlockMemPool::global()));
 }
 
 bool TcpClient::send(std::shared_ptr<const PooledString> payload) {
-    if (!payload || !impl_->connected.load(std::memory_order_acquire)) return false;
+    if (!payload || payload->size() > impl_->config.maxMessageBytes ||
+        (impl_->defaultCodec && payload->size() > std::numeric_limits<std::uint32_t>::max()) ||
+        !impl_->connected.load(std::memory_order_acquire)) return false;
+    if (&payload->memoryPool() != &BlockMemPool::global())
+        payload = make_segmented_shared<PooledString>(payload->view(), BlockMemPool::global());
     auto self = impl_;
     self->loop->runInLoop([self, payload = std::move(payload)]() {
         if (!self->conn || !self->conn->connected()) return;
-        const auto encoded = self->codec->encode(payload->view());
-        self->conn->send(encoded.data(), encoded.size());
+        self->sendPayload(payload);
     });
     return true;
 }

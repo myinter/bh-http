@@ -2,6 +2,8 @@
 #include "bh_http/HttpStream.hpp"
 #include <trantor/net/TcpConnection.h>
 
+namespace bh_net { class BlockingPool; }
+
 namespace bh_http {
 struct ServerConfig;
 
@@ -9,7 +11,7 @@ struct ServerConfig;
 struct Http2Session {
     using DispatchRequest = std::function<void(Request&&, HttpStreamPtr)>;
     static std::shared_ptr<Http2Session> create(const trantor::TcpConnectionPtr&,
-                                                const ServerConfig&, DispatchRequest);
+                                                const ServerConfig&, DispatchRequest, bh_net::BlockingPool&);
     virtual ~Http2Session() = default;
     virtual void receive(trantor::MsgBuffer&) = 0;
     virtual void flush() = 0;

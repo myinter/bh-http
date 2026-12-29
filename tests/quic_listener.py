@@ -97,6 +97,7 @@ async def check(cert, key, budget):
             await wait_for(lambda s: s["ipReject"] == 1 and s["active"] == 1)
             assert await client.get(b"/large") is None
             await wait_for(lambda s: s["memoryReject"] and s["memory"] <= budget)
+            assert await client.get(b"/missing-file") is None
             assert await client.get(b"/ok") == b"ok"
         await wait_for(empty)
         before = (await stats())["completed"]

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <trantor/net/EventLoop.h>
 #include <stdexcept>
 
@@ -36,14 +37,20 @@ public:
             conn_->sendBuffers(std::move(emptyHeader), payload, payload->view());
             return;
         }
-        auto framed = codec_->encode(payload->view());
-        conn_->send(framed.data(), framed.size());
+        auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
+        auto& frame = lease->frame;
+        frame.clear();
+        bh_net::encodeInto(*codec_, payload->view(), frame);
+        conn_->send(frame.data(), frame.size());
     }
 
     void send(std::string_view payload, bool) override {
         if (!conn_ || !conn_->connected()) return;
-        auto framed = codec_->encode(payload);
-        conn_->send(framed.data(), framed.size());
+        auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
+        auto& frame = lease->frame;
+        frame.clear();
+        bh_net::encodeInto(*codec_, payload, frame);
+        conn_->send(frame.data(), frame.size());
     }
 
     void close() override {
@@ -92,6 +99,7 @@ bool LengthFieldCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& o
 }
 
 PooledString LengthFieldCodec::encode(std::string_view payload) const {
+    if (payload.size() > BlockMemPool::maxBlockBytes - 5) throw std::length_error("frame too large");
     const auto len = static_cast<std::uint32_t>(payload.size());
     PooledString out(BlockMemPool::threadLocal());
     out.reserve(4 + payload.size());
@@ -100,6 +108,25 @@ PooledString LengthFieldCodec::encode(std::string_view payload) const {
     out.push_back(static_cast<char>((len >> 8) & 0xff));
     out.push_back(static_cast<char>(len & 0xff));
     out.append(payload);
+    return out;
+}
+
+void LengthFieldCodec::encodeInto(std::string_view payload, PooledBuffer& out) const {
+    if (payload.size() > BlockMemPool::maxBlockBytes - 4) throw std::length_error("frame too large");
+    const auto n = static_cast<std::uint32_t>(payload.size());
+    out.clear();
+    out.resizeForOverwrite(4 + payload.size());
+    auto* dst = reinterpret_cast<char*>(out.data());
+    dst[0] = static_cast<char>((n >> 24) & 0xff);
+    dst[1] = static_cast<char>((n >> 16) & 0xff);
+    dst[2] = static_cast<char>((n >> 8) & 0xff);
+    dst[3] = static_cast<char>(n & 0xff);
+    if (!payload.empty()) std::memcpy(dst + 4, payload.data(), payload.size());
+}
+
+PooledBuffer LengthFieldCodec::encodeBuffer(std::string_view payload) const {
+    PooledBuffer out(BlockMemPool::threadLocal());
+    encodeInto(payload, out);
     return out;
 }
 
@@ -121,10 +148,31 @@ bool DelimiterCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onF
 }
 
 PooledString DelimiterCodec::encode(std::string_view payload) const {
+    if (payload.size() > BlockMemPool::maxBlockBytes - 1 ||
+        delimiter_.size() > BlockMemPool::maxBlockBytes - 1 - payload.size())
+        throw std::length_error("frame too large");
     PooledString out(BlockMemPool::threadLocal());
     out.reserve(payload.size() + delimiter_.size());
     out.append(payload);
     out.append(delimiter_);
+    return out;
+}
+
+void DelimiterCodec::encodeInto(std::string_view payload, PooledBuffer& out) const {
+    if (payload.size() > BlockMemPool::maxBlockBytes ||
+        delimiter_.size() > BlockMemPool::maxBlockBytes - payload.size())
+        throw std::length_error("frame too large");
+    const auto total = payload.size() + delimiter_.size();
+    out.clear();
+    out.resizeForOverwrite(total);
+    auto* dst = reinterpret_cast<char*>(out.data());
+    if (!payload.empty()) std::memcpy(dst, payload.data(), payload.size());
+    if (!delimiter_.empty()) std::memcpy(dst + payload.size(), delimiter_.data(), delimiter_.size());
+}
+
+PooledBuffer DelimiterCodec::encodeBuffer(std::string_view payload) const {
+    PooledBuffer out(BlockMemPool::threadLocal());
+    encodeInto(payload, out);
     return out;
 }
 
@@ -138,6 +186,19 @@ bool RawStreamCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onF
 
 PooledString RawStreamCodec::encode(std::string_view payload) const {
     return PooledString(payload, BlockMemPool::threadLocal());
+}
+
+void RawStreamCodec::encodeInto(std::string_view payload, PooledBuffer& out) const {
+    out.clear();
+    if (payload.empty()) return;
+    out.resizeForOverwrite(payload.size());
+    std::memcpy(out.data(), payload.data(), payload.size());
+}
+
+PooledBuffer RawStreamCodec::encodeBuffer(std::string_view payload) const {
+    PooledBuffer out(BlockMemPool::threadLocal());
+    encodeInto(payload, out);
+    return out;
 }
 
 struct TcpEndpoint::Impl {

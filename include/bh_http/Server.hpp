@@ -97,6 +97,12 @@ namespace bh_http
         bool tlsEnableSessionTickets = true; // Stateless server session tickets (static certificate path)
         std::size_t maxPipelineDepth = 32;
         std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;
+        // Maximum pool allocation per HTTP/2 or HTTP/3 file chunk, rounded down
+        // to a power of two and capped by the response and QUIC budgets.
+        std::size_t fileChunkBytes = 64 * 1024;
+        // macOS only: bypass the unified buffer cache for HTTP/2/3 file reads.
+        // Intended for controlled I/O measurements; unsupported platforms fail startup.
+        bool fileReadNoCache = false;
         bool enableHttp2 = false;
         bool enableHttp3 = false;
         bool allowQuicMigration = true;
