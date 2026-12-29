@@ -28,7 +28,7 @@ SerialTaskQueue::SerialTaskQueue(const std::string &name)
 void SerialTaskQueue::stop()
 {
     stop_ = true;
-    loopThread_.getLoop()->quit();
+    loopThread_.quit();
     loopThread_.wait();
 }
 SerialTaskQueue::~SerialTaskQueue()

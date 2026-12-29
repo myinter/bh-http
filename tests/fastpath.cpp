@@ -1,3 +1,4 @@
+#include <vector>
 #include "Exchange.hpp"
 #include "SimdScan.hpp"
 #include <cstdlib>
@@ -49,6 +50,34 @@ int main() {
     check(!large.isUsingHeaderMap());
     large.setHeader("x", "b");
     check(large.isUsingHeaderMap() && large.header("x") == "b");
+    for (size_t len : {1u, 255u, 4096u}) {
+        auto target = "/?plain&empty=&bad=%gg&" + std::string(len, 'x') + "=v&ab%2B=a+b";
+        auto parsed = makeRequest("GET", target);
+        check(parsed.queryCount() == 5);
+        check(parsed.queryParam("plain", "-").empty() && parsed.queryParam("empty", "-").empty());
+        check(parsed.queryParam("bad") == "%gg" && parsed.queryParam("ab+") == "a b");
+    }
+    {
+        detail::Exchange exchange;
+        auto& r = exchange.response;
+        r.addHeader("Connection", "close");
+        for (int i = 0; i < 300; ++i) r.addHeader("X-" + std::to_string(i), std::string(256, 'v'));
+        r.addHeader("Set-Cookie", "a=b");
+        r.addHeader("Set-Cookie", "c=d");
+        PooledVector<PooledString> names(BlockMemPool::threadLocal());
+        char status[32], length[32];
+        std::vector<std::pair<std::string_view, std::string_view>> fields;
+        exchange.responseHeaders("", names, status, length, [&](auto k, auto v) { fields.emplace_back(k,v); });
+        size_t cookies = 0, extras = 0;
+        for (auto [key, val] : fields) {
+            check(key != "connection");
+            if (key == "set-cookie") ++cookies;
+            if (key.starts_with("x-")) {
+                check(key == "x-" + std::to_string(extras++) && val == std::string(256, 'v'));
+            }
+        }
+        check(cookies == 2 && extras == 300);
+    }
     Request query;
     const std::string full(Request::kFlatQueryMaxBytes - 1, 'v');
     query.setQueryParam("q", full);

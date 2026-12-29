@@ -24,17 +24,17 @@
 namespace bh_http {
 namespace {
 struct Http3Scratch {
-    detail::ResponseFields fields{BlockMemPool::threadLocal()};
+    PooledVector<PooledString> names{BlockMemPool::threadLocal()};
     PooledVector<nghttp3_nv> headers{BlockMemPool::threadLocal()};
 
     void clear() noexcept {
-        fields.clear();
+        names.clear();
         headers.clear();
     }
     void trim() noexcept {
-        fields.clear();
+        names.clear();
         headers.clear();
-        if (fields.capacity() > 256) fields.shrink_to_fit();
+        if (names.capacity() > 256) names.shrink_to_fit();
         if (headers.capacity() > 256) headers.shrink_to_fit();
     }
 };
@@ -97,9 +97,8 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
     size_t responseHeaderBytes = 0;
-    PooledBuffer fileChunk{BlockMemPool::global()};
-    size_t fileRead = 0, fileAcked = 0;
-    bool reading = false, fileProvided = false;
+    using Window = detail::FileWindow<5>;
+    std::shared_ptr<Window> window;
     void readFileChunk();
     bool headersDone = false;
     std::atomic<bool> submitted{false};
@@ -184,14 +183,13 @@ struct Session : std::enable_shared_from_this<Session> {
         nghttp3_callbacks cb{};
         cb.acked_stream_data = [](nghttp3_conn* h, int64_t id, uint64_t n, void* p, void*) {
             auto* stream = get(p).find(id);
-            if (!stream || !stream->response.fileSize() || !stream->fileProvided) return 0;
-            if (n > stream->fileChunk.size() - stream->fileAcked) return h3Failure;
-            stream->fileAcked += static_cast<size_t>(n);
-            if (stream->fileAcked == stream->fileChunk.size()) {
-                stream->fileChunk.clear();
-                stream->fileAcked = 0;
-                stream->fileProvided = false;
-                if (stream->fileRead < stream->response.fileSize() && nghttp3_conn_resume_stream(h, id)) return h3Failure;
+            if (!stream || !stream->window || stream->cancelled()) return 0;
+            auto& w = *stream->window;
+            const auto before = w.submitted;
+            if (!w.acknowledge(n)) return h3Failure;
+            if (w.deferred && w.submitted < before && !w.reading) {
+                w.deferred = false;
+                if (nghttp3_conn_resume_stream(h, id)) return h3Failure;
             }
             return 0;
         };
@@ -436,17 +434,22 @@ struct Session : std::enable_shared_from_this<Session> {
 
     void reply(Stream& stream) {
         if (dead || stream.cancelled() || find(stream.id) != &stream) return;
+        if (stream.response.fileSize() && stream.method != "HEAD" && !stream.window) {
+            stream.window = make_segmented_shared<Stream::Window>();
+            return stream.readFileChunk();
+        }
         auto lease = ThreadScratch<Http3Scratch>::acquire();
         auto& scratch = lease.get();
-        stream.responseHeaders(server.cfg.allowedOrigin, scratch.fields);
-        scratch.headers.reserve(scratch.fields.size());
-        for (auto& [key, value] : scratch.fields) {
-            scratch.headers.push_back({reinterpret_cast<uint8_t*>(key.data()),
-                                       reinterpret_cast<uint8_t*>(value.data()),
-                                       key.size(), value.size(), static_cast<uint8_t>(
+        char status[32], length[32];
+        scratch.headers.reserve(stream.response.extraHeaders().size() + 9);
+        auto add = [&](std::string_view key, std::string_view val) {
+            scratch.headers.push_back({reinterpret_cast<uint8_t*>(const_cast<char*>(key.data())),
+                                       reinterpret_cast<uint8_t*>(const_cast<char*>(val.data())),
+                                       key.size(), val.size(), static_cast<uint8_t>(
                                            key == "set-cookie" ? NGHTTP3_NV_FLAG_NEVER_INDEX
                                                                : NGHTTP3_NV_FLAG_NONE)});
-        }
+        };
+        stream.responseHeaders(server.cfg.allowedOrigin, scratch.names, status, length, add);
         // ngtcp2 can retransmit these bytes until stream_close2. Keep the
         // response owner in streams even after nghttp3 has emitted FIN.
         nghttp3_data_reader reader{};
@@ -455,15 +458,20 @@ struct Session : std::enable_shared_from_this<Session> {
             auto* stream = get(p).find(id);
             if (!stream) return h3Failure;
             if (stream->response.fileSize()) {
-                if (stream->fileChunk.empty()) {
-                    stream->readFileChunk();
+                auto& w = *stream->window;
+                if (w.submitted == 4 || w.submitted == w.ready) {
+                    w.deferred = true;
+                    if (w.submitted < 4) stream->readFileChunk();
                     return NGHTTP3_ERR_WOULDBLOCK;
                 }
-                if (stream->fileProvided) return NGHTTP3_ERR_WOULDBLOCK;
-                stream->fileProvided = true;
-                vec[0].base = reinterpret_cast<uint8_t*>(stream->fileChunk.data());
-                vec[0].len = stream->fileChunk.size();
-                if (stream->fileRead == stream->response.fileSize()) *flags |= NGHTTP3_DATA_FLAG_EOF;
+                auto& block = w.blocks[w.submitted++];
+                vec[0].base = reinterpret_cast<uint8_t*>(block.data());
+                vec[0].len = block.size();
+                if (w.loaded == stream->response.fileSize() && w.submitted == w.ready)
+                    *flags |= NGHTTP3_DATA_FLAG_EOF;
+                else if (ngtcp2_conn_get_max_data_left(get(p).quic) &&
+                         ngtcp2_conn_get_max_stream_data_left(get(p).quic, id))
+                    stream->readFileChunk();
                 return 1;
             }
             auto body = stream->response.body();
@@ -566,33 +574,66 @@ struct Session : std::enable_shared_from_this<Session> {
 };
 
 void Stream::readFileChunk() {
-    auto session = owner.lock();
-    if (!session || session->dead || reading || cancelled() || fileRead >= response.fileSize()) return;
-    reading = true;
-    const auto count = std::min(budget->maxFileChunk, response.fileSize() - fileRead);
-    const auto offset = response.fileOffset() + fileRead;
-    PooledString path(response.filePath(), BlockMemPool::global());
+    auto peer = owner.lock();
+    auto& w = *window;
+    if (!peer || peer->dead || w.reading || cancelled() || w.loaded >= response.fileSize()) return;
+    auto* eventLoop = loop;
+    const auto remaining = response.fileSize() - w.loaded;
+    const auto count = std::min(budget->maxFileChunk, remaining);
+    // The first slot was charged by sendResponse. Retain each additional
+    // charge until stream destruction, including queued and cancelled reads.
+    if (!w.acquireSlot([&] {
+        const auto charge = std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(count));
+        auto& available = budget->output;
+        auto free = available.load();
+        do {
+            if (charge > free) return false;
+        } while (!available.compare_exchange_weak(free, free - charge));
+        if (!budget->resources->reserve(charge)) {
+            available.fetch_add(charge);
+            return false;
+        }
+        reserved += charge;
+        return true;
+    })) return;
+
+    const auto offset = response.fileOffset() + w.loaded;
+    const auto slot = w.ready;
     auto self = shared_from_this();
     const bool noCache = budget->fileReadNoCache;
-    const bool queued = session->server.blocking.enqueue([self, eventLoop = loop, path = std::move(path), chunk = std::move(fileChunk), offset, count, noCache]() mutable {
-        try { detail::readFileChunk(path, offset, count, noCache, chunk); }
-        catch (...) { chunk.clear(); }
-        eventLoop->queueInLoop([self, chunk = std::move(chunk), count]() mutable {
-            if (self->cancelled()) return;
-            auto session = self->owner.lock();
-            if (!session || session->dead || session->find(self->id) != self.get()) return;
-            self->reading = false;
-            if (chunk.size() != count) return self->reset();
-            self->fileRead += count;
-            self->fileChunk = std::move(chunk);
-            if (nghttp3_conn_resume_stream(session->http, self->id)) return self->reset();
-            session->flush();
-        });
+    w.reading = true;
+    auto complete = [self, slot, count](Status error) {
+        if (self->cancelled()) return;
+        auto peer = self->owner.lock();
+        if (!peer || peer->dead || peer->find(self->id) != self.get()) return;
+        auto& w = *self->window;
+        w.reading = false;
+        const bool first = !w.loaded;
+        if (error != Status::Ok) {
+            if (!first) return self->reset();
+            self->response = Response::text(error, "");
+            return peer->reply(*self);
+        }
+        // Consumption may have advanced while this slot was being filled.
+        if (slot != w.ready) std::swap(w.blocks[slot], w.blocks[w.ready]);
+        ++w.ready;
+        w.loaded += count;
+        if (first) return peer->reply(*self);
+        if (!w.deferred) return;
+        w.deferred = false;
+        if (nghttp3_conn_resume_stream(peer->http, self->id)) return self->reset();
+        peer->flush();
+    };
+    const bool queued = peer->server.blocking.enqueue([self, eventLoop, complete, slot, offset, count, remaining, noCache] {
+        if (self->cancelled()) return;
+        bool ok = false;
+        try {
+            auto& w = *self->window;
+            ok = w.file.read(self->response.filePath(), offset, count, noCache, w.blocks[slot], remaining);
+        } catch (...) { ok = false; }
+        eventLoop->queueInLoop([complete, ok] { complete(ok ? Status::Ok : Status::InternalServerError); });
     });
-    if (!queued) {
-        reading = false;
-        loop->queueInLoop([self] { self->reset(); });
-    }
+    if (!queued) eventLoop->queueInLoop([complete] { complete(Status::ServiceUnavailable); });
 }
 
 StreamResult Stream::sendResponse(Response&& value) {

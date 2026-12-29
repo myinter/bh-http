@@ -9,6 +9,7 @@
 #include <trantor/net/TcpConnection.h>
 #include <trantor/utils/MsgBuffer.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <limits>
@@ -101,7 +102,6 @@ void writeMaskedFrame(trantor::TcpConnectionPtr& conn, std::uint8_t opcode, std:
     // 同线程多次发送复用已扩容的编码缓冲区；RAII 租约支持 send 回调重入。
     auto lease = ThreadScratch<detail::WebSocketClientScratch>::acquire();
     auto& frame = lease->frame;
-    frame.clear();
     frame.resizeForOverwrite(frameSize);
     auto* bytes = frame.data();
     std::memcpy(bytes, header, headerLen);
@@ -121,6 +121,8 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
     trantor::TcpConnectionPtr conn;
     std::atomic<bool> open{false};
     std::atomic<bool> closed{false};
+    // I/O loop only. Reject late callbacks from superseded connection attempts.
+    uint64_t generation = 0;
     bool handshakeDone = false;
 
     detail::WebSocketUtf8 text;
@@ -131,9 +133,15 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 
     std::mutex mu;
     std::shared_ptr<bh_net::ClientOpState<void>> connectState;
-    std::deque<std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>>> recvWaiters;
+    struct Receive {
+        uint64_t id;
+        std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> state;
+    };
+    uint64_t nextReceive = 0;
+    std::deque<Receive> recvWaiters;
     std::deque<WebSocketMessage> pendingMessages;
     std::function<void(WebSocketMessage&&)> onMessageCb;
+    bool closeNotified = false;  // guarded by mu, once per connection attempt
     std::function<void()> onCloseCb;
 
     Impl(trantor::EventLoop* l, WebSocketClientConfig cfg) : loop(l), config(cfg) {}
@@ -145,13 +153,10 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
         std::function<void(WebSocketMessage&&)> cb;
         {
             std::lock_guard<std::mutex> lock(mu);
-            while (!recvWaiters.empty()) {
-                auto candidate = std::move(recvWaiters.front());
+            if (closed.load(std::memory_order_acquire)) return;
+            if (!recvWaiters.empty()) {
+                waiter = std::move(recvWaiters.front().state);
                 recvWaiters.pop_front();
-                if (!candidate->isCompleted()) {
-                    waiter = std::move(candidate);
-                    break;
-                }
             }
             if (!waiter) {
                 if (onMessageCb) {
@@ -170,17 +175,33 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 
     void failAll(bh_net::ClientError err) {
         std::shared_ptr<bh_net::ClientOpState<void>> cState;
-        std::deque<std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>>> rWaiters;
+        std::deque<Receive> rWaiters;
         std::function<void()> closeCb;
         {
             std::lock_guard<std::mutex> lock(mu);
             cState = std::exchange(connectState, nullptr);
             rWaiters.swap(recvWaiters);
-            closeCb = onCloseCb;
+            if (closed.load(std::memory_order_acquire)) pendingMessages.clear();
+            if (!std::exchange(closeNotified, true)) closeCb = onCloseCb;
         }
         if (cState) cState->tryComplete(bh_net::ClientResult<void>::fail(err));
-        for (auto& w : rWaiters) w->tryComplete(bh_net::ClientResult<WebSocketMessage>::fail(err));
+        for (auto& w : rWaiters) w.state->tryComplete(bh_net::ClientResult<WebSocketMessage>::fail(err));
         if (closeCb) closeCb();
+    }
+
+    // Delivery, timeout and shutdown claim a waiter under the same lock.
+    // Completion may resume user code immediately, so do it after unlocking.
+    void expireReceive(uint64_t id, bh_net::ClientError error) {
+        std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> state;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = std::find_if(recvWaiters.begin(), recvWaiters.end(),
+                                   [id](const Receive& w) { return w.id == id; });
+            if (it == recvWaiters.end()) return;
+            state = std::move(it->state);
+            recvWaiters.erase(it);
+        }
+        state->tryComplete(bh_net::ClientResult<WebSocketMessage>::fail(error));
     }
 
     void processFrames(trantor::MsgBuffer& buf) {
@@ -300,14 +321,24 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
         state, [self, parsed = std::move(parsed), effectiveTimeout](
                    std::shared_ptr<bh_net::ClientOpState<void>> st) mutable {
             self->loop->runInLoop([self, parsed = std::move(parsed), effectiveTimeout, st]() {
-                if (self->closed.load(std::memory_order_relaxed)) {
-                    st->tryComplete(bh_net::ClientResult<void>::fail(bh_net::ClientError::Cancelled));
-                    return;
-                }
+                auto error = bh_net::ClientError::Ok;
                 {
                     std::lock_guard<std::mutex> lock(self->mu);
-                    self->connectState = st;
+                    if (self->closed.load(std::memory_order_acquire))
+                        error = bh_net::ClientError::Cancelled;
+                    else if (self->connectState || self->open.load(std::memory_order_acquire))
+                        error = bh_net::ClientError::Overloaded;
+                    else {
+                        self->pendingMessages.clear();  // Never deliver an earlier session's frames.
+                        self->closeNotified = false;
+                        self->connectState = st;
+                    }
                 }
+                if (error != bh_net::ClientError::Ok) {
+                    st->tryComplete(bh_net::ClientResult<void>::fail(error));
+                    return;
+                }
+                const auto attempt = ++self->generation;
                 trantor::InetAddress addr(parsed.host, parsed.port);
                 self->client = make_segmented_shared<trantor::TcpClient>(self->loop, addr, "bh_ws_client");
                 if (parsed.wss) {
@@ -317,9 +348,9 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                     self->client->enableSSL(std::move(tls));
                 }
                 std::weak_ptr<Impl> weak = self;
-                self->client->setConnectionCallback([weak, parsed](const trantor::TcpConnectionPtr& c) {
+                self->client->setConnectionCallback([weak, parsed, attempt](const trantor::TcpConnectionPtr& c) {
                     auto s = weak.lock();
-                    if (!s) return;
+                    if (!s || s->generation != attempt || s->closed.load()) return;
                     if (c->connected()) {
                         s->handshakeDone = s->fragmented = s->invalidText = false;
                         s->text = {};
@@ -338,15 +369,15 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                         s->failAll(bh_net::ClientError::ConnectionClosed);
                     }
                 });
-                self->client->setConnectionErrorCallback([weak]() {
-                    if (auto s = weak.lock()) {
+                self->client->setConnectionErrorCallback([weak, attempt]() {
+                    if (auto s = weak.lock(); s && s->generation == attempt && !s->closed.load()) {
                         s->open.store(false, std::memory_order_release);
                         s->failAll(bh_net::ClientError::ConnectFailed);
                     }
                 });
-                self->client->setMessageCallback([weak](const trantor::TcpConnectionPtr& c, trantor::MsgBuffer* buf) {
+                self->client->setMessageCallback([weak, attempt](const trantor::TcpConnectionPtr& c, trantor::MsgBuffer* buf) {
                     auto s = weak.lock();
-                    if (!s || !buf) return;
+                    if (!s || !buf || s->generation != attempt || s->closed.load()) return;
                     if (!s->handshakeDone) {
                         const std::string_view view(buf->peek(), buf->readableBytes());
                         const std::size_t end = view.find("\r\n\r\n");
@@ -359,10 +390,11 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                             return;
                         }
                         s->handshakeDone = true;
-                        s->open.store(true, std::memory_order_release);
                         std::shared_ptr<bh_net::ClientOpState<void>> cState;
                         {
                             std::lock_guard<std::mutex> lock(s->mu);
+                            if (s->closed.load() || !s->connectState) return;
+                            s->open.store(true, std::memory_order_release);
                             cState = std::exchange(s->connectState, nullptr);
                         }
                         if (cState) cState->tryComplete(bh_net::ClientResult<void>::ok());
@@ -374,8 +406,19 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                 self->client->connect();
                 if (effectiveTimeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(effectiveTimeout).count();
-                    self->loop->runAfter(sec, [st]() {
-                        st->tryComplete(bh_net::ClientResult<void>::fail(bh_net::ClientError::Timeout));
+                    self->loop->runAfter(sec, [weak, attempt]() {
+                        auto s = weak.lock();
+                        if (!s || s->generation != attempt) return;
+                        std::shared_ptr<bh_net::ClientOpState<void>> pending;
+                        {
+                            std::lock_guard<std::mutex> lock(s->mu);
+                            pending = std::exchange(s->connectState, nullptr);
+                        }
+                        if (!pending) return;
+                        ++s->generation;
+                        s->client.reset();
+                        s->conn.reset();
+                        pending->tryComplete(bh_net::ClientResult<void>::fail(bh_net::ClientError::Timeout));
                     });
                 }
             });
@@ -394,6 +437,7 @@ bool WebSocketClient::send(std::string_view payload, bool binary) {
 
 bool WebSocketClient::send(std::shared_ptr<const PooledString> payload, bool binary) {
     if (!payload || !impl_->open.load(std::memory_order_acquire)) return false;
+    if (&payload->memoryPool() != &BlockMemPool::global()) return send(payload->view(), binary);
     auto self = impl_;
     self->loop->runInLoop([self, payload = std::move(payload), binary]() {
         writeMaskedFrame(self->conn, binary ? 0x2 : 0x1, payload->view());
@@ -425,6 +469,7 @@ bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::mil
     auto self = impl_;
     return bh_net::ClientAwaitable<WebSocketMessage>(
         state, [self, timeout](std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> st) {
+            uint64_t id;
             {
                 std::lock_guard<std::mutex> lock(self->mu);
                 if (!self->pendingMessages.empty()) {
@@ -438,13 +483,18 @@ bh_net::ClientAwaitable<WebSocketMessage> WebSocketClient::recv(std::chrono::mil
                         bh_net::ClientResult<WebSocketMessage>::fail(bh_net::ClientError::ConnectionClosed));
                     return;
                 }
-                self->recvWaiters.push_back(st);
+                id = ++self->nextReceive;
+                self->recvWaiters.push_back({id, st});
             }
             if (timeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(timeout).count();
-                self->loop->runAfter(sec, [st]() {
-                    st->tryComplete(bh_net::ClientResult<WebSocketMessage>::fail(bh_net::ClientError::Timeout));
-                });
+                try {
+                    self->loop->runAfter(sec, [weak = self->weak_from_this(), id]() {
+                        if (auto owner = weak.lock()) owner->expireReceive(id, bh_net::ClientError::Timeout);
+                    });
+                } catch (...) {
+                    self->expireReceive(id, bh_net::ClientError::Overloaded);
+                }
             }
         });
 }
@@ -464,8 +514,11 @@ bool WebSocketClient::isOpen() const noexcept {
 }
 
 void WebSocketClient::close() {
-    if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-    impl_->open.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
+        impl_->open.store(false, std::memory_order_release);
+    }
     impl_->failAll(bh_net::ClientError::ConnectionClosed);
     auto self = impl_;
     if (self->loop) {

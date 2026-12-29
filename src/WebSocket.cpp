@@ -575,6 +575,9 @@ namespace bh_http
             return sendFrame(binary ? 0x2 : 0x1, payload->view());
         if (!payload || !conn_ || !conn_->connected())
             return;
+        // Non-global payloads must be consumed before the caller's pool expires.
+        if (&payload->memoryPool() != &BlockMemPool::global())
+            return sendFrame(binary ? 0x2 : 0x1, payload->view());
         const std::size_t len = payload->size();
         if (!conn_->getLoop()->isInLoopThread()) {
             const auto bytes = frameHeaderSize(len) + len;

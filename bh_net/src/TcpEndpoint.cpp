@@ -32,25 +32,21 @@ public:
 
     void sendShared(const std::shared_ptr<const PooledString>& payload, bool) override {
         if (!conn_ || !conn_->connected() || !payload) return;
-        if (dynamic_cast<RawStreamCodec*>(codec_.get()) != nullptr) {
+        const auto& codec = *codec_;
+        if (typeid(codec) == typeid(RawStreamCodec)) {
+            // A shared_ptr does not extend the lifetime of a thread-local pool.
+            if (&payload->memoryPool() != &BlockMemPool::global())
+                return send(payload->view(), true);
             auto emptyHeader = make_segmented_shared<trantor::MsgBuffer>(0);
             conn_->sendBuffers(std::move(emptyHeader), payload, payload->view());
             return;
         }
-        auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
-        auto& frame = lease->frame;
-        frame.clear();
-        bh_net::encodeInto(*codec_, payload->view(), frame);
-        conn_->send(frame.data(), frame.size());
+        bh_net::sendEncoded(*conn_, *codec_, payload->view());
     }
 
     void send(std::string_view payload, bool) override {
         if (!conn_ || !conn_->connected()) return;
-        auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
-        auto& frame = lease->frame;
-        frame.clear();
-        bh_net::encodeInto(*codec_, payload, frame);
-        conn_->send(frame.data(), frame.size());
+        bh_net::sendEncoded(*conn_, *codec_, payload);
     }
 
     void close() override {
@@ -88,7 +84,7 @@ bool LengthFieldCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& o
         if (length > maxFrameBytes_) {
             return false;
         }
-        if (buffer.readableBytes() < 4 + length) {
+        if (buffer.readableBytes() - 4 < length) {
             break;
         }
         buffer.retrieve(4);

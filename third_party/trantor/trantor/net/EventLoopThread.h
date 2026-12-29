@@ -39,10 +39,18 @@ class TRANTOR_EXPORT EventLoopThread : NonCopyable
      */
     void wait();
 
+    /// Request shutdown after run(). Keep the loop alive through wakeup():
+    /// its owner thread may exit immediately after observing the quit flag.
+    void quit() const
+    {
+        if (auto loop = loop_.lock())
+            loop->quit();
+    }
+
     /**
      * @brief Get the pointer of the event loop of the thread.
      *
-     * @return EventLoop*
+     * @return Borrowed pointer. Use quit() for cross-thread shutdown.
      */
     EventLoop *getLoop() const
     {

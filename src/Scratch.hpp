@@ -10,11 +10,10 @@
 namespace bh_http::detail {
 
 inline void trimPooledString(PooledString &value, std::size_t maxCapacity) noexcept {
-    if (value.capacity() > maxCapacity) {
+    // capacity excludes the trailing NUL. acquire() clears retained strings.
+    if (value.capacity() >= maxCapacity) {
         PooledString empty(BlockMemPool::threadLocal());
         std::swap(value, empty);
-    } else {
-        value.clear();
     }
 }
 

@@ -85,11 +85,11 @@ class TcpConnectionImpl : public TcpConnection,
     }
     bool connected() const override
     {
-        return status_ == ConnStatus::Connected;
+        return status_.load(std::memory_order_relaxed) == ConnStatus::Connected;
     }
     bool disconnected() const override
     {
-        return status_ == ConnStatus::Disconnected;
+        return status_.load(std::memory_order_relaxed) == ConnStatus::Disconnected;
     }
 
     // virtual MsgBuffer* getSendBuffer() override{ return  &writeBuffer_;}
@@ -221,7 +221,9 @@ class TcpConnectionImpl : public TcpConnection,
     mutable std::once_flag localAddrOnce_;
     mutable InetAddress localAddr_;
     InetAddress peerAddr_;
-    ConnStatus status_{ConnStatus::Connecting};
+    // Only the I/O loop transitions the connection. Workers may sample its
+    // status concurrently before queueing a send. The loop rechecks on write.
+    std::atomic<ConnStatus> status_{ConnStatus::Connecting};
     void handleClose();
     void handleError();
     // virtual void sendInLoop(const std::string &msg);

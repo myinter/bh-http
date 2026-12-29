@@ -12,7 +12,7 @@ int main()
         trantor::EventLoopThread thr;
         thr.getLoop()->runOnQuit([&]() { flag = true; });
         thr.run();
-        thr.getLoop()->quit();
+        thr.quit();
     }
 
     if (flag == false)

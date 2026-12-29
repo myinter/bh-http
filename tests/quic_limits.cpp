@@ -1,3 +1,4 @@
+#include "FileRead.hpp"
 #include "bh_http/HttpClient.hpp"
 #include <trantor/net/EventLoopThread.h>
 #include <future>
@@ -14,6 +15,28 @@ using namespace bh_http::detail;
 namespace {
 void check(bool ok) {
     if (!ok) throw std::runtime_error("QUIC resource invariant failed");
+}
+
+void testFileWindow() {
+    ServerConfig cfg;
+    cfg.maxQuicMemoryBytes = 5 * 65536;
+    QuicResources r(cfg);
+    FileWindow<5> w;
+    auto reserve = [&] { return r.reserve(65536); };
+    check(reserve());
+    for (int i = 0; i < 5; ++i) {
+        check(w.acquireSlot(reserve));
+        w.blocks[w.ready++].assign("abcd");
+    }
+    check(!w.acquireSlot(reserve) && !reserve());
+    w.submitted = 4;
+    auto* pinned = w.blocks[2].data();
+    check(w.acknowledge(1) && w.consumed == 1);
+    check(w.acknowledge(8) && w.submitted == 2 && w.blocks[0].data() == pinned);
+    check(w.acknowledge(7) && w.ready == 1 && !w.submitted);
+    check(w.acquireSlot(reserve));
+    r.release(65536 * w.slots);
+    check(!r.bytes.load());
 }
 
 void testLimits() {
@@ -123,11 +146,17 @@ int serve(char** argv) {
     cfg.quicHandshakeTimeoutMs = 600;
     cfg.maxQuicConnectionsPerIp = 1;
     cfg.maxQuicMemoryBytes = std::stoull(argv[4]);
+    cfg.maxQueuedResponseBytes = std::stoull(argv[5]);
     Server server(cfg);
     server.get("/large", [](const Request&) {
         // An in-memory body still has to fit the listener's QUIC budget.
         return Response::text(Status::Ok, std::string(2 * 1024 * 1024, 'x'));
     });
+    server.get("/file", [path = std::string(argv[2]) + ".data"](const Request&) {
+        Response response;
+        response.sendFile(path, 512 * 1024 + 3);
+        return response;
+    }, Dispatch::Inline);
     server.get("/missing-file", [](const Request&) {
         Response response;
         response.sendFile("not-a-real-file", 2 * 1024 * 1024);
@@ -141,12 +170,16 @@ int serve(char** argv) {
         std::cout << s.activeConnections << ' ' << s.pendingHandshakes << ' '
                   << s.memoryBytes << ' ' << s.handshakesCompleted << ' '
                   << s.handshakeTimeouts << ' ' << s.pendingRejects << ' '
-                  << s.ipRejects << ' ' << s.memoryRejects << std::endl;
+                  << s.ipRejects << ' ' << s.memoryRejects << ' ' << ResponseFile::handles() << std::endl;
     };
     report();
     std::string cmd;
-    while (std::getline(std::cin, cmd) && cmd != "stop") report();
+    while (std::getline(std::cin, cmd) && cmd != "stop") {
+        if (cmd == "reject") server.blockingPool().stop();
+        report();
+    }
     server.stop();
+    check(ResponseFile::handles() == 0);
     return 0;
 }
 }
@@ -192,7 +225,8 @@ int main(int argc, char** argv) {
         client.close();
         return ok ? 0 : 1;
     }
-    if (argc == 5) return serve(argv);
+    if (argc == 6) return serve(argv);
+    testFileWindow();
     testLimits();
     testMemory();
     testEntropy();

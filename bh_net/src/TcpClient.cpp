@@ -4,6 +4,7 @@
 #include <trantor/net/TcpConnection.h>
 #include <trantor/utils/MsgBuffer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -37,13 +38,19 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
           defaultCodec(!c),
           codec(c ? std::move(c) : make_segmented_shared<LengthFieldCodec>(config.maxMessageBytes)) {}
 
+    bool validSize(std::size_t n) const noexcept {
+        if (n > config.maxMessageBytes || n >= BlockMemPool::maxBlockBytes) return false;
+        const auto& c = *codec;
+        if (typeid(c) == typeid(LengthFieldCodec))
+            return n <= UINT32_MAX && n <= BlockMemPool::maxBlockBytes - 4;
+        if (typeid(c) == typeid(DelimiterCodec))
+            return static_cast<const DelimiterCodec&>(c).delimiterSize() <= BlockMemPool::maxBlockBytes - n;
+        return true;
+    }
+
     void sendPayload(const std::shared_ptr<const PooledString>& payload) {
         if (!defaultCodec) {
-            auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
-            auto& frame = lease->frame;
-            frame.clear();
-            bh_net::encodeInto(*codec, payload->view(), frame);
-            conn->send(frame.data(), frame.size());
+            bh_net::sendEncoded(*conn, *codec, payload->view());
             return;
         }
         const auto n = static_cast<std::uint32_t>(payload->size());
@@ -70,10 +77,11 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
             if (!self) return;
             if (c->connected()) {
                 self->conn = c;
-                self->connected.store(true, std::memory_order_release);
                 std::deque<std::shared_ptr<ClientOpState<void>>> waiters;
                 {
                     std::lock_guard<std::mutex> lock(self->mu);
+                    if (self->closed.load(std::memory_order_acquire)) return;
+                    self->connected.store(true, std::memory_order_release);
                     waiters.swap(self->connectWaiters);
                 }
                 for (auto& w : waiters) {
@@ -164,13 +172,25 @@ ClientAwaitable<void> TcpClient::connect() {
             }
             {
                 std::lock_guard<std::mutex> lock(self->mu);
-                self->connectWaiters.push_back(st);
+                if (!self->closed.load(std::memory_order_acquire))
+                    self->connectWaiters.push_back(st);
+            }
+            if (self->closed.load(std::memory_order_acquire)) {
+                st->tryComplete(ClientResult<void>::fail(ClientError::Cancelled));
+                return;
             }
             self->ensureClientOnLoop();
             if (self->config.connectTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(self->config.connectTimeout).count();
-                self->loop->runAfter(sec, [st]() {
-                    st->tryComplete(ClientResult<void>::fail(ClientError::Timeout));
+                self->loop->runAfter(sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
+                    auto owner = weak.lock();
+                    auto state = op.lock();
+                    if (!owner || !state) return;
+                    {
+                        std::lock_guard<std::mutex> lock(owner->mu);
+                        if (!std::erase(owner->connectWaiters, state)) return;
+                    }
+                    state->tryComplete(ClientResult<void>::fail(ClientError::Timeout));
                 });
             }
         });
@@ -179,11 +199,13 @@ ClientAwaitable<void> TcpClient::connect() {
 
 ClientAwaitable<PooledString> TcpClient::request(std::string_view payload,
                                                  std::chrono::milliseconds timeout) {
+    if (!impl_->validSize(payload.size())) return request(std::shared_ptr<const PooledString>{}, timeout);
     return request(PooledString(payload, BlockMemPool::global()), timeout);
 }
 
 ClientAwaitable<PooledString> TcpClient::request(PooledString&& payload,
                                                  std::chrono::milliseconds timeout) {
+    if (!impl_->validSize(payload.size())) return request(std::shared_ptr<const PooledString>{}, timeout);
     if (&payload.memoryPool() != &BlockMemPool::global())
         return request(payload.view(), timeout);
     return request(make_segmented_shared<PooledString>(std::move(payload)), timeout);
@@ -192,7 +214,7 @@ ClientAwaitable<PooledString> TcpClient::request(PooledString&& payload,
 ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledString> payload,
                                                  std::chrono::milliseconds timeout) {
     auto state = make_segmented_shared<ClientOpState<PooledString>>();
-    if (!payload) {
+    if (!payload || !impl_->validSize(payload->size())) {
         state->tryComplete(ClientResult<PooledString>::fail(ClientError::InvalidArgument));
         return ClientAwaitable<PooledString>(std::move(state));
     }
@@ -221,14 +243,17 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
                 st->tryComplete(ClientResult<PooledString>::fail(ClientError::Overloaded));
                 return;
             }
-            self->loop->runInLoop([self, payload, timeout, st, bytes]() {
+            auto submit = [self, payload, timeout, st, bytes]() {
                 bool connected = false;
                 {
                     std::lock_guard<std::mutex> lock(self->mu);
                     connected = self->connected.load(std::memory_order_acquire) && self->conn &&
                                 !self->closed.load(std::memory_order_acquire);
-                    if (connected) self->requestWaiters.push_back({st, bytes});
-                    else {
+                    if (connected) {
+                        try { self->requestWaiters.push_back({st, bytes}); }
+                        catch (...) { connected = false; }
+                    }
+                    if (!connected) {
                         --self->pendingCount;
                         self->pendingBytes -= bytes;
                     }
@@ -237,11 +262,21 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
                     st->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectionClosed));
                     return;
                 }
-                self->sendPayload(payload);
+                try { self->sendPayload(payload); }
+                catch (...) {
+                    // An encoder or partial send may leave FIFO alignment unknown.
+                    self->connected.store(false, std::memory_order_release);
+                    self->failAllWaiters(ClientError::ProtocolError);
+                    if (self->conn) self->conn->forceClose();
+                    return;
+                }
                 if (timeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(timeout).count();
-                    self->loop->runAfter(sec, [self, st]() {
-                        if (st->isCompleted()) return;
+                    // A long deadline must not keep a closed client or its callbacks alive.
+                    self->loop->runAfter(sec, [weak = self->weak_from_this(), op = std::weak_ptr(st)] {
+                        auto self = weak.lock();
+                        auto st = op.lock();
+                        if (!self || !st || st->isCompleted()) return;
                         // Without request IDs a missing response makes every later
                         // response ambiguous. Tear down before resuming callers.
                         self->connected.store(false, std::memory_order_release);
@@ -251,25 +286,39 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
                         if (connection) connection->forceClose();
                     });
                 }
-            });
+            };
+            if (self->loop->isInLoopThread()) return submit();
+            try { self->loop->queueInLoop(std::move(submit)); }
+            catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(self->mu);
+                    --self->pendingCount;
+                    self->pendingBytes -= bytes;
+                }
+                st->tryComplete(ClientResult<PooledString>::fail(ClientError::Overloaded));
+            }
         });
 }
 
 bool TcpClient::send(std::string_view payload) {
-    if (!impl_->connected.load(std::memory_order_acquire)) return false;
+    if (!impl_->validSize(payload.size()) || !impl_->connected.load(std::memory_order_acquire)) return false;
     return send(make_segmented_shared<PooledString>(payload, BlockMemPool::global()));
 }
 
 bool TcpClient::send(std::shared_ptr<const PooledString> payload) {
-    if (!payload || payload->size() > impl_->config.maxMessageBytes ||
-        (impl_->defaultCodec && payload->size() > std::numeric_limits<std::uint32_t>::max()) ||
+    if (!payload || !impl_->validSize(payload->size()) ||
         !impl_->connected.load(std::memory_order_acquire)) return false;
     if (&payload->memoryPool() != &BlockMemPool::global())
         payload = make_segmented_shared<PooledString>(payload->view(), BlockMemPool::global());
     auto self = impl_;
     self->loop->runInLoop([self, payload = std::move(payload)]() {
-        if (!self->conn || !self->conn->connected()) return;
-        self->sendPayload(payload);
+        if (self->closed.load(std::memory_order_acquire) || !self->conn || !self->conn->connected()) return;
+        try { self->sendPayload(payload); }
+        catch (...) {
+            self->connected.store(false, std::memory_order_release);
+            self->failAllWaiters(ClientError::ProtocolError);
+            if (self->conn) self->conn->forceClose();
+        }
     });
     return true;
 }
@@ -284,8 +333,11 @@ bool TcpClient::isConnected() const noexcept {
 }
 
 void TcpClient::close() {
-    if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-    impl_->connected.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
+        impl_->connected.store(false, std::memory_order_release);
+    }
     impl_->failAllWaiters(ClientError::ConnectionClosed);
     auto self = impl_;
     if (self->loop) {

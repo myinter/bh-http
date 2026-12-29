@@ -14,7 +14,7 @@ inline std::string altSvc(const ServerConfig& cfg) {
 // HTTP/2 and HTTP/3 share HTTP semantics with pooled containers. Codecs own the wire
 // format, transport flow control, and stream lifecycle.
 // HTTP/2 与 HTTP/3 共享基于池化容器的 HTTP 语义结构；编解码层各自负责帧格式、流控与流生命周期。
-using ResponseFields = PooledVector<std::pair<PooledString, PooledString>>;
+
 
 struct Exchange {
     PooledString method{BlockMemPool::global()};
@@ -75,22 +75,20 @@ struct Exchange {
         return true;
     }
 
-    void responseHeaders(std::string_view allowedOrigin, ResponseFields& fields) const {
+    // Both submit APIs copy fields synchronously (no NO_COPY flags).
+    template<class Add>
+    void responseHeaders(std::string_view allowedOrigin, PooledVector<PooledString>& names,
+                         char (&status)[32], char (&length)[32], Add add) const {
         const auto& r = response;
-        fields.clear();
-        auto add = [&](std::string_view key, std::string_view value) {
-            fields.emplace_back(PooledString(key, BlockMemPool::threadLocal()),
-                                PooledString(value, BlockMemPool::threadLocal()));
+        names.reserve(r.extraHeaders().size());
+        auto intStr = [](char (&buf)[32], auto v) -> std::string_view {
+            auto res = std::to_chars(buf, buf + sizeof(buf), v);
+            return {buf, static_cast<std::size_t>(res.ptr - buf)};
         };
-        char numBuf[32];
-        auto intStr = [&](auto v) -> std::string_view {
-            auto res = std::to_chars(numBuf, numBuf + sizeof(numBuf), v);
-            return std::string_view(numBuf, static_cast<std::size_t>(res.ptr - numBuf));
-        };
-        add(":status", intStr(static_cast<int>(r.status())));
+        add(":status", intStr(status, static_cast<int>(r.status())));
         add("content-type", r.contentType());
         if (r.status() != Status::NoContent && r.status() != Status::NotModified)
-            add("content-length", intStr(r.fileSize() ? r.fileSize() : r.body().size()));
+            add("content-length", intStr(length, r.fileSize() ? r.fileSize() : r.body().size()));
         if (!r.cacheControl().empty()) add("cache-control", r.cacheControl());
         if (!r.setCookieHeader().empty()) add("set-cookie", r.setCookieHeader());
         if (!allowedOrigin.empty() && origin.view() == allowedOrigin) {
@@ -99,16 +97,20 @@ struct Exchange {
             add("vary", "Origin");
         }
         for (const auto& [key, val] : r.extraHeaders()) {
-            PooledString k(key.view(), BlockMemPool::threadLocal());
-            for (std::size_t i = 0; i < k.size(); ++i) {
-                char& c = k.data()[i];
-                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            auto kv = key.view();
+            if (kv.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string_view::npos) {
+                names.emplace_back(kv, BlockMemPool::threadLocal());
+                auto& k = names.back();
+                for (std::size_t i = 0; i < k.size(); ++i) {
+                    char& c = k.data()[i];
+                    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                }
+                kv = k.view();
             }
-            const auto kv = k.view();
             if (kv.empty() || kv[0] == ':' || kv == "connection" || kv == "upgrade" ||
                 kv == "keep-alive" || kv == "transfer-encoding" || kv == "proxy-connection" ||
                 kv == "content-length" || kv == "te") continue;
-            fields.emplace_back(std::move(k), PooledString(val.view(), BlockMemPool::threadLocal()));
+            add(kv, val.view());
         }
     }
 

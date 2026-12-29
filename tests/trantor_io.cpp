@@ -1,5 +1,7 @@
 #include <trantor/net/inner/TcpConnectionImpl.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/EventLoopThread.h>
+#include <atomic>
 #include <trantor/utils/MsgBuffer.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -19,6 +21,21 @@ namespace {
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
+    }
+}
+
+void testConcurrentQuit() {
+    for (int i = 0; i < 32; ++i) {
+        std::atomic<int> exits{};
+        trantor::EventLoopThread thread;
+        thread.getLoop()->runOnQuit([&] { ++exits; });
+        thread.run();
+        std::thread other([&] { thread.quit(); });
+        thread.quit();
+        other.join();
+        thread.wait();
+        thread.quit();  // already destroyed
+        require(exits == 1, "quit callback must run exactly once");
     }
 }
 
@@ -308,6 +325,7 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    testConcurrentQuit();
     testIdleWheelBursts();
     testIdleRenewal();
     testLoopWakeups();

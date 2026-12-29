@@ -104,14 +104,13 @@ bool needsUrlDecode(std::string_view raw) noexcept {
 }
 
 void parseQueryString(Request& req, std::string_view query) {
-    const bool anyDecode = query.find_first_of("%+") != std::string_view::npos;
+    // Short plain queries benefit from skipping all per-field decode checks.
+    const bool scanFields = query.size() >= 256 || query.find_first_of("%+") != std::string_view::npos;
     std::optional<ThreadScratch<detail::HttpParserScratch>::Lease> lease;
-    if (anyDecode) lease.emplace(ThreadScratch<detail::HttpParserScratch>::acquire());
-    auto decodeIfNeeded = [&](std::string_view raw, PooledString& buf) -> std::string_view {
-        if (!needsUrlDecode(raw)) {
-            return raw;
-        }
-        return urlDecodeInto(raw, buf);
+    auto decodeIfNeeded = [&](std::string_view raw, bool key) -> std::string_view {
+        if (!scanFields || !needsUrlDecode(raw)) return raw;
+        if (!lease) lease.emplace(ThreadScratch<detail::HttpParserScratch>::acquire());
+        return urlDecodeInto(raw, key ? lease->get().queryKey : lease->get().queryValue);
     };
     std::size_t pos = 0;
     while (pos < query.size()) {
@@ -122,13 +121,13 @@ void parseQueryString(Request& req, std::string_view query) {
         if (!pair.empty()) {
             const std::size_t eq = pair.find('=');
             if (eq == std::string_view::npos) {
-                const auto key = anyDecode ? decodeIfNeeded(pair, lease->get().queryKey) : pair;
+                const auto key = decodeIfNeeded(pair, true);
                 req.setQueryParam(key, "");
             } else {
                 const auto rawKey = pair.substr(0, eq);
                 const auto rawValue = pair.substr(eq + 1);
-                const auto key = anyDecode ? decodeIfNeeded(rawKey, lease->get().queryKey) : rawKey;
-                const auto value = anyDecode ? decodeIfNeeded(rawValue, lease->get().queryValue) : rawValue;
+                const auto key = decodeIfNeeded(rawKey, true);
+                const auto value = decodeIfNeeded(rawValue, false);
                 req.setQueryParam(key, value);
             }
         }

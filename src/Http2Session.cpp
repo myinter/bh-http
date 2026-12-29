@@ -19,17 +19,17 @@
 namespace bh_http {
 namespace {
 struct Http2Scratch {
-    detail::ResponseFields fields{BlockMemPool::threadLocal()};
+    PooledVector<PooledString> names{BlockMemPool::threadLocal()};
     PooledVector<nghttp2_nv> headers{BlockMemPool::threadLocal()};
 
     void clear() noexcept {
-        fields.clear();
+        names.clear();
         headers.clear();
     }
     void trim() noexcept {
-        fields.clear();
+        names.clear();
         headers.clear();
-        if (fields.capacity() > 256) fields.shrink_to_fit();
+        if (names.capacity() > 256) names.shrink_to_fit();
         if (headers.capacity() > 256) headers.shrink_to_fit();
     }
 };
@@ -42,9 +42,8 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     int32_t id;
     std::atomic<bool> submitted{false};
     size_t offset = 0;
-    PooledBuffer fileChunk{BlockMemPool::global()};
-    size_t chunkOffset = 0, fileRead = 0;
-    bool reading = false;
+    using Window = detail::FileWindow<2>;
+    std::shared_ptr<Window> window;
     void readFileChunk();
     Stream(std::weak_ptr<Session> owner, int32_t number) : session(owner), id(number) {}
     ~Stream() override;
@@ -153,22 +152,25 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         return 0;
     }
 
-    static nghttp2_ssize readBody(nghttp2_session*, int32_t, uint8_t* out, size_t len,
+    static nghttp2_ssize readBody(nghttp2_session* codecPtr, int32_t, uint8_t* out, size_t len,
                                   uint32_t* flags, nghttp2_data_source* source, void*) {
         auto& s = *static_cast<Stream*>(source->ptr);
         if (s.response.fileSize()) {
-            if (s.fileChunk.empty()) {
+            auto& w = *s.window;
+            if (!w.ready) {
+                w.deferred = true;
                 s.readFileChunk();
                 return NGHTTP2_ERR_DEFERRED;
             }
-            const auto count = std::min(len, s.fileChunk.size() - s.chunkOffset);
-            std::memcpy(out, s.fileChunk.data() + s.chunkOffset, count);
-            s.chunkOffset += count;
-            if (s.chunkOffset == s.fileChunk.size()) {
-                s.fileChunk.clear();
-                s.chunkOffset = 0;
-                if (s.fileRead == s.response.fileSize()) *flags |= NGHTTP2_DATA_FLAG_EOF;
-            }
+            auto& block = w.blocks[0];
+            if (nghttp2_session_get_remote_window_size(codecPtr) > 0 &&
+                nghttp2_session_get_stream_remote_window_size(codecPtr, s.id) > 0)
+                s.readFileChunk();
+            const auto count = std::min(len, block.size() - w.consumed);
+            std::memcpy(out, block.data() + w.consumed, count);
+            w.submitted = 1;
+            w.acknowledge(count);
+            if (!w.ready && w.loaded == s.response.fileSize()) *flags |= NGHTTP2_DATA_FLAG_EOF;
             return static_cast<nghttp2_ssize>(count);
         }
         auto body = s.response.body().substr(s.offset);
@@ -182,18 +184,23 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     void reply(Stream& s) {
         if (closed || find(s.id) != &s || s.cancelled()) return;
         const auto& r = s.response;
+        if (s.response.fileSize() && s.method != "HEAD" && !s.window) {
+            s.window = make_segmented_shared<Stream::Window>();
+            return s.readFileChunk();
+        }
         auto lease = ThreadScratch<Http2Scratch>::acquire();
         auto& scratch = lease.get();
-        s.responseHeaders(allowedOrigin, scratch.fields);
-        if (!altSvc.empty()) scratch.fields.emplace_back("alt-svc", altSvc);
-        scratch.headers.reserve(scratch.fields.size());
-        for (auto& [key, val] : scratch.fields) {
-            scratch.headers.push_back({reinterpret_cast<uint8_t*>(key.data()),
-                                       reinterpret_cast<uint8_t*>(val.data()),
+        char status[32], length[32];
+        scratch.headers.reserve(s.response.extraHeaders().size() + 9);
+        auto add = [&](std::string_view key, std::string_view val) {
+            scratch.headers.push_back({reinterpret_cast<uint8_t*>(const_cast<char*>(key.data())),
+                                       reinterpret_cast<uint8_t*>(const_cast<char*>(val.data())),
                                        key.size(), val.size(), static_cast<uint8_t>(
                                            key == "set-cookie" ? NGHTTP2_NV_FLAG_NO_INDEX
                                                                : NGHTTP2_NV_FLAG_NONE)});
-        }
+        };
+        s.responseHeaders(allowedOrigin, scratch.names, status, length, add);
+        if (!altSvc.empty()) add("alt-svc", altSvc);
         nghttp2_data_provider2 provider{};
         provider.source.ptr = &s;
         provider.read_callback = readBody;
@@ -267,36 +274,64 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
 };
 
 void Stream::readFileChunk() {
-    auto owner = session.lock();
-    if (!owner || reading || cancelled() || fileRead >= response.fileSize()) return;
-    auto conn = owner->connection.lock();
+    auto peer = session.lock();
+    auto& w = *window;
+    if (!peer || peer->closed || w.reading || cancelled() || w.loaded >= response.fileSize()) return;
+    auto conn = peer->connection.lock();
     if (!conn) return;
-    reading = true;
-    const auto count = std::min(owner->maxFileChunk, response.fileSize() - fileRead);
-    const auto offset = response.fileOffset() + fileRead;
-    PooledString path(response.filePath(), BlockMemPool::global());
+    auto* eventLoop = conn->getLoop();
+    const auto remaining = response.fileSize() - w.loaded;
+    const auto count = std::min(peer->maxFileChunk, remaining);
+    // The first slot was charged by sendResponse. Retain each additional
+    // charge until stream destruction, including queued and cancelled reads.
+    if (!w.acquireSlot([&] {
+        const auto charge = std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(count));
+        auto& available = peer->available;
+        auto free = available.load();
+        do {
+            if (charge > free) return false;
+        } while (!available.compare_exchange_weak(free, free - charge));
+        reserved += charge;
+        return true;
+    })) return;
+
+    const auto offset = response.fileOffset() + w.loaded;
+    const auto slot = w.ready;
     auto self = shared_from_this();
-    auto* loop = conn->getLoop();
-    const bool noCache = owner->fileReadNoCache;
-    const bool queued = owner->blocking.enqueue([self, loop, path = std::move(path), chunk = std::move(fileChunk), offset, count, noCache]() mutable {
-        try { detail::readFileChunk(path, offset, count, noCache, chunk); }
-        catch (...) { chunk.clear(); }
-        loop->queueInLoop([self, chunk = std::move(chunk), count]() mutable {
-            if (self->cancelled()) return;
-            auto owner = self->session.lock();
-            if (!owner || owner->closed || owner->find(self->id) != self.get()) return;
-            self->reading = false;
-            if (chunk.size() != count) return self->reset();
-            self->fileRead += count;
-            self->fileChunk = std::move(chunk);
-            if (nghttp2_session_resume_data(owner->codec.get(), self->id)) return self->reset();
-            owner->flush();
-        });
+    const bool noCache = peer->fileReadNoCache;
+    w.reading = true;
+    auto complete = [self, slot, count](Status error) {
+        if (self->cancelled()) return;
+        auto peer = self->session.lock();
+        if (!peer || peer->closed || peer->find(self->id) != self.get()) return;
+        auto& w = *self->window;
+        w.reading = false;
+        const bool first = !w.loaded;
+        if (error != Status::Ok) {
+            if (!first) return self->reset();
+            self->response = Response::text(error, "");
+            return peer->reply(*self);
+        }
+        // Consumption may have advanced while this slot was being filled.
+        if (slot != w.ready) std::swap(w.blocks[slot], w.blocks[w.ready]);
+        ++w.ready;
+        w.loaded += count;
+        if (first) return peer->reply(*self);
+        if (!w.deferred) return;
+        w.deferred = false;
+        if (nghttp2_session_resume_data(peer->codec.get(), self->id)) return self->reset();
+        peer->flush();
+    };
+    const bool queued = peer->blocking.enqueue([self, eventLoop, complete, slot, offset, count, remaining, noCache] {
+        if (self->cancelled()) return;
+        bool ok = false;
+        try {
+            auto& w = *self->window;
+            ok = w.file.read(self->response.filePath(), offset, count, noCache, w.blocks[slot], remaining);
+        } catch (...) { ok = false; }
+        eventLoop->queueInLoop([complete, ok] { complete(ok ? Status::Ok : Status::InternalServerError); });
     });
-    if (!queued) {
-        reading = false;
-        loop->queueInLoop([self] { self->reset(); });
-    }
+    if (!queued) eventLoop->queueInLoop([complete] { complete(Status::ServiceUnavailable); });
 }
 
 Stream::~Stream() {

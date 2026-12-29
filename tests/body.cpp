@@ -1,3 +1,4 @@
+#include <fstream>
 #include "bh_http/HttpParser.hpp"
 #include "BodyReuse.hpp"
 #include "FileRead.hpp"
@@ -345,13 +346,32 @@ void testFileChunkReads() {
 #ifndef __APPLE__
         if (noCache) continue;
 #endif
-        check(detail::readFileChunk(path, 123, 4567, noCache, output));
+        detail::ResponseFile file;
+        check(file.read(path.view(), 123, 4567, noCache, output, 4567));
         check(output.view() == std::string_view(input).substr(123, 4567));
-        check(!detail::readFileChunk(path, 9990, 100, noCache, output));
+        check(!file.read(path.view(), 9990, 100, noCache, output, 100));
         check(output.empty());
     }
+    check(detail::ResponseFile::handles() == 0);
+    {
+        std::ofstream(name, std::ios::binary) << "AAAA";
+        detail::ResponseFile original;
+        check(original.read(path.view(), 0, 2, false, output, 4));
+        std::string result(output.view());
+        char replacement[] = "/tmp/bh-new-XXXXXX";
+        auto tmp = mkstemp(replacement);
+        check(tmp >= 0 && ::write(tmp, "BBBB", 4) == 4 && ::close(tmp) == 0);
+        check(::rename(replacement, name) == 0);
+        check(original.read(path.view(), 2, 2, false, output, 2));
+        check(result + std::string(output.view()) == "AAAA");
+        detail::ResponseFile next;
+        check(next.read(path.view(), 0, 2, false, output, 4) && output.view() == "BB");
+        check(::truncate(name, 2) == 0);
+        check(!next.read(path.view(), 2, 2, false, output, 2) && output.empty());
+    }
     check(::unlink(name) == 0);
-    check(!detail::readFileChunk(path, 0, 1, false, output));
+    check(!detail::ResponseFile{}.read(path.view(), 0, 1, false, output, 1));
+    check(detail::ResponseFile::handles() == 0);
     check(output.empty());
 }
 #endif

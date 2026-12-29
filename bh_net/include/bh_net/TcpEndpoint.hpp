@@ -56,6 +56,8 @@ public:
     PooledBuffer encodeBuffer(std::string_view payload) const;
     void encodeInto(std::string_view payload, PooledBuffer& out) const;
 
+    std::size_t delimiterSize() const noexcept { return delimiter_.size(); }
+
 private:
     std::string delimiter_;
     std::size_t maxFrameBytes_;
@@ -105,6 +107,21 @@ inline PooledBuffer encodeBuffer(const ICodec& codec, std::string_view payload) 
     PooledBuffer result(BlockMemPool::threadLocal());
     encodeInto(codec, payload, result);
     return result;
+}
+
+// send(data, size) consumes or copies the bytes before returning.
+template<class Connection>
+void sendEncoded(Connection& conn, const ICodec& codec, std::string_view payload) {
+    if (typeid(codec) == typeid(RawStreamCodec)) {
+        if (!payload.empty()) conn.send(payload.data(), payload.size());
+    } else if (typeid(codec) == typeid(LengthFieldCodec) || typeid(codec) == typeid(DelimiterCodec)) {
+        auto lease = ThreadScratch<TcpEncodeScratch>::acquire();
+        encodeInto(codec, payload, lease->frame);
+        conn.send(lease->frame.data(), lease->frame.size());
+    } else {
+        auto encoded = codec.encode(payload);
+        conn.send(encoded.data(), encoded.size());
+    }
 }
 
 struct TcpHandlers {
