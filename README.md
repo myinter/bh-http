@@ -80,6 +80,10 @@ if (server.dispatchLocal(check).body() != "ready") return 1;
 
 **JSON, responses and files**
 
+本源码树将定制 yyjson 编入 `bh::http`。启用 JSON 时可直接包含 `<yyjson.h>`，无需安装 yyjson。`Server::start()` 预选字符串解析和写入路径，提前调用时由首次使用线程安全地初始化。可用 `bh_yyjson_simd_backend()` 查询。长字符串可批量校验 ASCII、常见三字节中文和以 F0 开头的四字节 Emoji，AVX-512 路径在 128 字节以下使用 AVX2。短键优先内联处理，常用单字符转义可连续编解码。其余序列由原逻辑处理。
+
+This source tree bundles yyjson in `bh::http`. With JSON enabled, include `<yyjson.h>` directly. Server startup or earlier first use selects the ASCII, CJK and F0-prefixed emoji scanner for reading and writing once (AVX-512, AVX2, SSE2, NEON or scalar). Query it with `bh_yyjson_simd_backend()`. Short keys use inline checks. Common escapes are handled in runs. AVX-512 requires 128 bytes, with AVX2 used for shorter eligible strings.
+
 默认启用 JSON。下面的 `POST /echo` 用 yyjson 解析并回显正文，解析失败时返回 400。`put`、`delete_`、`options` 使用相同的处理函数签名。
 
 JSON is enabled by default. This `POST /echo` handler parses the body with yyjson and echoes it, returning 400 on invalid input. Use the same handler signature for `put`, `delete_` and `options`.
@@ -190,9 +194,13 @@ Connection migration is on by default. 0-RTT is off by default. Set `cfg.earlyDa
 
 **TLS buffers over TCP and request body ownership**
 
-直接建立的 POSIX 服务端 TLS 连接使用 Socket BIO，Linux 默认请求 kTLS，设置 `ServerConfig::tlsEnableKtls = false` 可关闭卸载并继续使用 Socket BIO。具体收发方向由内核、OpenSSL 和协商套件决定，未卸载的方向仍由 OpenSSL 加密或解密。客户端、STARTTLS 及 Windows 保留 Memory BIO。QUIC 不变。
+默认的 `ServerConfig::tlsBackend = bh_net::TlsBackend::Auto` 在 Linux 上按已接受连接的本地和对端地址、端口选择路由。每个 I/O 线程仅缓存 2 秒的关闭决定，未发现可卸载网卡时可跳过路由查询。启用前始终实时查询 ethtool 并复核路由。仅当 TX 和 RX 都支持且已启用硬件 TLS 时，通过 OpenSSL Socket BIO 尝试 kTLS。Linux 仍可按方向选择软件 kTLS，探测结果不代表实际卸载。设置 `tlsEnableKtls = false` 完全禁用尝试。可用 `bh_net::TlsCapabilities::detectInterface("eth0")` 或 `detectSocket(acceptedFd)` 查询，`known == false` 表示未知。
 
-POSIX listeners use a socket BIO for initial TLS and request kTLS by default on Linux. Each unsupported direction stays in user space. Set `ServerConfig::tlsEnableKtls = false` to keep TLS in user space with the same socket BIO. Clients, STARTTLS and Windows retain memory BIOs.
+POSIX 静态证书服务端默认优先 picotls TLS 1.3（libcrypto），TLS 1.2 在同端口回退 OpenSSL。显式指定 TLS 1.3 套件、动态证书、客户端认证、Windows 或关闭 `BH_NET_ENABLE_PICOTLS` 时使用 OpenSSL。客户端、STARTTLS 和 QUIC 保持原路径。选择 `TlsBackend::PicoTLS` 跳过 kTLS，保留兼容回退。选择 `TlsBackend::OpenSSL` 强制 OpenSSL，做纯用户态对照时同时设置 `tlsEnableKtls = false`。
+
+Auto probes the accepted Linux TCP flow and requests kTLS only for an interface with confirmed active TLS offload in both directions. Kernel software fallback is possible. Static POSIX listeners otherwise prefer picotls TLS 1.3 with OpenSSL compatibility fallback. Set `tlsEnableKtls = false` to disable kernel TLS and `tlsBackend = bh_net::TlsBackend::OpenSSL` to select OpenSSL explicitly.
+
+TLS HTTP/1 的 JSON 响应在同步发送完成或未写完的部分已由连接接管后，可向当前线程归还一个全局池分配的缓冲块，最多保留 64 KiB。后续 HTTP JSON 序列化独占取用，只复用容量，每次都重新编码。picotls 的短请求在已有空闲连续缓冲区时使用单次 read，分片及扩容仍走原路径。
 
 同步 TLS HTTP/1 回显若持有本次解析分离的完整正文，优先把响应头写入正文之前的私有空间。正文始终只读。其他已有所有者的简单响应在总长不超过 16 KiB 时，复用线程内暂存区合并发送。更大的正文继续使用共享节点，JSON 的预留头部路径优先。
 
@@ -241,7 +249,7 @@ Call `server.quicStats()` for connection, handshake, memory and rejection counte
 
 **Concurrency, timers and shutdown**
 
-`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。`workerNice` / `ioNice` 在绑核后通过 `setpriority` 调整 Worker/I/O 线程优先级（0 不改动），`workerSchedPolicy` 支持 `Inherit/Other/Batch/Idle`（Linux 映射 `SCHED_OTHER/SCHED_BATCH/SCHED_IDLE`），`workerStartHook` 在每个 Worker 线程完成绑核与调度设置后、进入事件循环前回调 `WorkerStartInfo{role, roleIndex, roleTotal, cpuId}`。POSIX 的 OpenSSL 服务端直连固定使用 Socket BIO，Linux 通过 `ServerConfig::tlsEnableKtls` 控制是否请求 kTLS（默认开启）。`tlsEnableSessionTickets` 控制静态证书服务端的无状态会话票据。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。所有协程定时器 deadline 按 200µs tick 向上合并（同一 tick 内的定时器共享一次唤醒，实际延迟不少于请求值、最多 +0.2ms），I/O loop 的活跃协程使用 Task promise 内嵌侵入式链表记账，避免每请求哈希节点分配。
+`ioThreads` 控制网络线程，`workers` 控制业务线程，`coroutinesPerWorker` 限制每个工作线程的协程数。`workerNice` / `ioNice` 在绑核后通过 `setpriority` 调整 Worker/I/O 线程优先级（0 不改动），`workerSchedPolicy` 支持 `Inherit/Other/Batch/Idle`（Linux 映射 `SCHED_OTHER/SCHED_BATCH/SCHED_IDLE`），`workerStartHook` 在每个 Worker 线程完成绑核与调度设置后、进入事件循环前回调 `WorkerStartInfo{role, roleIndex, roleTotal, cpuId}`。Linux 的自动卸载策略见上文。`tlsEnableSessionTickets` 控制静态证书服务端的无状态会话票据。通过 `maxBodyBytes` 和 `maxQueuedResponseBytes` 限制请求正文与单连接待发数据。普通路由默认使用 `Dispatch::Worker`。`Dispatch::Inline`、Socket 和定时器回调应避免阻塞。异步路由（`getAsync` / `postAsync` 等）可通过第三个参数传入 `Dispatch::Inline` 直接在所属 I/O 线程上运行协程：`co_await bh_net::sleepFor(duration)` 使用每个 I/O loop 的本地协程定时器堆（共享一个 trantor 定时器），`co_await offload(...)` 与异步客户端完成后续体会投递回原 I/O 线程；未指定时仍默认进入 Worker 池。所有协程定时器 deadline 按 200µs tick 向上合并（同一 tick 内的定时器共享一次唤醒，实际延迟不少于请求值、最多 +0.2ms），I/O loop 的活跃协程使用 Task promise 内嵌侵入式链表记账，避免每请求哈希节点分配。
 
 Use `ioThreads` for network threads, `workers` for application threads and `coroutinesPerWorker` for per-worker concurrency. Limit request bodies and queued bytes per connection with `maxBodyBytes` and `maxQueuedResponseBytes`. Most routes default to `Dispatch::Worker`. Keep `Dispatch::Inline` handlers, socket callbacks and timers nonblocking. Async routes (`getAsync`, `postAsync`, ...) accept `Dispatch::Inline` as an optional argument to run the coroutine on the owning I/O loop: `co_await bh_net::sleepFor(duration)` uses a per-I/O-loop coroutine timer heap backed by a single trantor timer, and `co_await offload(...)` / async client continuations post back to the same I/O thread. The default remains the Worker pool.
 
@@ -340,9 +348,9 @@ cmake --build build --config Release
 
 **Direct CMake Integration (`add_subdirectory` / `FetchContent`)**
 
-如果项目不使用 vcpkg overlay，也可以将 `bh-http` 作为子目录或通过 `FetchContent` 引入，按需开启协议选项并链接唯一目标 `bh::http`（需已安装 OpenSSL、BHCppHPToolKit，以及按需安装 yyjson / libnghttp2 / libngtcp2 / libnghttp3）。
+如果项目不使用 vcpkg overlay，也可以将 `bh-http` 作为子目录或通过 `FetchContent` 引入，按需开启协议选项并链接唯一目标 `bh::http`（需已安装 OpenSSL、BHCppHPToolKit，以及按需安装 libnghttp2 / libngtcp2 / libnghttp3）。
 
-If you prefer not to use vcpkg overlay ports, include `bh-http` via `add_subdirectory` or `FetchContent`, toggle the desired feature options, and link against the single target `bh::http` (requires OpenSSL, BHCppHPToolKit, and optional yyjson / libnghttp2 / libngtcp2 / libnghttp3).
+If you prefer not to use vcpkg overlay ports, include `bh-http` via `add_subdirectory` or `FetchContent`, toggle the desired feature options, and link against the single target `bh::http` (requires OpenSSL, BHCppHPToolKit, and optional libnghttp2 / libngtcp2 / libnghttp3).
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -373,7 +381,7 @@ target_link_libraries(demo PRIVATE bh::http)
 
 | CMake 选项 / Option     | 默认值 / Default | 说明 / Description                                                                   |
 | :---------------------- | :--------------: | :----------------------------------------------------------------------------------- |
-| `BH_HTTP_ENABLE_JSON` |      `ON`      | 启用 `yyjson` JSON 编解码 / Enable `yyjson` JSON support                         |
+| `BH_HTTP_ENABLE_JSON` |      `ON`      | 启用内置 yyjson / Enable bundled yyjson                         |
 | `BH_HTTP_ENABLE_H2`   |     `OFF`     | 启用 HTTP/2（需 `libnghttp2 >= 1.61`）/ Enable HTTP/2 via `nghttp2`              |
 | `BH_HTTP_ENABLE_H3`   |     `OFF`     | 启用 HTTP/3 QUIC（需 OpenSSL 3.5+、`ngtcp2`、`nghttp3`）/ Enable HTTP/3 via QUIC |
 

@@ -1,3 +1,5 @@
+#include "../bh_net/src/KtlsMissCache.hpp"
+#include <bh_net/TlsCapabilities.hpp>
 #include <trantor/net/inner/TcpConnectionImpl.h>
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/Channel.h>
@@ -23,6 +25,36 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testKtlsMissCache() {
+    bh_net::detail::KtlsMissCache cache;
+    auto now = std::chrono::steady_clock::now();
+    unsigned selected = 1, routes = 0, probes = 0, scans = 0;
+    bool none = false;
+    bh_net::TlsDeviceCapabilities caps;
+    auto decide = [&] {
+        return cache.decide(now, [&] { ++routes; return selected; },
+                            [&](unsigned) { ++probes; return caps; },
+                            [&](unsigned) { ++scans; return none; });
+    };
+    require(!decide() && !decide() && probes == 2 && scans == 0, "unknown cached");
+    caps.known = true;
+    require(!decide() && !decide() && probes == 3 && routes == 4, "interface miss");
+    selected = 2;
+    caps.txSupported = caps.rxSupported = caps.txEnabled = caps.rxEnabled = true;
+    require(decide() && decide() && probes == 5, "positive must be rechecked");
+    caps.rxEnabled = false;
+    require(!decide() && scans == 1, "disabled RX or excessive scan");
+    now += std::chrono::seconds(2);
+    none = true;
+    require(!decide() && scans == 2, "missing host negative");
+    const auto previous = routes;
+    selected = 3;
+    caps.rxEnabled = true;
+    require(!decide() && routes == previous, "host miss did not bypass route");
+    now += std::chrono::seconds(2);
+    require(decide() && routes == previous + 1, "hotplug expiry");
 }
 
 void testDuplexReadiness() {
@@ -325,6 +357,9 @@ void testTrantorIoLimits() {
         require(peer >= 0, "loopback connection failed");
         int fd = accept(listener, nullptr, nullptr);
         close(listener);
+        require(!bh_net::TlsCapabilities::shouldRequestKtls(fd), "loopback kTLS policy");
+        require(!bh_net::TlsCapabilities::detectSocket(fd).hardwareEnabled(),
+                "loopback should not select hardware TLS");
         require(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0, "accept failed");
         auto conn = std::make_shared<trantor::TcpConnectionImpl>(
             &loop, fd, trantor::InetAddress());
@@ -350,6 +385,23 @@ void testTrantorIoLimits() {
 }
 
 int main() {
+    using bh_net::TlsCapabilities;
+    require(!TlsCapabilities::detectSocket(-1).known, "invalid socket");
+    require(!TlsCapabilities::detectInterface("").known, "empty interface");
+    require(!TlsCapabilities::detectInterface(std::string_view("lo\0x", 4)).known, "embedded NUL");
+    for (unsigned bits = 0; bits < 32; ++bits) {
+        bh_net::TlsDeviceCapabilities caps;
+        caps.known = bits & 1;
+        caps.txSupported = bits & 2;
+        caps.txEnabled = bits & 4;
+        caps.rxSupported = bits & 8;
+        caps.rxEnabled = bits & 16;
+        require(caps.hardwareEnabled() == ((bits & 7) == 7 || (bits & 25) == 25),
+                "hardware capability mismatch");
+        require(caps.eligibleForKtls() == (bits == 31),
+                "kTLS requires confirmed active offload in both directions");
+    }
+    testKtlsMissCache();
     testDuplexReadiness();
     testConcurrentQuit();
     testIdleWheelBursts();

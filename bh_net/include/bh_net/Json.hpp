@@ -107,6 +107,13 @@ public:
     enum class Layout { Body, Http };
     static constexpr std::size_t headerCapacity = 256;
 private:
+    // One global-pool allocation can be returned by a completed inline
+    // HTTPS send. Moving it out makes nested encodes independent.
+    static PooledString& httpSpare() noexcept {
+        static thread_local PooledString spare(BlockMemPool::global());
+        return spare;
+    }
+
     struct PooledWriter {
         PooledString* out;
         std::size_t offset;
@@ -158,6 +165,10 @@ private:
 
     template <typename WriteFn>
     void encode(WriteFn&& writeFn) noexcept {
+        if (http_ && &data_.memoryPool() == &BlockMemPool::global()) {
+            auto& spare = httpSpare();
+            if (!spare.isInline()) data_ = std::move(spare);
+        }
         PooledWriter writer{&data_, http_ ? headerCapacity : 0};
         yyjson_alc alc{writerMalloc, writerRealloc, writerFree, &writer};
         std::size_t len = 0;
@@ -221,6 +232,14 @@ public:
     explicit operator bool() const noexcept { return valid_; }
     std::string_view view() const noexcept {
         return valid_ ? data_.view().substr(http_ ? headerCapacity : 0) : std::string_view{};
+    }
+    static void recycleHttpStorage(PooledString&& storage) noexcept {
+        if (&storage.memoryPool() != &BlockMemPool::global() ||
+            storage.capacity() >= 65536 || storage.isInline()) return;
+        auto& spare = httpSpare();
+        if (spare.capacity() >= storage.capacity()) return;
+        storage.clear();
+        spare = std::move(storage);
     }
     bool hasHeaderSpace() const noexcept { return valid_ && http_; }
     PooledString release() noexcept {

@@ -214,6 +214,8 @@ struct TRANTOR_EXPORT TLSPolicy final
         return *this;
     }
     int getBufferIdleSeconds() const { return bufferIdleSeconds_; }
+    TLSPolicy &setAdaptiveTls(bool enable) { adaptiveTls_ = enable; return *this; }
+    bool adaptiveTls() const { return adaptiveTls_; }
     TLSPolicy &setEnableKtls(bool enable)
     {
         enableKtls_ = enable;
@@ -322,6 +324,7 @@ struct TRANTOR_EXPORT TLSPolicy final
     bool useOldTLS_ = false;  // turn into specific version
     int bufferIdleSeconds_ = 0;
     bool enableKtls_ = true;
+    bool adaptiveTls_ = false;
     bool enableSessionTickets_ = true;
     bool validate_ = true;
     bool allowBrokenChain_ = false;

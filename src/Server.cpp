@@ -226,6 +226,12 @@ namespace bh_http
                 {
                     BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::ownedPrependHits;)
                     conn->send(wire.data(), wire.size());
+#ifdef BH_HTTP_ENABLE_JSON
+                    // The synchronous send consumed the bytes or copied its
+                    // unsent tail. Only a private prefixed body reaches here.
+                    if (conn->isSSLConnection() && res.contentType() == "application/json; charset=utf-8")
+                        bh_net::json::Encoded::recycleHttpStorage(res.takeStorage());
+#endif
                     if (!keepAlive) conn->shutdown();
                     return true;
                 }
@@ -1517,7 +1523,8 @@ namespace bh_http
                 if (!spec.tlsCertPath.empty() && !spec.tlsKeyPath.empty())
                 {
                     auto policy = trantor::TLSPolicy::defaultServerPolicy(spec.tlsCertPath, spec.tlsKeyPath);
-                    policy->setEnableKtls(config.tlsEnableKtls)
+                    policy->setAdaptiveTls(config.tlsBackend != bh_net::TlsBackend::OpenSSL)
+                        .setEnableKtls(config.tlsEnableKtls && config.tlsBackend != bh_net::TlsBackend::PicoTLS)
                         .setBufferIdleSeconds(config.tlsBufferIdleSeconds)
                         .setEnableSessionTickets(config.tlsEnableSessionTickets)
                         .setTls13CipherSuites(config.tls13CipherSuites)
@@ -2062,6 +2069,9 @@ namespace bh_http
     void Server::start()
     {
         bh_http::simd::init();
+#ifdef BH_HTTP_ENABLE_JSON
+        (void)bh_yyjson_simd_backend();
+#endif
         if (config_.tlsCertPath.empty() != config_.tlsKeyPath.empty())
             throw std::invalid_argument("TLS requires both certificate and key");
         if (config_.enableHttp2 && config_.tlsCertPath.empty())

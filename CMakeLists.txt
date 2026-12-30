@@ -35,8 +35,16 @@ function(bh_add_transport)
 endfunction()
 bh_add_transport()
 
-if(BH_HTTP_ENABLE_JSON AND NOT BH_HTTP_IN_TREE)
-  find_package(yyjson CONFIG REQUIRED)
+target_sources(bh_http_transport PRIVATE bh_net/src/TlsCapabilities.cpp)
+target_include_directories(bh_http_transport PRIVATE bh_net/include)
+option(BH_NET_ENABLE_PICOTLS "Enable picotls for server-side TLS 1.3" ON)
+if(BH_NET_ENABLE_PICOTLS AND NOT WIN32 AND OPENSSL_VERSION VERSION_GREATER_EQUAL "1.1.1")
+  set(pico_sources third_party/picotls/lib/picotls.c third_party/picotls/lib/openssl.c
+      third_party/picotls/lib/hpke.c third_party/picotls/lib/pembase64.c)
+  target_sources(bh_http_transport PRIVATE ${pico_sources})
+  set_source_files_properties(${pico_sources} TARGET_DIRECTORY bh_http_transport PROPERTIES COMPILE_OPTIONS "-w")
+  target_include_directories(bh_http_transport SYSTEM PRIVATE third_party/picotls/include)
+  target_compile_definitions(bh_http_transport PRIVATE BH_NET_PICOTLS)
 endif()
 
 if(BH_HTTP_ENABLE_H2)
@@ -92,7 +100,18 @@ endif()
 
 if(BH_HTTP_ENABLE_JSON)
   target_compile_definitions(bh-http PUBLIC BH_HTTP_ENABLE_JSON=1)
-  target_link_libraries(bh-http PUBLIC yyjson::yyjson)
+  target_sources(bh-http PRIVATE third_party/yyjson/src/yyjson.c
+                                 third_party/yyjson/src/JsonSimd.cpp)
+  target_compile_features(bh-http PRIVATE c_std_99)
+  target_include_directories(bh-http PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson/src>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bh-http/vendor/yyjson>)
+  if(NOT BH_HTTP_IN_TREE)
+    install(FILES third_party/yyjson/src/yyjson.h
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bh-http/vendor/yyjson)
+    install(FILES third_party/yyjson/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http
+            RENAME yyjson-LICENSE)
+  endif()
 endif()
 
 if(BH_HTTP_ENABLE_H2)
@@ -110,6 +129,11 @@ endif()
 option(BH_HTTP_BUILD_TESTS "Build protocol-independent stream tests" OFF)
 if(BH_HTTP_BUILD_TESTS OR (BH_HTTP_IN_TREE AND BUILD_TESTING))
   enable_testing()
+  if(BH_HTTP_ENABLE_JSON)
+    add_executable(bh-json-simd-test tests/json_simd.cpp)
+    target_link_libraries(bh-json-simd-test PRIVATE bh-http)
+    add_test(NAME bh-json-simd COMMAND bh-json-simd-test)
+  endif()
   if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(trantor-io-test tests/trantor_io.cpp)
     target_link_libraries(trantor-io-test PRIVATE bh-http)
@@ -206,3 +230,4 @@ install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/bh-httpConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http
 )
+

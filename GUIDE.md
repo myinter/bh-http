@@ -175,7 +175,7 @@ JSON is enabled by default. Invalid JSON sent to `/echo` returns HTTP 400. With 
 | 功能 | CMake 默认值 | 运行时 |
 | --- | --- | --- |
 | HTTP/1.1 | 内置 | `127.0.0.1:8080` |
-| JSON | `BH_HTTP_ENABLE_JSON=ON` | yyjson，兼容 JsonCpp |
+| JSON | `BH_HTTP_ENABLE_JSON=ON` | 内置定制 yyjson，兼容 JsonCpp |
 | HTTP/2 | `BH_HTTP_ENABLE_H2=OFF` | `cfg.enableHttp2 = true`，TLS ALPN `h2` |
 | HTTP/3 | `BH_HTTP_ENABLE_H3=OFF` | `cfg.enableHttp3 = true`，QUIC / TLS 1.3 / UDP |
 | WebSocket | 内置 | HTTP/1.1 Upgrade，RFC 6455 |
@@ -184,7 +184,7 @@ JSON is enabled by default. Invalid JSON sent to `/echo` returns HTTP 400. With 
 | Feature | CMake default | Runtime |
 | --- | --- | --- |
 | HTTP/1.1 | Built in | `127.0.0.1:8080` |
-| JSON | `BH_HTTP_ENABLE_JSON=ON` | yyjson with JsonCpp compatibility |
+| JSON | `BH_HTTP_ENABLE_JSON=ON` | Bundled yyjson with JsonCpp compatibility |
 | HTTP/2 | `BH_HTTP_ENABLE_H2=OFF` | `cfg.enableHttp2 = true`, TLS ALPN `h2` |
 | HTTP/3 | `BH_HTTP_ENABLE_H3=OFF` | `cfg.enableHttp3 = true`, QUIC / TLS 1.3 / UDP |
 | WebSocket | Built in | HTTP/1.1 Upgrade, RFC 6455 |

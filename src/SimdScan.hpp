@@ -48,7 +48,7 @@ inline SimdLevel detectCpuSimdLevel() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_cpu_init();
 #if defined(__AVX512BW__) || (defined(__GNUC__) && !defined(__APPLE__)) || defined(__clang__)
-    if (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
         return SimdLevel::AVX512;
     }
 #endif
@@ -75,7 +75,7 @@ inline SimdLevel detectCpuSimdLevel() noexcept {
     const bool zmmEnabled = (xcr0 & 0xE6) == 0xE6;
     __cpuidex(regs, 7, 0);
     const bool hasAvx2 = ymmEnabled && ((regs[1] & (1 << 5)) != 0);
-    const bool hasAvx512 = zmmEnabled &&
+    const bool hasAvx512 = hasAvx2 && zmmEnabled &&
                            ((regs[1] & (1 << 16)) != 0) &&  // AVX512F
                            ((regs[1] & (1 << 30)) != 0) &&  // AVX512BW
                            ((regs[1] & (1 << 31)) != 0);    // AVX512VL

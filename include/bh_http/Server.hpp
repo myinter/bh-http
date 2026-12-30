@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HttpTypes.hpp"
+#include "bh_net/TlsCapabilities.hpp"
 #include "Router.hpp"
 #include "WebSocket.hpp"
 #include "bh_net/ClientTypes.hpp"
@@ -92,8 +93,9 @@ namespace bh_http
         // OpenSSL TCP record buffers: 0 release immediately, negative
         // retain until close, positive idle delay (3s by default; busy loops batch checks).
         int tlsBufferIdleSeconds = 3;
-        // Request Linux kernel TLS when supported. Socket BIO stays active either way.
-        bool tlsEnableKtls = false;
+        // Allow Linux kTLS only after both NIC directions report active TLS offload.
+        bool tlsEnableKtls = true;
+        bh_net::TlsBackend tlsBackend = bh_net::TlsBackend::Auto;
         bool tlsEnableSessionTickets = true; // Stateless server session tickets (static certificate path)
         std::size_t maxPipelineDepth = 32;
         std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;

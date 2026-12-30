@@ -16,10 +16,6 @@ if(@BH_HTTP_ENABLE_H3@)
   pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2_crypto_ossl>=1.26.0 libngtcp2>=1.26.0 libnghttp3>=1.19.0)
 endif()
 
-if(@BH_HTTP_ENABLE_JSON@)
-  find_dependency(yyjson CONFIG)
-endif()
-
 if(@BH_HTTP_WEB_EXT_HAS_ZLIB@)
   find_dependency(ZLIB)
 endif()

@@ -13,6 +13,11 @@ extern "C" void bh_probe_handshake(bool, bool, bool, const char *);
 #include <chrono>
 #include <trantor/net/inner/TLSProvider.h>
 
+#include <bh_net/TlsCapabilities.hpp>
+#ifdef BH_NET_PICOTLS
+#include <picotls.h>
+#include <picotls/openssl.h>
+#endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
@@ -345,8 +350,14 @@ static int serverSelectProtocol(SSL *ssl,
 
 namespace trantor
 {
+#ifdef BH_NET_PICOTLS
+#include "PicoContext.inc"
+#endif
 struct SSLContext
 {
+#ifdef BH_NET_PICOTLS
+    std::shared_ptr<PicoContext> pico;
+#endif
     SSLContext(
         bool useOldTLS,
         const std::vector<std::pair<std::string, std::string>> &sslConfCmds,
@@ -842,6 +853,10 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     OpenSSLProvider(TcpConnection *conn, TLSPolicyPtr policy, SSLContextPtr ctx)
         : TLSProvider(conn, std::move(policy), std::move(ctx))
     {
+    }
+
+    void initializeOpenSSL()
+    {
         ssl_ = SSL_new(contextPtr_->ctx());
         if (!ssl_) throw std::bad_alloc();
         BH_TLS_TRACE(SSL_set_msg_callback(ssl_, +[](int write, int, int type, const void* data,
@@ -901,7 +916,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         idleArmed_ = false;
         const bool retry = touched_;
         touched_ = batched_ = false;
-        if (processedSslError_ || !SSL_is_init_finished(ssl_)) return;
+        if (processedSslError_ || !ssl_ || !SSL_is_init_finished(ssl_)) return;
         if (retry) {
             BH_TLS_TRACE(++tls_diag::deferred;)
             return noteActivity();
@@ -1005,11 +1020,41 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         return true;
     }
 
+#ifdef BH_NET_PICOTLS
+#include "PicoConnection.inc"
+#endif
     virtual void startEncryption() override
     {
         if (started_ || processedSslError_)
             return;
         started_ = true;
+        bool hardware = false;
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+        if (initialFd >= 0 && contextPtr_->isServer && policyPtr_->getEnableKtls())
+        {
+#ifdef BH_LINUX_BIO_PROBE
+            // Keep the dedicated loopback software-kTLS benchmark explicit.
+            const char *mode = std::getenv("BH_BIO");
+            hardware = mode && std::strcmp(mode, "ktls") == 0;
+#else
+            hardware = bh_net::TlsCapabilities::shouldRequestKtls(initialFd);
+#endif
+        }
+#endif
+#ifdef BH_NET_PICOTLS
+        if (!hardware && initialFd >= 0 && contextPtr_->pico) {
+            pico_.reset(ptls_new(&contextPtr_->pico->ctx, 1));
+            if (pico_) return;
+        }
+#endif
+        initializeOpenSSL();
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
+        // SSL_new may inherit options from an external OpenSSL configuration.
+        if (hardware) SSL_set_options(ssl_, SSL_OP_ENABLE_KTLS);
+        else SSL_clear_options(ssl_, SSL_OP_ENABLE_KTLS);
+#else
+        (void)hardware;
+#endif
         if (!setupTransport())
         {
             processedSslError_ = true;
@@ -1073,6 +1118,9 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     virtual void recvData(MsgBuffer *buffer) override
     {
+#ifdef BH_NET_PICOTLS
+        if (pico_) return recvPico(buffer);
+#endif
         if (direct)
         {
             if (!started_ || processedSslError_) return;
@@ -1136,7 +1184,19 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     virtual void close() override
     {
-        if (processedSslError_ || !SSL_is_init_finished(ssl_) ||
+#ifdef BH_NET_PICOTLS
+        if (pico_) {
+            if (picoReady_ && !picoClosed_ && !processedSslError_) {
+                picoClosed_ = true;
+                auto &scratch = picoOutput();
+                PicoBuffer out(scratch);
+                if (!ptls_send_alert(pico_.get(), &out, PTLS_ALERT_LEVEL_WARNING, PTLS_ALERT_CLOSE_NOTIFY))
+                    emitPico(scratch, out);
+            }
+            return;
+        }
+#endif
+        if (processedSslError_ || !ssl_ || !SSL_is_init_finished(ssl_) ||
             (direct && (getBufferedData().readableBytes() ||
                         (SSL_get_shutdown(ssl_) & SSL_SENT_SHUTDOWN && !shutdownPending_))))
             return;
@@ -1157,7 +1217,10 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     virtual ssize_t sendData(const char *data, size_t len) override
     {
-        if (processedSslError_ || !SSL_is_init_finished(ssl_))
+#ifdef BH_NET_PICOTLS
+        if (pico_) return sendPico(data, len);
+#endif
+        if (processedSslError_ || !ssl_ || !SSL_is_init_finished(ssl_))
         {
             errno = processedSslError_ ? EPIPE : EAGAIN;
             return processedSslError_ ? -1 : 0;
@@ -1221,6 +1284,9 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     bool sendBufferedData() override
     {
+#ifdef BH_NET_PICOTLS
+        if (pico_) return TLSProvider::sendBufferedData();
+#endif
         auto &buffer = getBufferedData();
         if (direct)
         {
@@ -1716,7 +1782,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
 
     bool fastRead_ = true;
     bool shutdownPending_ = false;
-    SSL *ssl_;
+    SSL *ssl_ = nullptr;
     BIO *rbio_ = nullptr;
     BIO *wbio_ = nullptr;
     SSL_SESSION *configuredSession_{nullptr};
@@ -1748,16 +1814,6 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
     auto ctx = make_segmented_shared<SSLContext>(policy.getUseOldTLS(),
                                             policy.getConfCmds(),
                                             isServer);
-#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
-    if (policy.getEnableKtls()) {
-        // kTLS: let OpenSSL offload record encryption/decryption to the Linux
-        // kernel when the cipher and kernel support it; otherwise it silently
-        // falls back to userspace TLS.
-        SSL_CTX_set_options(ctx->ctx(), SSL_OP_ENABLE_KTLS);
-    }
-#else
-    (void)policy.getEnableKtls();
-#endif
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
     if (!policy.getTls13CipherSuites().empty())
     {
@@ -1949,5 +2005,13 @@ SSLContextPtr trantor::newSSLContext(const TLSPolicy &policy, bool isServer)
         SSL_CTX_set_options(ctx->ctx(), SSL_OP_NO_TICKET);
     }
 
+#ifdef BH_NET_PICOTLS
+    if (isServer && policy.adaptiveTls() && !ctx->certificateProvider &&
+        !policy.getPeerCertificateRequest() && !policy.getValidate() &&
+        policy.getConfCmds().empty() && policy.getTls13CipherSuites().empty()) {
+        auto pico = make_segmented_shared<PicoContext>();
+        if (pico->init(ctx->ctx(), ctx->alpnProtocols, policy.getEnableSessionTickets())) ctx->pico = std::move(pico);
+    }
+#endif
     return ctx;
 }

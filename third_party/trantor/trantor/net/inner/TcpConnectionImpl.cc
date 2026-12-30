@@ -207,10 +207,25 @@ void TcpConnectionImpl::readCallback()
     while (totalRead < kMaxReadBytesPerLoopTurn)
     {
         size_t offered = 0;
-        ssize_t n = readBuffer_.readFd(socket_.fd(),
-                                       &ret,
-                                       &offered,
-                                       kMaxReadBytesPerLoopTurn - totalRead);
+        ssize_t n;
+#ifdef BH_NET_PICOTLS
+        // A warm picotls connection usually receives a complete small request
+        // in one contiguous read. Keep the existing drain, fairness budget and
+        // error handling. Partial records still use readFd's growth policy.
+        if (tlsProviderPtr_ && tlsProviderPtr_->initialFd >= 0 && !tlsHandshakePending_ &&
+            !readBuffer_.readableBytes() && readBuffer_.writableBytes())
+        {
+            offered = std::min(readBuffer_.writableBytes(), kMaxReadBytesPerLoopTurn - totalRead);
+            n = ::read(socket_.fd(), readBuffer_.beginWrite(), offered);
+            if (n > 0) readBuffer_.hasWritten(static_cast<size_t>(n));
+            else if (n < 0) ret = errno;
+        }
+        else
+#endif
+        {
+            n = readBuffer_.readFd(socket_.fd(), &ret, &offered,
+                                   kMaxReadBytesPerLoopTurn - totalRead);
+        }
         // LOG_TRACE<<"read "<<n<<" bytes from socket";
         if (n == 0)
         {
