@@ -17,6 +17,8 @@ option(BH_HTTP_ENABLE_CARES "Enable the c-ares DNS resolver" OFF)
 option(BH_HTTP_ENABLE_OBS "Build optional bh-http-obs observability addon" OFF)
 option(BH_HTTP_ENABLE_WEB_EXT "Build optional bh-http-web-ext commercial web addon" OFF)
 option(BH_NET_ENABLE_CLUSTER "Build optional bh-net-cluster distributed RPC/routing addon" OFF)
+option(BH_HTTP_WS_DIAGNOSTICS "Instrument WebSocket and transport traffic for benchmarks" OFF)
+option(BH_HTTP_WS_ECHO_HEADROOM "Reuse short WebSocket receive headroom for synchronous echoes" OFF)
 option(BH_HTTP_REQUEST_POOL_STATS "Instrument request pool operations for benchmarks" OFF)
 
 find_package(Threads REQUIRED)
@@ -70,11 +72,19 @@ add_library(bh-http STATIC
   src/HttpParser.cpp
   src/Router.cpp
   src/WebSocket.cpp
+  src/WebSocketUtf8.cpp
   src/WebSocketClient.cpp
   src/Server.cpp
 )
 add_library(bh::http ALIAS bh-http)
 target_compile_features(bh-http PUBLIC cxx_std_20)
+if(BH_HTTP_WS_ECHO_HEADROOM)
+  target_compile_definitions(bh-http PRIVATE BH_HTTP_WS_ECHO_HEADROOM=1)
+endif()
+if(BH_HTTP_WS_DIAGNOSTICS)
+  target_compile_definitions(bh_http_transport PRIVATE BH_HTTP_WS_DIAGNOSTICS=1)
+  target_compile_definitions(bh-http PUBLIC BH_HTTP_WS_DIAGNOSTICS=1)
+endif()
 if(BH_HTTP_REQUEST_POOL_STATS)
   # Request's layout includes a diagnostic owner marker in this build.
   target_compile_definitions(bh-http PUBLIC BH_HTTP_REQUEST_POOL_STATS=1)

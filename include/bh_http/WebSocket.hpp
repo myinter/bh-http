@@ -68,8 +68,9 @@ public:
 
 private:
     friend class Server;
+    static void withWriteBatch(trantor::TcpConnection *socket, const std::function<void()> &read);
     bool onOwnedData(trantor::MsgBuffer& buffer, const bh_net::ChannelPtr& owner);
-    bool drainFrames(trantor::MsgBuffer& buffer);
+    bool drainFrames(trantor::MsgBuffer& buffer, const bh_net::ChannelPtr& owner);
     std::atomic<std::size_t> posted_{0};
     void postFrame(std::uint8_t opcode, std::string_view payload);
     bool reservePost(std::size_t bytes);

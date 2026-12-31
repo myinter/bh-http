@@ -21,6 +21,10 @@
 #include <trantor/utils/Logger.h>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <functional>
+#include <array>
+#include <algorithm>
+#include <cassert>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -85,6 +89,10 @@ class BufferNode : public NonCopyable
     // 每节点一份 shared_ptr 控制块和原子引用计数；跨线程创建仍走 shared_ptr。
     static RawBufferNode newMemBufferNodeRaw();
     static RawBufferNode newOwnedBufferNodeRaw(MsgBuffer &&buffer);
+    // Header is stored in the node. The owner keeps the body alive while queued.
+    static RawBufferNode newHeaderBodyNodeRaw(std::string_view header,
+                                              std::shared_ptr<const void> owner,
+                                              std::string_view body);
     static BufferNodePtr newSharedBufferNode(std::shared_ptr<MsgBuffer> header,
                                              std::shared_ptr<const void> bodyOwner,
                                              std::string_view body);
@@ -121,6 +129,41 @@ class BufferNode : public NonCopyable
 
   protected:
     bool isDone_{false};
+};
+
+class InlineHeaderBodyNode final : public BufferNode
+{
+  public:
+    InlineHeaderBodyNode(std::string_view header, std::shared_ptr<const void> owner,
+                         std::string_view body)
+        : owner_(std::move(owner)), body_(body)
+    {
+        assert(header.size() <= header_.size());
+        headerSize_ = header.size();
+        std::memcpy(header_.data(), header.data(), headerSize_);
+    }
+    void getData(const char *&data, size_t &len) override {
+        if (headerOffset_ < headerSize_) {
+            data = header_.data() + headerOffset_;
+            len = headerSize_ - headerOffset_;
+        } else { data = body_.data(); len = body_.size(); }
+    }
+    std::string_view nextData() const override {
+        return headerOffset_ < headerSize_ ? body_ : std::string_view{};
+    }
+    void retrieve(size_t n) override {
+        const auto h = std::min(n, headerSize_ - headerOffset_);
+        headerOffset_ += h;
+        body_.remove_prefix(n - h);
+    }
+    long long remainingBytes() const override {
+        return static_cast<long long>(headerSize_ - headerOffset_ + body_.size());
+    }
+  private:
+    std::array<char, 10> header_{};
+    size_t headerSize_ = 0, headerOffset_ = 0;
+    std::shared_ptr<const void> owner_;
+    std::string_view body_;
 };
 
 // 池化裸指针 BufferNode 句柄：仅由当前连接 I/O 线程拥有，不再增加原子引用计数。

@@ -65,6 +65,13 @@ RawBufferNode BufferNode::newOwnedBufferNodeRaw(MsgBuffer &&buffer)
     return makeRawBufferNode<OwnedBufferNode>(std::move(buffer));
 }
 
+RawBufferNode BufferNode::newHeaderBodyNodeRaw(std::string_view header,
+                                                  std::shared_ptr<const void> owner,
+                                                  std::string_view body)
+{
+    return makeRawBufferNode<InlineHeaderBodyNode>(header, std::move(owner), body);
+}
+
 class SharedBufferNode : public BufferNode
 {
   public:

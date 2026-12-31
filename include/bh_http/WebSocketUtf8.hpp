@@ -4,12 +4,17 @@
 #include <string_view>
 
 namespace bh_http::detail {
+// Complete-message vector validation. Incremental messages use the state machine.
+bool validateWebSocketUtf8(std::string_view bytes) noexcept;
+bool webSocketUtf8VectorsAvailable() noexcept;
 // RFC 3629. Carry only the next continuation range and count across frames.
 // Restrict the first continuation to exclude overlongs, surrogates and > U+10FFFF.
 class WebSocketUtf8 {
     unsigned char remaining_ = 0, low_ = 0x80, high_ = 0xbf;
 public:
     bool consume(std::string_view bytes, bool final) noexcept {
+        if (!remaining_ && final && bytes.size() >= 64 && webSocketUtf8VectorsAvailable())
+            return validateWebSocketUtf8(bytes);
         while (!bytes.empty()) {
             if (!remaining_ && bytes.size() >= 8) {
                 std::uint64_t word;

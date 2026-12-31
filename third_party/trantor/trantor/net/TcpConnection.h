@@ -92,6 +92,23 @@ class TRANTOR_EXPORT TcpConnection
     virtual void send(const std::shared_ptr<std::string> &msgPtr) = 0;
     virtual void send(const std::shared_ptr<MsgBuffer> &msgPtr) = 0;
 
+    // Optional synchronous scope around a TLS read dispatch. The supplied
+    // function must be invoked exactly once and must not be retained.
+    using TlsReadScope = std::function<void(const std::function<void()> &)>;
+    void setTlsReadScope(TlsReadScope scope) {
+        ensureRareCallbacks().tlsReadScope = std::move(scope);
+    }
+
+    // Header is copied before return. With no owner, the body is consumed or
+    // copied before return. Implementations may gather the two buffers.
+    virtual void sendHeaderAndBody(std::string_view header,
+                                   std::shared_ptr<const void> /*owner*/,
+                                   std::string_view body)
+    {
+        send(header.data(), header.size());
+        send(body.data(), body.size());
+    }
+
     // Keep the body owner alive until all bytes have reached the transport.
     virtual void sendBuffers(std::shared_ptr<MsgBuffer> header,
                              std::shared_ptr<const void> /*bodyOwner*/,
@@ -481,6 +498,7 @@ class TRANTOR_EXPORT TcpConnection
     struct RareCallbacks
     {
         HighWaterMarkCallback highWaterMarkCallback;
+        TlsReadScope tlsReadScope;
         SSLErrorCallback sslErrorCallback;
     };
 
@@ -538,6 +556,9 @@ class TRANTOR_EXPORT TcpConnection
     {
         if (callbacks_ && callbacks_->close)
             callbacks_->close(conn);
+    }
+    const TlsReadScope *tlsReadScope() const noexcept {
+        return rareCallbacks_ && rareCallbacks_->tlsReadScope ? &rareCallbacks_->tlsReadScope : nullptr;
     }
     bool hasHighWaterMarkCallback() const noexcept
     {

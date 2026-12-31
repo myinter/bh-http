@@ -262,6 +262,13 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
             const std::uint8_t opcode = data[0] & 0x0Fu;
             const bool masked = (data[1] & 0x80u) != 0;
             std::uint64_t payloadLen = data[1] & 0x7Fu;
+            const auto lengthCode = payloadLen;
+            if ((data[0] & 0x70u) || masked ||
+                (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) ||
+                (opcode == 0 && !fragmented) || ((opcode == 1 || opcode == 2) && fragmented)) {
+                if (conn) conn->forceClose();
+                return;
+            }
             std::size_t offset = 2;
 
             if (payloadLen == 126) {
@@ -270,13 +277,16 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
                 offset += 2;
             } else if (payloadLen == 127) {
                 if (buf.readableBytes() < offset + 8) return;
+                if (data[offset] & 0x80u) { if (conn) conn->forceClose(); return; }
                 payloadLen = 0;
                 for (int i = 0; i < 8; ++i) {
                     payloadLen = (payloadLen << 8) | data[offset + i];
                 }
                 offset += 8;
             }
-            if (payloadLen > config.maxMessageBytes ||
+            if ((lengthCode == 126 && payloadLen < 126) ||
+                (lengthCode == 127 && payloadLen < 65536) || (opcode == 8 && payloadLen == 1) ||
+                payloadLen > config.maxMessageBytes ||
                 (opcode == 0 && fragmented && payloadLen > config.maxMessageBytes - fragmentBuf.size()) ||
                 (opcode >= 8 && (!fin || payloadLen > 125))) {
                 if (conn) conn->forceClose();

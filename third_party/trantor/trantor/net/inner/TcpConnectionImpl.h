@@ -54,6 +54,7 @@ class TcpConnectionImpl : public TcpConnection,
     // Resume TLS work already buffered in user space, without requiring a new
     // socket readiness notification. Called only on the owning loop.
     void resumeTlsRead();
+    void dispatchTlsRead(MsgBuffer *buffer);
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
     void send(const std::string &msg) override;
@@ -62,6 +63,8 @@ class TcpConnectionImpl : public TcpConnection,
     void send(MsgBuffer &&buffer) override;
     void send(const std::shared_ptr<std::string> &msgPtr) override;
     void send(const std::shared_ptr<MsgBuffer> &msgPtr) override;
+    void sendHeaderAndBody(std::string_view header, std::shared_ptr<const void> owner,
+                           std::string_view body) override;
     void sendBuffers(std::shared_ptr<MsgBuffer> header,
                      std::shared_ptr<const void> bodyOwner,
                      std::string_view body) override;

@@ -104,6 +104,9 @@ namespace bh_http
         std::size_t maxDeferredHttpInputBytes = 256 * 1024;
         // Coalesce synchronous small HTTP replies within one receive callback.
         bool batchHttpPipelineWrites = true;
+        // Experimental. Most TLS reads produce one plaintext callback, so
+        // enable only when measurements show multiple callbacks per read.
+        bool batchWebSocketTlsReads = false;
         bool adaptiveIoBudgets = false;
         // Optional transport limits shared across this process's opted-in
         // connections. HTTP response reservations remain separately bounded.

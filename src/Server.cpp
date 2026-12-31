@@ -1790,6 +1790,12 @@ namespace bh_http
                                 conn, wsIt->second, config.maxWsMessageBytes,
                                 config.maxQueuedResponseBytes);
                             ctx->ws = wsConn;
+                            if (config.batchWebSocketTlsReads && conn->isSSLConnection())
+                            {
+                                conn->setTlsReadScope([socket = conn.get()](const std::function<void()> &read) {
+                                    WebSocketConnection::withWriteBatch(socket, read);
+                                });
+                            }
                             if (wsIt->second.onOpen)
                             {
                                 attachPeer();
@@ -1800,7 +1806,7 @@ namespace bh_http
                             ctx->parser.reset();
                             ctx->pending.clear();
                             ctx->responseHeader.reset();
-                            if (buf->readableBytes() > 0 && !wsConn->onData(*buf) && !wsConn->invalidText())
+                            if (buf->readableBytes() > 0 && !wsConn->onOwnedData(*buf, ctx->ws) && !wsConn->invalidText())
                                 conn->forceClose();
                             return;
                         }

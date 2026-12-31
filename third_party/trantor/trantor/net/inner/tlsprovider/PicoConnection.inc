@@ -55,7 +55,17 @@
         while (done < len && !writeBuffer_.readableBytes()) {
             size_t n = std::min<size_t>(len-done, 16384);
             out.off = 0;
-            if (ptls_send(pico_.get(), &out, data+done, n) || !emitPico(scratch, out)) return -1;
+            BH_TRAFFIC_ADD(encryptCalls, 1);
+            if (ptls_send(pico_.get(), &out, data+done, n)) return -1;
+#ifdef BH_HTTP_WS_DIAGNOSTICS
+            for (size_t pos = 0; pos + 5 <= out.off;) {
+                const auto *wire = static_cast<const unsigned char*>(out.base) + pos;
+                const size_t n = (size_t(wire[3]) << 8) | wire[4];
+                if (wire[0] == 23) BH_TRAFFIC_ADD(tlsRecords, 1);
+                pos += 5 + n;
+            }
+#endif
+            if (!emitPico(scratch, out)) return -1;
             done += n;
         }
         return static_cast<ssize_t>(done);

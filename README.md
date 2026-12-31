@@ -646,3 +646,26 @@ Cinatra achieves top HTTP/1.1 micro-benchmark scores on HttpArena via header-onl
 7. **有界背压与阻塞 I/O 物理隔离（抗雪崩稳定性）**
    - `CoroutinePool::dispatchLazy()` 在队列满载时于协程帧分配前直接返回 503（零分配过载保护）；同时提供拓扑绑核的专属 `BlockingPool`（`server.blockingPool()` + `co_await offload(...)`），将 SQLite、文件或同步调用彻底隔离出事件循环，保障高负载下的服务可用性与低尾延迟。
    - **Bounded backpressure & isolated blocking I/O**: `CoroutinePool::dispatchLazy()` rejects overload before allocating coroutine frames (zero-allocation 503), while the topology-pinned `BlockingPool` (`server.blockingPool()` + `co_await offload(...)`) isolates SQLite, file, and synchronous calls away from event loops to protect tail latency under load.
+
+### WebSocket 校验与性能测试
+
+完整文本消息使用严格 UTF-8 校验。短帧解掩码同时检测 ASCII，分片继续使用增量状态机。客户端和服务端拒绝保留 opcode、非法分片顺序和非最短长度编码。无效文本仍以 1007 关闭。明文大帧可使用 gather 写入，TLS 保留连续缓冲以合并加密。
+
+`batchWebSocketTlsReads` 可实验性地合并一次 TLS 读取中的发送，默认关闭。读取与明文回调基本一对一时无需开启。背压检查继续读取传输层的实时待写量，避免其他发送路径使缓存额度失效。
+
+`BH_HTTP_WS_ECHO_HEADROOM=ON` 可启用短帧同步 Echo 的头部复用，默认关闭。可分别构建 `ws-frame-bench-headroom` 和 `ws-frame-bench-no-headroom` 对比，使用 `--copy-echo` 测试普通发送路径。
+
+构建 `ws-frame-bench` 后可运行以下命令。默认矩阵覆盖类型、长度和批量大小。
+
+```sh
+cmake --build build --target ws-frame-bench
+build/ws-frame-bench --type mixed --size 128 --batch 32 --frames 8192
+build/ws-frame-bench --utf8 --frames 3000
+build/ws-frame-bench --type json --size 32 --batch 512 --frames 8192 \
+  --tls path/to/server.crt path/to/server.key --tls-batch 1
+build/ws-frame-bench --type binary --size 65536 --batch 8 --frames 1024 --shared
+build/ws-frame-bench --type mixed --size 128 --batch 32 --frames 8192 \
+  --connections 4 --io-threads 2
+```
+
+使用 `-DBH_HTTP_WS_DIAGNOSTICS=ON` 构建可获取复制、池申请、批次 flush、背压查询、系统写入及 TLS 加密和记录计数。计数影响时序，吞吐请使用关闭诊断的构建。复制字节仅覆盖显式埋点，池申请统计覆盖仓库内置工具包。延迟从批次提交开始计算，包含批内排队。RSS 是整个基准进程的内存，峰值为进程累计高水位。

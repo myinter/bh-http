@@ -18,6 +18,7 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "TcpConnectionImpl.h"
 #include "TlsDiagnostics.h"
+#include <trantor/net/TrafficDiagnostics.h>
 #include <trantor/net/inner/IoDiagnostics.h>
 #include "Socket.h"
 #include "Channel.h"
@@ -341,8 +342,7 @@ void TcpConnectionImpl::readCallback()
             if (disconnected() || tlsProviderPtr_->writeNeedsRead) return;
         }
         const auto before = tlsProviderPtr_->received;
-        TlsReadDispatch dispatch(this);
-        tlsProviderPtr_->recvData(nullptr);
+        dispatchTlsRead(nullptr);
         bytesReceived_ = tlsProviderPtr_->received;
         if (bytesReceived_ != before) extendLife();
         if (!disconnected() && tlsProviderPtr_->wantWrite && !ioChannel_.isWriting())
@@ -457,8 +457,7 @@ void TcpConnectionImpl::readCallback()
         bytesReceived_ += totalRead;
         if (tlsProviderPtr_)
         {
-            TlsReadDispatch dispatch(this);
-            tlsProviderPtr_->recvData(&readBuffer_);
+            dispatchTlsRead(&readBuffer_);
         }
         else if (encryptionPending_)
         {
@@ -676,6 +675,7 @@ int TcpConnectionImpl::flushQueuedMemory(size_t &bytesLeft)
     ssize_t n;
     do
     {
+        BH_TRAFFIC_ADD(writevCalls, 1);
         n = ::writev(socket_.fd(), parts.data(), static_cast<int>(count));
         TRANTOR_IO_ADD(writevCalls, 1);
         TRANTOR_IO_WRITE(n, offered, errno);
@@ -703,6 +703,21 @@ int TcpConnectionImpl::flushQueuedMemory(size_t &bytesLeft)
 }
 #endif
 
+void TcpConnectionImpl::dispatchTlsRead(MsgBuffer *buffer)
+{
+    BH_TRAFFIC_ADD(tlsReads, 1);
+    TlsReadDispatch dispatch(this);
+    if (const auto *scope = tlsReadScope())
+    {
+        // Copy the callable because a synchronous close can release the
+        // connection's rare callbacks during the read.
+        auto callback = *scope;
+        callback([this, buffer] { tlsProviderPtr_->recvData(buffer); });
+    }
+    else
+        tlsProviderPtr_->recvData(buffer);
+}
+
 void TcpConnectionImpl::resumeTlsRead()
 {
     loop_->assertInLoopThread();
@@ -711,8 +726,7 @@ void TcpConnectionImpl::resumeTlsRead()
         readCallback();
     else
     {
-        TlsReadDispatch dispatch(this);
-        tlsProviderPtr_->recvData(&readBuffer_);
+        dispatchTlsRead(&readBuffer_);
     }
 }
 
@@ -1020,6 +1034,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
         {
             writeBufferList_.push_back(PendingNode(BufferNode::newMemBufferNodeRaw()));
         }
+        BH_TRAFFIC_ADD(copiedBytes, length);
         writeBufferList_.back()->append(static_cast<const char *>(buffer) +
                                             sendLen,
                                         length);
@@ -1223,6 +1238,50 @@ void TcpConnectionImpl::sendFile(const wchar_t *fileName,
     }
     sendOwnedNode(std::move(fileNode));
 #endif  // _WIN32
+}
+
+void TcpConnectionImpl::sendHeaderAndBody(std::string_view header,
+                                             std::shared_ptr<const void> owner,
+                                             std::string_view body)
+{
+    if (header.size() > 10) {
+        send(header.data(), header.size());
+        send(body.data(), body.size());
+        return;
+    }
+    if (!loop_->isInLoopThread()) {
+        // Borrowed input must be copied before returning to the caller.
+        if (!owner) {
+            std::string copy(header);
+            copy.append(body);
+            send(std::move(copy));
+            return;
+        }
+        auto node = BufferNode::newHeaderBodyNodeRaw(header, std::move(owner), body);
+        loop_->queueInLoop([self = shared_from_this(), node = std::move(node)]() mutable {
+            self->sendRawNode(std::move(node));
+        });
+        return;
+    }
+    if (owner) {
+        sendRawNode(BufferNode::newHeaderBodyNodeRaw(header, std::move(owner), body));
+        return;
+    }
+    if (status_ != ConnStatus::Connected) return;
+    // Plain sockets can writev directly from the caller's bytes. Only the
+    // unsent tail is copied into the ordered transport queue.
+    InlineHeaderBodyNode node(header, {}, body);
+    if (!tlsProviderPtr_ && !encryptionPending_ && !tlsHandshakePending_ &&
+        writeBufferList_.empty() && !ioChannel_.isWriting()) {
+        if (sendNodeInLoop(&node, kMaxDirectMemoryBytes) < 0) return;
+    }
+    while (node.remainingBytes() > 0 && status_ == ConnStatus::Connected) {
+        const char *data;
+        size_t len;
+        node.getData(data, len);
+        sendInLoop(data, len);
+        node.retrieve(len);
+    }
 }
 
 void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
@@ -1508,6 +1567,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(BufferNode *nodePtr,
             len += next.size();
             do
             {
+                BH_TRAFFIC_ADD(writevCalls, 1);
                 nWritten = ::writev(socket_.fd(), parts, 2);
                 TRANTOR_IO_ADD(writevCalls, 1);
                 TRANTOR_IO_WRITE(nWritten, len, errno);
@@ -1525,20 +1585,20 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(BufferNode *nodePtr,
         else
 #endif
         {
-            // TLS gather: a small header+body response is encrypted into one TLS
-            // record (one SSL_write) instead of two records for header and body.
-            // Large bodies stay on the zero-copy path to avoid a full-body copy.
+            // Gather the header and as much body as fits in the first TLS
+            // record. Larger bodies remain borrowed after that first record.
             static constexpr size_t recordSize = 16 * 1024;
-            if (tlsProviderPtr_ && !next.empty() && len < recordSize &&
-                next.size() <= recordSize - len)
+            if (tlsProviderPtr_ && !next.empty() && len < recordSize)
             {
                 // Scratch belongs to this I/O thread. No MsgBuffer growth or
                 // retrieveAll shrink cycle, even for repeated 10 KiB frames.
                 thread_local std::array<char, recordSize> tlsGather;
-                BH_TLS_TRACE(++tls_diag::gatherCopies; tls_diag::gatherBytes += len + next.size();)
+                const size_t bodyBytes = std::min(next.size(), recordSize - len);
+                BH_TRAFFIC_ADD(copiedBytes, len + bodyBytes);
+                BH_TLS_TRACE(++tls_diag::gatherCopies; tls_diag::gatherBytes += len + bodyBytes;)
                 std::memcpy(tlsGather.data(), data, len);
-                std::memcpy(tlsGather.data() + len, next.data(), next.size());
-                const size_t combined = len + next.size();
+                std::memcpy(tlsGather.data() + len, next.data(), bodyBytes);
+                const size_t combined = len + bodyBytes;
                 nWritten = writeInLoop(tlsGather.data(), combined);
                 len = combined;
             }
@@ -1577,12 +1637,14 @@ ssize_t TcpConnectionImpl::writeRaw(const char *buffer, size_t length)
     ssize_t nWritten = 0;
     do
     {
+        BH_TRAFFIC_ADD(writeCalls, 1);
         nWritten = ::write(socket_.fd(), buffer, length);
         TRANTOR_IO_WRITE(nWritten, length, errno);
     } while (nWritten < 0 && errno == EINTR);
 #else
     const int toSend = static_cast<int>(
         std::min<size_t>(length, static_cast<size_t>(std::numeric_limits<int>::max())));
+    BH_TRAFFIC_ADD(writeCalls, 1);
     ssize_t nWritten = ::send(socket_.fd(), buffer, toSend, 0);
     errno = (nWritten < 0) ? ::WSAGetLastError() : 0;
 #endif
@@ -1717,8 +1779,7 @@ void TcpConnectionImpl::startPendingEncryption()
 
     if (readBuffer_.readableBytes() != 0)
     {
-        TlsReadDispatch dispatch(this);
-        tlsProviderPtr_->recvData(&readBuffer_);
+        dispatchTlsRead(&readBuffer_);
     }
 }
 
@@ -1757,6 +1818,7 @@ void TcpConnectionImpl::onHandshakeFinished(TcpConnection *self)
 }
 void TcpConnectionImpl::onSslMessage(TcpConnection *self, MsgBuffer *buffer)
 {
+    BH_TRAFFIC_ADD(plaintextCallbacks, 1);
     auto *connection = static_cast<TcpConnectionImpl *>(self);
     if (const auto *owner = TlsReadDispatch::ownerFor(connection))
         self->invokeRecvMsgCallback(*owner, buffer);

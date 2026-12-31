@@ -1,4 +1,5 @@
 #include <trantor/net/inner/TlsDiagnostics.h>
+#include <trantor/net/TrafficDiagnostics.h>
 #ifdef BH_LINUX_BIO_PROBE
 #include <cstdlib>
 #include <cstring>
@@ -877,16 +878,19 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     {
         ssl_ = SSL_new(contextPtr_->ctx());
         if (!ssl_) throw std::bad_alloc();
-        BH_TLS_TRACE(SSL_set_msg_callback(ssl_, +[](int write, int, int type, const void* data,
-                                                   size_t size, SSL*, void*) {
+#if defined(BH_HTTP_WS_DIAGNOSTICS) || (defined(BH_TLS_DIAGNOSTICS) && !defined(NDEBUG))
+        SSL_set_msg_callback(ssl_, +[](int write, int, int type, const void* data,
+                                       size_t size, SSL*, void*) {
             if (write && type == SSL3_RT_HEADER && size == 5) {
                 const auto* header = static_cast<const unsigned char*>(data);
                 if (header[0] == SSL3_RT_APPLICATION_DATA) {
-                    ++tls_diag::records;
-                    tls_diag::recordBytes += 5 + (static_cast<size_t>(header[3]) << 8) + header[4];
+                    BH_TRAFFIC_ADD(tlsRecords, 1);
+                    BH_TLS_TRACE(++tls_diag::records;
+                        tls_diag::recordBytes += 5 + (static_cast<size_t>(header[3]) << 8) + header[4];)
                 }
             }
-        });)
+        });
+#endif
         SSL_set_ex_data(ssl_, providerIndex(), this);
         SSL_set_mode(ssl_,
                      SSL_MODE_ENABLE_PARTIAL_WRITE |
@@ -1024,6 +1028,18 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             if (SSL_set_fd(ssl_, initialFd) != 1) return false;
             rbio_ = SSL_get_rbio(ssl_);
             wbio_ = SSL_get_wbio(ssl_);
+#ifdef BH_HTTP_WS_DIAGNOSTICS
+            // A socket BIO performs the underlying socket operation inside
+            // OpenSSL. Count BIO attempts separately from our own syscalls.
+            BIO_set_callback_ex(rbio_, +[](BIO *, int op, const char *, size_t, int,
+                                            long, int ret, size_t *) -> long {
+                if (BIO_cb_pre(op)) {
+                    if (op == BIO_CB_READ) BH_TRAFFIC_ADD(tlsBioReads, 1);
+                    if (op == BIO_CB_WRITE) BH_TRAFFIC_ADD(tlsBioWrites, 1);
+                }
+                return ret;
+            });
+#endif
             return true;
         }
         rbio_ = BIO_new(BIO_s_mem());
@@ -1265,6 +1281,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 trunkLen = maxSend;
             ERR_clear_error();
             BH_TLS_TRACE(++tls_diag::writes;)
+            BH_TRAFFIC_ADD(encryptCalls, 1);
             int n = SSL_write(ssl_, data + hasSent, (int)trunkLen);
             if (n <= 0 && len != 0)
             {
@@ -1326,6 +1343,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
                 return !wantWrite && !processedSslError_;
             }
             ERR_clear_error();
+            BH_TRAFFIC_ADD(encryptCalls, 1);
             int n = SSL_write(ssl_, buffer.peek(), static_cast<int>(buffer.readableBytes()));
             if (n <= 0)
             {
