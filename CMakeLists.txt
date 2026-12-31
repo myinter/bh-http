@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.56 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.57 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +22,7 @@ option(BH_HTTP_REQUEST_POOL_STATS "Instrument request pool operations for benchm
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 if(NOT TARGET BHCppHPToolKit::BHCppHPToolKit)
-  find_package(BHCppHPToolKit 0.2.49 CONFIG REQUIRED)
+  find_package(BHCppHPToolKit 0.2.50 CONFIG REQUIRED)
 endif()
 function(bh_add_transport)
   set(BH_HTTP_EMBEDDED_TRANTOR ON)
