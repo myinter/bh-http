@@ -13,6 +13,8 @@
  */
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
 
 #include <trantor/utils/SmartSync.h>
 #include <trantor/utils/TaskQueue.h>
@@ -81,7 +83,7 @@ class TRANTOR_EXPORT ConcurrentTaskQueue : public TaskQueue
     std::string queueName_;
 
     std::queue<std::function<void()>> taskQueue_;
-    std::vector<std::thread> threads_;
+    PooledVector<std::thread> threads_{BlockMemPool::global()};
 
     SmartLock taskMutex_;
     std::atomic<unsigned long long> wakeEpoch_{0};

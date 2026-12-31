@@ -7,8 +7,14 @@
 
 namespace bh_http::detail {
 
-inline std::string altSvc(const ServerConfig& cfg) {
-    return cfg.enableHttp3 ? "h3=\":" + std::to_string(cfg.port) + "\"; ma=300" : "";
+inline PooledString altSvc(const ServerConfig& cfg) {
+    PooledString value{BlockMemPool::global()};
+    if (cfg.enableHttp3) {
+        value.append("h3=\":");
+        value.appendNumber(cfg.port);
+        value.append("\"; ma=300");
+    }
+    return value;
 }
 
 // HTTP/2 and HTTP/3 share HTTP semantics with pooled containers. Codecs own the wire

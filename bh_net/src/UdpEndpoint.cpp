@@ -5,6 +5,7 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <cstring>
+#include <array>
 #include <future>
 #include <stdexcept>
 #include <vector>
@@ -44,21 +45,21 @@ bool setNonBlocking(SocketFd fd) {
 
 UdpPeer UdpPeer::fromIpPort(std::string_view ip, std::uint16_t port) {
     UdpPeer result{};
-    std::string text(ip.empty() ? "0.0.0.0" : ip);
+    PooledString text(ip.empty() ? "0.0.0.0" : ip, BlockMemPool::threadLocal());
     if (ip.find(':') != ip.npos) {
         auto& addr = reinterpret_cast<sockaddr_in6&>(result.storage);
         addr.sin6_family = AF_INET6;
         addr.sin6_port = htons(port);
         result.length = sizeof(addr);
         if (::inet_pton(AF_INET6, text.c_str(), &addr.sin6_addr) != 1)
-            throw std::invalid_argument("Invalid IPv6 bind address: " + text);
+            throw std::invalid_argument(("Invalid IPv6 bind address: " + text).c_str());
     } else {
         auto& addr = reinterpret_cast<sockaddr_in&>(result.storage);
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         result.length = sizeof(addr);
         if (::inet_pton(AF_INET, text.c_str(), &addr.sin_addr) != 1)
-            throw std::invalid_argument("Invalid IPv4 bind address: " + text);
+            throw std::invalid_argument(("Invalid IPv4 bind address: " + text).c_str());
     }
 #ifdef __APPLE__
     result.storage.ss_len = static_cast<uint8_t>(result.length);
@@ -93,6 +94,15 @@ std::string UdpPeer::ip() const {
     else if (storage.ss_family == AF_INET6)
         ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(storage).sin6_addr, buf, sizeof(buf));
     return buf;
+}
+
+PooledString UdpPeer::ip(BlockMemPool& pool) const {
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    if (storage.ss_family == AF_INET)
+        ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(storage).sin_addr, buf.data(), buf.size());
+    else if (storage.ss_family == AF_INET6)
+        ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(storage).sin6_addr, buf.data(), buf.size());
+    return PooledString(buf.data(), pool);
 }
 
 std::string UdpPeer::toIpPort() const {
@@ -166,7 +176,7 @@ UdpEndpoint::UdpEndpoint(trantor::EventLoop* loop,
                          std::uint16_t port,
                          UdpHandlers handlers,
                          std::size_t maxDatagramBytes)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(make_segmented_unique<Impl>()) {
     impl_->loop = loop;
     impl_->host = std::move(host);
     impl_->requestedPort = port;

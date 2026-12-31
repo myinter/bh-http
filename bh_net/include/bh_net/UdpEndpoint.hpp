@@ -1,10 +1,12 @@
 #pragma once
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #ifdef BH_HTTP_ENABLE_JSON
 #include "bh_net/Json.hpp"
 #endif
 
 #include <trantor/net/EventLoop.h>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +31,7 @@ struct UdpPeer {
 
     static UdpPeer fromIpPort(std::string_view ip, std::uint16_t port);
     std::string ip() const;
+    PooledString ip(BlockMemPool& pool) const;
     std::string toIpPort() const;
     std::uint16_t port() const noexcept;
     std::uint64_t shardKey(std::uint16_t localPort) const noexcept;
@@ -73,7 +76,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    SegmentedUniquePtr<Impl> impl_;
 };
 
 }  // namespace bh_net

@@ -191,14 +191,16 @@ const char* HttpParser::findLine(trantor::MsgBuffer& buffer) noexcept {
 
 void HttpParser::reset() {
     resetState();
-    current_ = Request{};
+    reset_segmented_raw_local(current_);
+    reset_segmented_raw_local(bodyConsumer_);
 }
 
 ParseStatus HttpParser::finish(ParsedRequest& out) {
     out.keepAlive = !connectionClose_ && (http11_ || connectionKeepAlive_);
     out.isWebSocketUpgrade = upgradeWebSocket_;
-    out.request = std::move(current_);
-    // ExpectRequestLine replaces the moved-from request before reading any fields.
+    out.request = std::move(*current_);
+    reset_segmented_raw_local(current_);
+    // ExpectRequestLine acquires a fresh request before reading any fields.
     resetState();
     return ParseStatus::Complete;
 }
@@ -232,9 +234,10 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             }
 
             http11_ = (versionStr == "HTTP/1.1");
-            current_ = makeRequest(methodStr, targetStr);
+            reset_segmented_raw_local(current_);
+            current_ = make_segmented_raw_local<Request>(makeRequest(methodStr, targetStr));
             if (forceHeaderMap_) {
-                current_.forceHeaderMapMode();
+                current_->forceHeaderMapMode();
             }
             buffer.retrieve(lineLen + 2);
             state_ = State::ExpectHeaders;
@@ -302,7 +305,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (hasCtlInLine(value)) return ParseStatus::BadRequest;
             const char first = name.empty() ? '\0' : name[0];
             if (first == 'c' && name == "cookie") {
-                const auto existing = current_.header("cookie");
+                const auto existing = current_->header("cookie");
                 if (!existing.empty()) {
                     auto lease = ThreadScratch<detail::HttpParserScratch>::acquire();
                     auto& joined = lease->cookieJoin;
@@ -310,12 +313,12 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                     joined.append(existing);
                     joined.append("; ");
                     joined.append(value);
-                    current_.setHeader(name, joined.view());
+                    current_->setHeader(name, joined.view());
                 } else {
-                    current_.setHeader(name, value);
+                    current_->setHeader(name, value);
                 }
             } else {
-                current_.setHeader(name, value);
+                current_->setHeader(name, value);
             }
 
             if (first == 'c') {
@@ -354,7 +357,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (bodyConsumer_) {
                 const auto n = std::min(buffer.readableBytes(), contentLength_ - bodyConsumed_);
                 if (!n) return ParseStatus::NeedMore;
-                if (!bodyConsumer_(current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                if (!(*bodyConsumer_)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
                 buffer.retrieve(n);
                 bodyConsumed_ += n;
                 if (bodyConsumed_ == contentLength_) return finish(out);
@@ -380,7 +383,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                     auto owner = make_segmented_shared<detail::BodyReuse::Detached>(buffer);
                     detail::BodyReuse::track(owner);
                     const std::string_view view(owner->bytes.peek(), contentLength_);
-                    current_.borrowBody(view, std::move(owner));
+                    current_->borrowBody(view, std::move(owner));
                     return finish(out);
                 }
                 auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
@@ -396,9 +399,9 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
                     // storage and copies only the following pipelined bytes.
                     buffer.append(owner->peek() + contentLength_, trailing);
                 }
-                current_.borrowBody(bodyView, std::move(owner));
+                current_->borrowBody(bodyView, std::move(owner));
             } else {
-                current_.appendBody(std::string_view(buffer.peek(), contentLength_));
+                current_->appendBody(std::string_view(buffer.peek(), contentLength_));
                 buffer.retrieve(contentLength_);
             }
             return finish(out);
@@ -427,7 +430,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (chunkLen == 0) {
                 state_ = State::ExpectTrailer;
             } else {
-                if (chunkLen > maxBodyBytes_ - (bodyConsumer_ ? bodyConsumed_ : current_.body().size())) {
+                if (chunkLen > maxBodyBytes_ - (bodyConsumer_ ? bodyConsumed_ : current_->body().size())) {
                     return ParseStatus::PayloadTooLarge;
                 }
                 chunkRemaining_ = chunkLen;
@@ -440,10 +443,10 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             const auto n = std::min(buffer.readableBytes(), chunkRemaining_);
             if (n == 0) return ParseStatus::NeedMore;
             if (bodyConsumer_) {
-                if (!bodyConsumer_(current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                if (!(*bodyConsumer_)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
                 bodyConsumed_ += n;
             } else {
-                current_.appendBody(std::string_view(buffer.peek(), n));
+                current_->appendBody(std::string_view(buffer.peek(), n));
             }
             buffer.retrieve(n);
             chunkRemaining_ -= n;

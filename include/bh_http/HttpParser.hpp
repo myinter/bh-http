@@ -2,10 +2,12 @@
 
 #include "HttpTypes.hpp"
 
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/utils/MsgBuffer.h>
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,15 @@ public:
     explicit HttpParser(std::size_t maxBodyBytes = 2 * 1024 * 1024,
                         std::size_t maxHeaderBytes = 64 * 1024)
         : maxBodyBytes_(maxBodyBytes), maxHeaderBytes_(maxHeaderBytes) {}
+    HttpParser(const HttpParser &) = delete;
+    HttpParser &operator=(const HttpParser &) = delete;
+    HttpParser(HttpParser &&) = delete;
+    HttpParser &operator=(HttpParser &&) = delete;
+    ~HttpParser()
+    {
+        reset_segmented_raw_local(current_);
+        reset_segmented_raw_local(bodyConsumer_);
+    }
 
     // Parses as many complete requests as are currently buffered in `buffer`.
     ParseStatus parse(trantor::MsgBuffer& buffer, std::vector<ParsedRequest>& out, std::size_t maxRequests = SIZE_MAX);
@@ -51,7 +62,14 @@ public:
     // and retry parseOne when writable. Set only between requests. When set,
     // the completed Request has an empty body; Complete signals end of body.
     using BodyConsumer = std::function<bool(const Request&, std::string_view)>;
-    void setBodyConsumer(BodyConsumer consumer) { bodyConsumer_ = std::move(consumer); }
+    void setBodyConsumer(BodyConsumer consumer) {
+        if (!consumer) {
+            reset_segmented_raw_local(bodyConsumer_);
+            return;
+        }
+        if (!bodyConsumer_) bodyConsumer_ = make_segmented_raw_local<BodyConsumer>(std::move(consumer));
+        else *bodyConsumer_ = std::move(consumer);
+    }
 
 private:
     void resetState() noexcept;
@@ -76,7 +94,8 @@ private:
     std::size_t contentLength_ = 0;
     std::size_t chunkRemaining_ = 0;
     std::size_t bodyConsumed_ = 0;
-    BodyConsumer bodyConsumer_;
+    // 很少使用的流式 body 回调延迟分配，普通连接不承担 32B std::function 存储。
+    BodyConsumer *bodyConsumer_ = nullptr;
     bool hasContentLength_ = false;
     bool hasTransferEncoding_ = false;
     bool chunked_ = false;
@@ -85,7 +104,9 @@ private:
     bool connectionKeepAlive_ = false;
     bool upgradeWebSocket_ = false;
     bool forceHeaderMap_ = false;
-    Request current_;
+    // 仅在解析中请求时持有 Request，空闲长连接不再常驻 824B 请求对象；
+    // 由解析器独占，析构/完成时直接归还对象池。
+    Request *current_ = nullptr;
 };
 
 }  // namespace bh_http

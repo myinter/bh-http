@@ -9,8 +9,10 @@
 #include <unistd.h>
 #include "KtlsMissCache.hpp"
 #include <memory>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <vector>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 namespace {
 struct Socket {
@@ -121,12 +123,16 @@ TlsDeviceCapabilities TlsCapabilities::detectInterface(std::string_view name) {
     if (!query(info) || !info->sset_mask) return out;
     unsigned count = info->data[0], blocks = (count+31)/32;
     if (!count || count > 4096) return out;
-    std::vector<unsigned char> names(sizeof(ethtool_gstrings)+count*ETH_GSTRING_LEN);
+    // Kernel buffers require the alignment of their header types.
+    static_assert(alignof(ethtool_gstrings) <= alignof(std::uint32_t));
+    static_assert(alignof(ethtool_gfeatures) <= alignof(std::uint32_t));
+    const auto words = [](std::size_t bytes) { return (bytes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t); };
+    PooledVector<std::uint32_t> names(BlockMemPool::threadLocal(), words(sizeof(ethtool_gstrings)+count*ETH_GSTRING_LEN));
     auto *strings = reinterpret_cast<ethtool_gstrings*>(names.data());
     strings->cmd = ETHTOOL_GSTRINGS;
     strings->string_set = ETH_SS_FEATURES;
     strings->len = count;
-    std::vector<unsigned char> flags(sizeof(ethtool_gfeatures)+blocks*sizeof(ethtool_get_features_block));
+    PooledVector<std::uint32_t> flags(BlockMemPool::threadLocal(), words(sizeof(ethtool_gfeatures)+blocks*sizeof(ethtool_get_features_block)));
     auto *features = reinterpret_cast<ethtool_gfeatures*>(flags.data());
     features->cmd = ETHTOOL_GFEATURES;
     features->size = blocks;

@@ -36,9 +36,31 @@ TcpServer::TcpServer(EventLoop *loop,
                     << " bytes]";
           buffer->retrieveAll();
       }),
-      ioLoops_({loop}),
+      ioLoops_(BlockMemPool::global()),
       numIoLoops_(1)
 {
+    ioLoops_.push_back(loop);
+    // 连接表只做插入/查找/删除，没有遍历扩容以外的用途；提高装载因子使 100 万连接
+    // 仍停留在 2^20 桶（32 MiB 条目表），而不是扩容到 2^21 桶（128 MiB 取整块）。
+    connSet_.max_load_factor(0.96f);
+    // 所有连接共享同一份回调集合：每个 TcpConnection 只需保存一个 shared_ptr，
+    // 不再为每条连接内嵌 4 个 std::function。
+    connectionCallbacks_ = make_segmented_shared<TcpCallbacks>();
+    connectionCallbacks_->recvMsg = [this](const TcpConnectionPtr &conn, MsgBuffer *buf) {
+        if (recvMessageCallback_)
+            recvMessageCallback_(conn, buf);
+    };
+    connectionCallbacks_->connection = [this](const TcpConnectionPtr &connectionPtr) {
+        if (connectionCallback_)
+            connectionCallback_(connectionPtr);
+    };
+    connectionCallbacks_->writeComplete = [this](const TcpConnectionPtr &connectionPtr) {
+        if (writeCompleteCallback_)
+            writeCompleteCallback_(connectionPtr);
+    };
+    connectionCallbacks_->close = [this](const TcpConnectionPtr &closeConnPtr) {
+        connectionClosed(closeConnPtr);
+    };
     acceptorPtr_->setNewConnectionCallback(
         [this](int fd, const InetAddress &peer) { newConnection(fd, peer); });
 }
@@ -84,22 +106,7 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
             tcpNoDelay_, tcpKeepAlive_);
     }
 
-    newPtr->setRecvMsgCallback(recvMessageCallback_);
-
-    newPtr->setConnectionCallback(
-        [this](const TcpConnectionPtr &connectionPtr) {
-            if (connectionCallback_)
-                connectionCallback_(connectionPtr);
-        });
-    newPtr->setWriteCompleteCallback(
-        [this](const TcpConnectionPtr &connectionPtr) {
-            if (writeCompleteCallback_)
-                writeCompleteCallback_(connectionPtr);
-        });
-
-    newPtr->setCloseCallback([this](const TcpConnectionPtr &closeConnPtr) {
-        connectionClosed(closeConnPtr);
-    });
+    newPtr->setCallbacks(connectionCallbacks_);
     connSet_.try_emplace(newPtr, uint8_t{1});
     if (idleTimeout_ > 0)
     {
@@ -153,7 +160,7 @@ void TcpServer::stop()
         acceptorPtr_.reset();
         // copy the connSet_ to a vector, use the vector to close the
         // connections to avoid the iterator invalidation.
-        std::vector<TcpConnectionPtr> connPtrs;
+        PooledVector<TcpConnectionPtr> connPtrs{BlockMemPool::threadLocal()};
         connPtrs.reserve(connSet_.size());
         for (auto &conn : connSet_)
         {
@@ -169,7 +176,7 @@ void TcpServer::stop()
         sync::Event done;
         loop_->queueInLoop([this, &done]() {
             acceptorPtr_.reset();
-            std::vector<TcpConnectionPtr> connPtrs;
+            PooledVector<TcpConnectionPtr> connPtrs{BlockMemPool::threadLocal()};
             connPtrs.reserve(connSet_.size());
             for (auto &conn : connSet_)
             {

@@ -272,7 +272,30 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
             *offeredBytes = 0;
         return 0;
     }
-    ensureWritableBytes(std::min(minReadSize, maxBytes));
+    if (capacity_ == 0)
+    {
+        // 首次读取先使用 128B 小块（120B 可写）：常规小请求（如 60~100B 的
+        // HTTP GET/POST）无需为每条空闲长连接常驻配置的 512B/1KB 初始块；
+        // 半包或更大请求在下次读取时按初始容量一次扩容，之后按滞回阈值保留。
+        const size_t configuredTotal =
+            (initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset)) +
+            kBufferOffset;
+        constexpr size_t kFirstReadTotal = 128;
+        const size_t firstTotal = std::min(configuredTotal, kFirstReadTotal);
+        allocateStorage(firstTotal);
+        head_ = kBufferOffset;
+        tail_ = kBufferOffset;
+    }
+    else if (readableBytes() > 0)
+    {
+        // 已读到半包数据时按配置初始容量准备好剩余空间，避免大请求被小块反复切碎。
+        ensureWritableBytes(std::min(minReadSize, maxBytes));
+    }
+    if (writableBytes() == 0)
+    {
+        // 满缓冲仍需要继续读（例如前面恰好读完头部、正文尚未到达）。
+        ensureWritableBytes(std::min(minReadSize, maxBytes));
+    }
     const size_t writable = std::min(writableBytes(), maxBytes);
     // iovec 长度字段在部分平台是 int，这里做上界裁剪，避免超大缓冲区截断。
     const size_t requested =

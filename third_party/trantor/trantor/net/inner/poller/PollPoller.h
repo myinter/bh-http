@@ -12,6 +12,8 @@
  *
  */
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
 
 #include "../Poller.h"
 #include <vector>
@@ -36,7 +38,7 @@ class PollPoller : public Poller
     void fillActiveChannels(int numEvents, ChannelList* activeChannels) const;
 
 #if defined __unix__ || defined __HAIKU__
-    std::vector<struct pollfd> pollfds_;
+    PooledVector<struct pollfd> pollfds_{BlockMemPool::global()};
     std::map<int, Channel*> channels_;
 #endif
 };

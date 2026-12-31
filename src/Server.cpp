@@ -19,12 +19,14 @@
 #include "bh_net/ClientTypes.hpp"
 #include "SimdScan.hpp"
 #include "Scratch.hpp"
+#include "PeerAddress.hpp"
 #include <fstream>
 #include <filesystem>
 #include <limits>
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
@@ -457,78 +459,91 @@ namespace bh_http
             }
         };
 
-        // Inline-capacity pending response queue: a single-request keep-alive
-        // connection never allocates a std::vector for its one in-flight stream.
-        // 内联容量的待发送响应队列：非流水线长连接不会为单个在途流分配堆 vector。
+        // Single in-flight stream stays inline; pipelined overflow is allocated
+        // lazily so every keep-alive connection avoids an 88B queue struct.
+        // 单个在途流内联保存，只有 pipeline 溢出时才分配 Overflow，普通长连接仅占 24B。
         struct PendingStreams
         {
-            static constexpr std::size_t kInlineCapacity = 2;
-            std::array<std::shared_ptr<Http1Stream>, kInlineCapacity> inline_{};
-            std::size_t inlineCount_ = 0;
-            std::size_t head_ = 0;
-            PooledVector<std::shared_ptr<Http1Stream>> overflow_{BlockMemPool::global()};
+            struct Overflow
+            {
+                PooledVector<std::shared_ptr<Http1Stream>> items{BlockMemPool::global()};
+                std::size_t head = 0;
+            };
+            std::shared_ptr<Http1Stream> inline_;
+            Overflow *overflow_ = nullptr;
 
-            bool empty() const noexcept { return size() == 0; }
+            PendingStreams() = default;
+            PendingStreams(const PendingStreams &) = delete;
+            PendingStreams &operator=(const PendingStreams &) = delete;
+            ~PendingStreams() { reset_segmented_raw_local(overflow_); }
+
+            bool empty() const noexcept
+            {
+                return overflow_ ? overflow_->head >= overflow_->items.size() : !inline_;
+            }
             std::size_t size() const noexcept
             {
-                return overflow_.empty() ? (inlineCount_ - head_) : (overflow_.size() - head_);
+                return overflow_ ? (overflow_->items.size() - overflow_->head) : (inline_ ? 1 : 0);
             }
             std::shared_ptr<Http1Stream> &front() noexcept
             {
-                return overflow_.empty() ? inline_[head_] : overflow_[head_];
+                return overflow_ ? overflow_->items[overflow_->head] : inline_;
             }
             void push_back(std::shared_ptr<Http1Stream> stream)
             {
-                if (overflow_.empty() && inlineCount_ < kInlineCapacity)
+                if (!overflow_)
                 {
-                    inline_[inlineCount_++] = std::move(stream);
+                    if (!inline_)
+                    {
+                        inline_ = std::move(stream);
+                        return;
+                    }
+                    overflow_ = make_segmented_raw_local<Overflow>();
+                    overflow_->items.reserve(4);
+                    overflow_->items.push_back(std::move(inline_));
+                    overflow_->items.push_back(std::move(stream));
                     return;
                 }
-                if (overflow_.empty())
-                {
-                    overflow_.reserve(inlineCount_ + 2);
-                    for (std::size_t i = head_; i < inlineCount_; ++i)
-                        overflow_.push_back(std::move(inline_[i]));
-                    inlineCount_ = 0;
-                    head_ = 0;
-                }
-                overflow_.push_back(std::move(stream));
+                overflow_->items.push_back(std::move(stream));
             }
             void pop_front() noexcept
             {
                 if (empty())
                     return;
-                front().reset();
-                ++head_;
-                if (size() == 0)
+                if (!overflow_)
                 {
-                    if (!overflow_.empty())
-                    {
-                        overflow_.clear();
-                        if (overflow_.capacity() > 8)
-                            overflow_.shrink_to_fit();
-                    }
-                    inlineCount_ = 0;
-                    head_ = 0;
+                    inline_.reset();
+                    return;
                 }
-                else if (!overflow_.empty() && head_ >= 32 && head_ * 2 >= overflow_.size())
+                auto &items = overflow_->items;
+                front().reset();
+                ++overflow_->head;
+                if (overflow_->head >= items.size())
                 {
-                    const auto remaining = overflow_.size() - head_;
+                    if (items.capacity() > 8)
+                    {
+                        reset_segmented_raw_local(overflow_);
+                    }
+                    else
+                    {
+                        items.clear();
+                        overflow_->head = 0;
+                    }
+                    return;
+                }
+                if (overflow_->head >= 32 && overflow_->head * 2 >= items.size())
+                {
+                    const auto remaining = items.size() - overflow_->head;
                     for (std::size_t i = 0; i < remaining; ++i)
-                        overflow_[i] = std::move(overflow_[i + head_]);
-                    while (overflow_.size() > remaining) overflow_.pop_back();
-                    head_ = 0;
+                        items[i] = std::move(items[i + overflow_->head]);
+                    while (items.size() > remaining) items.pop_back();
+                    overflow_->head = 0;
                 }
             }
             void clear() noexcept
             {
-                for (std::size_t i = head_; i < inlineCount_; ++i)
-                    inline_[i].reset();
-                for (std::size_t i = head_; i < overflow_.size(); ++i)
-                    overflow_[i].reset();
-                inlineCount_ = 0;
-                head_ = 0;
-                overflow_.clear();
+                inline_.reset();
+                reset_segmented_raw_local(overflow_);
             }
             void cancel_all()
             {
@@ -537,6 +552,8 @@ namespace bh_http
                     front()->cancel();
                     pop_front();
                 }
+                // 关闭路径在连接 I/O 线程回收溢出队列，保证与本地池分配到同一线程。
+                reset_segmented_raw_local(overflow_);
             }
         };
 
@@ -557,27 +574,26 @@ namespace bh_http
             // 因此整条连接复用一个块池化 MsgBuffer，常规响应头零堆分配、零块池重复分配。
             std::shared_ptr<trantor::MsgBuffer> responseHeader;
             // 配置级不可变响应头直接引用 Server::Impl 持有的字符串，避免每连接复制一份。
-            const std::string *allowedOrigin = nullptr;
-            const std::string *altSvc = nullptr;
+            const PooledString *allowedOrigin = nullptr;
+            const PooledString *altSvc = nullptr;
 
             bool pendingEmpty() const noexcept { return pending.empty(); }
             std::string_view allowedOriginView() const noexcept
             {
-                return allowedOrigin ? std::string_view(*allowedOrigin) : std::string_view{};
+                return allowedOrigin ? allowedOrigin->view() : std::string_view{};
             }
             std::string_view altSvcView() const noexcept
             {
-                return altSvc ? std::string_view(*altSvc) : std::string_view{};
+                return altSvc ? altSvc->view() : std::string_view{};
             }
-            PooledString remoteIp{BlockMemPool::global()};
             std::atomic<std::size_t> remaining;
             std::atomic<bool> flushPosted{false};
             std::size_t inFlightReserved = 0;
             std::uint64_t sequence = 0;
             bool closing = false;
 
-            ConnectionContext(const ServerConfig &cfg, const std::string &allowedOriginStr,
-                              const std::string &altSvcStr)
+            ConnectionContext(const ServerConfig &cfg, const PooledString &allowedOriginStr,
+                              const PooledString &altSvcStr)
                 : parser(cfg.maxBodyBytes),
                   allowedOrigin(&allowedOriginStr),
                   altSvc(&altSvcStr),
@@ -1317,18 +1333,18 @@ namespace bh_http
         trantor::EventLoopThread mainLoopThread;
         trantor::EventLoop *mainLoop = nullptr;
         std::shared_ptr<trantor::EventLoopThreadPool> ioLoopPool;
-        std::unique_ptr<bh_net::CoroutinePool> pool;
-        std::unique_ptr<bh_net::CoroutinePool> httpPool;
-        std::unique_ptr<bh_net::CoroutinePool> wsPool;
-        std::unique_ptr<bh_net::CoroutinePool> tcpPool;
-        std::unique_ptr<bh_net::CoroutinePool> udpPool;
-        std::unique_ptr<bh_net::BlockingPool> blockingPool;
-        std::unique_ptr<bh_net::BlockingPool> middlewarePool;
+        SegmentedUniquePtr<bh_net::CoroutinePool> pool;
+        SegmentedUniquePtr<bh_net::CoroutinePool> httpPool;
+        SegmentedUniquePtr<bh_net::CoroutinePool> wsPool;
+        SegmentedUniquePtr<bh_net::CoroutinePool> tcpPool;
+        SegmentedUniquePtr<bh_net::CoroutinePool> udpPool;
+        SegmentedUniquePtr<bh_net::BlockingPool> blockingPool;
+        SegmentedUniquePtr<bh_net::BlockingPool> middlewarePool;
         std::atomic<bool> middlewareStopping{false};
-        std::unique_ptr<IoCoroutineLoop> mainCoroutineLoop;
-        std::vector<std::unique_ptr<IoCoroutineLoop>> ioCoroutineLoops;
+        SegmentedUniquePtr<IoCoroutineLoop> mainCoroutineLoop;
+        PooledVector<SegmentedUniquePtr<IoCoroutineLoop>> ioCoroutineLoops{BlockMemPool::global()};
         ThreadAffinitySelector affinity;
-        std::vector<unsigned> activeClusters;
+        PooledVector<unsigned> activeClusters{BlockMemPool::global()};
         bool runtimeReady = false;
 
         unsigned bindIo(trantor::EventLoop *loop, ThreadRole role, unsigned index,
@@ -1351,8 +1367,8 @@ namespace bh_http
             bh_net::pinCurrentThread(cpu);
             return cluster; });
         }
-        std::vector<std::unique_ptr<trantor::TcpServer>> httpServers;
-        std::vector<trantor::EventLoop *> httpServerLoops;
+        PooledVector<SegmentedUniquePtr<trantor::TcpServer>> httpServers{BlockMemPool::global()};
+        PooledVector<trantor::EventLoop *> httpServerLoops{BlockMemPool::global()};
 
         bh_net::CoroutinePool &poolFor(ThreadRole role) noexcept
         {
@@ -1431,14 +1447,14 @@ namespace bh_http
         }
 #ifdef BH_HTTP_ENABLE_H3
         std::shared_ptr<detail::QuicResources> quicResources;
-        std::unique_ptr<Http3Server> h3;
+        std::shared_ptr<Http3Server> h3;
 #endif
         PooledList<PooledString> wsRouteKeys{BlockMemPool::global()};
         PooledHashMap<std::string_view, WebSocketHandlers> wsRoutes{
             BlockMemPool::global()};
-        std::vector<std::unique_ptr<bh_net::TcpEndpoint>> tcpEndpoints;
-        std::vector<std::unique_ptr<bh_net::UdpEndpoint>> udpEndpoints;
-        std::vector<std::function<void()>> shutdownCallbacks;
+        PooledVector<SegmentedUniquePtr<bh_net::TcpEndpoint>> tcpEndpoints{BlockMemPool::global()};
+        PooledVector<SegmentedUniquePtr<bh_net::UdpEndpoint>> udpEndpoints{BlockMemPool::global()};
+        PooledVector<std::function<void()>> shutdownCallbacks{BlockMemPool::global()};
         std::atomic<bool> started{false};
         std::atomic<bool> stopped{false};
         std::promise<void> stopSignal;
@@ -1451,15 +1467,15 @@ namespace bh_http
             std::uint16_t port = 0;
             bool isDefault = false;
             std::atomic<bool> active{true};
-            std::vector<trantor::TcpServer *> servers;
-            std::vector<trantor::EventLoop *> loops;
+            PooledVector<trantor::TcpServer *> servers{BlockMemPool::global()};
+            PooledVector<trantor::EventLoop *> loops{BlockMemPool::global()};
         };
         Server *owner = nullptr;
         std::atomic<std::size_t> timerCursor{0};
-        std::string allowedOriginHeader;
-        std::string altSvcHeader;
+        PooledString allowedOriginHeader{BlockMemPool::global()};
+        PooledString altSvcHeader{BlockMemPool::global()};
         std::mutex listenerMutex;
-        std::vector<std::unique_ptr<HttpListenerRecord>> listeners;
+        PooledVector<SegmentedUniquePtr<HttpListenerRecord>> listeners{BlockMemPool::global()};
 
         std::function<void(Request &&, HttpStreamPtr)> makeDispatch()
         {
@@ -1523,6 +1539,9 @@ namespace bh_http
                             ctx->h2->disconnect();
 #endif
                         ctx->pending.cancel_all();
+                        // 在连接 I/O 线程归还解析器的线程本地池对象，避免上下文引用
+                        // 在其他线程释放时产生跨线程回收。
+                        ctx->parser.reset();
                         if (ctx->ws)
                             ctx->webSocket().onDisconnected();
                     }
@@ -1584,8 +1603,9 @@ namespace bh_http
                     if (status != ParseStatus::Complete)
                         return;
                     auto attachPeer = [&] {
-                        if (ctx->remoteIp.empty()) ctx->remoteIp = conn->peerAddr().toIp();
-                        item.request.setRemoteIp(ctx->remoteIp.view());
+                        // IPv4 地址命中 PooledString SSO，按需生成可省去每连接常驻 32B 缓存。
+                        const auto ip = detail::peerIp(conn->peerAddr(), BlockMemPool::threadLocal());
+                        item.request.setRemoteIp(ip.view());
                     };
 
                     if (item.isWebSocketUpgrade && item.request.method() == Method::Get)
@@ -1613,7 +1633,6 @@ namespace bh_http
                             ctx->parser.reset();
                             ctx->pending.clear();
                             ctx->responseHeader.reset();
-                            ctx->remoteIp.clear();
                             if (buf->readableBytes() > 0 && !wsConn->onData(*buf) && !wsConn->invalidText())
                                 conn->forceClose();
                             return;
@@ -1672,7 +1691,7 @@ namespace bh_http
                                           const std::string &name,
                                           bool attachIoPool)
             {
-                auto srv = std::make_unique<trantor::TcpServer>(
+                auto srv = make_segmented_unique<trantor::TcpServer>(
                     acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
                 srv->setInitialReadBufferBytes(readBufferBytes);
                 srv->setTcpNoDelay(config.tcpNoDelay);
@@ -1711,9 +1730,9 @@ namespace bh_http
             };
 
             std::uint16_t actualPort = spec.port;
-            std::vector<trantor::TcpServer *> createdServers;
-            std::vector<trantor::EventLoop *> createdLoops;
-            std::vector<std::unique_ptr<trantor::TcpServer>> owned;
+            PooledVector<trantor::TcpServer *> createdServers{BlockMemPool::global()};
+            PooledVector<trantor::EventLoop *> createdLoops{BlockMemPool::global()};
+            PooledVector<SegmentedUniquePtr<trantor::TcpServer>> owned{BlockMemPool::threadLocal()};
 #ifdef SO_REUSEPORT
             const bool usePerIoAcceptor = config.perIoThreadAcceptor && ioLoops.size() > 1;
 #else
@@ -1747,9 +1766,9 @@ namespace bh_http
                 throw;
             }
             for (auto &srv : owned) httpServers.push_back(std::move(srv));
-            httpServerLoops.insert(httpServerLoops.end(), createdLoops.begin(), createdLoops.end());
+            for (auto *loop : createdLoops) httpServerLoops.push_back(loop);
             {
-                auto record = std::make_unique<HttpListenerRecord>();
+                auto record = make_segmented_unique<HttpListenerRecord>();
                 record->port = actualPort;
                 record->isDefault = isDefault;
                 record->servers = std::move(createdServers);
@@ -1770,12 +1789,12 @@ namespace bh_http
     };
 
     Server::Server(ServerConfig config)
-        : config_(std::move(config)), impl_(std::make_unique<Impl>())
+        : config_(std::move(config)), impl_(make_segmented_unique<Impl>())
     {
         impl_->owner = this;
 #ifdef BH_HTTP_ENABLE_H3
         if (config_.enableHttp3)
-            impl_->quicResources = std::make_shared<detail::QuicResources>(config_);
+            impl_->quicResources = make_segmented_shared<detail::QuicResources>(config_);
 #endif
     }
 
@@ -1914,7 +1933,7 @@ namespace bh_http
         trantor::InetAddress addr(host, port, host.find(':') != std::string::npos);
         if (addr.isUnspecified())
             throw std::invalid_argument("Invalid TCP bind address");
-        auto endpoint = std::make_unique<bh_net::TcpEndpoint>(
+        auto endpoint = make_segmented_unique<bh_net::TcpEndpoint>(
             impl_->mainLoop, addr, "bh-tcp", std::move(codec), std::move(handlers), ioThreads,
             readBufferBytes);
         auto loops = endpoint->ioLoops();
@@ -1972,7 +1991,7 @@ namespace bh_http
             }
 #endif
         }
-        auto endpoint = std::make_unique<bh_net::UdpEndpoint>(
+        auto endpoint = make_segmented_unique<bh_net::UdpEndpoint>(
             impl_->mainLoop, std::move(host), port, std::move(handlers), maxDatagramBytes);
         endpoint->start();
         {
@@ -1989,39 +2008,38 @@ namespace bh_http
     void Server::scheduleAfter(double delaySeconds, std::function<void()> task)
     {
         prepareRuntime();
-        auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
-                                       : std::vector<trantor::EventLoop *>{};
-        if (loops.empty())
+        auto *pool = impl_->ioLoopPool.get();
+        if (!pool || !pool->size())
         {
             impl_->mainLoop->runAfter(delaySeconds, std::move(task));
             return;
         }
         // Shard one-shot timers across I/O loops instead of piling every delay
         // route onto the single mainLoop timer queue.
-        for (auto *loop : loops)
+        for (std::size_t i = 0; i < pool->size(); ++i)
         {
+            auto *loop = pool->getLoop(i);
             if (loop->isInLoopThread())
             {
                 loop->runAfter(delaySeconds, std::move(task));
                 return;
             }
         }
-        const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % loops.size();
-        loops[idx]->runAfter(delaySeconds, std::move(task));
+        const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % pool->size();
+        pool->getLoop(idx)->runAfter(delaySeconds, std::move(task));
     }
 
     void Server::scheduleEvery(double intervalSeconds, std::function<void()> task)
     {
         prepareRuntime();
-        auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
-                                       : std::vector<trantor::EventLoop *>{};
-        if (loops.empty())
+        auto *pool = impl_->ioLoopPool.get();
+        if (!pool || !pool->size())
         {
             impl_->mainLoop->runEvery(intervalSeconds, std::move(task));
             return;
         }
-        const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % loops.size();
-        loops[idx]->runEvery(intervalSeconds, std::move(task));
+        const auto idx = impl_->timerCursor.fetch_add(1, std::memory_order_relaxed) % pool->size();
+        pool->getLoop(idx)->runEvery(intervalSeconds, std::move(task));
     }
 
     std::uint16_t Server::listen(const HttpListenerConfig &listener)
@@ -2034,7 +2052,7 @@ namespace bh_http
 
     bool Server::stopListener(std::uint16_t port)
     {
-        std::vector<std::pair<trantor::TcpServer *, trantor::EventLoop *>> targets;
+        PooledVector<std::pair<trantor::TcpServer *, trantor::EventLoop *>> targets{BlockMemPool::threadLocal()};
         bool wasDefault = false;
         {
             std::lock_guard<std::mutex> lock(impl_->listenerMutex);
@@ -2081,7 +2099,7 @@ namespace bh_http
         bh_net::CoroutinePool::configureHugePages(config_.hugePages);
         if (!impl_->mainCoroutineLoop)
         {
-            impl_->mainCoroutineLoop = std::make_unique<IoCoroutineLoop>(impl_->mainLoop);
+            impl_->mainCoroutineLoop = make_segmented_unique<IoCoroutineLoop>(impl_->mainLoop);
             onLoop(impl_->mainLoop, [c = impl_->mainCoroutineLoop.get()]
                    { bh_net::detail::currentCoroutineContext = &c->context; });
         }
@@ -2118,14 +2136,14 @@ namespace bh_http
         impl_->affinity = config_.threadAffinitySelector;
         if (pinned && !impl_->affinity)
         {
-            impl_->affinity = [plan = std::make_shared<const TopologyThreadPlan>(plan)](const ThreadAffinityInfo &info, std::span<const CPUCoreInfo>)
+            impl_->affinity = [plan = make_segmented_shared<const TopologyThreadPlan>(plan)](const ThreadAffinityInfo &info, std::span<const CPUCoreInfo>)
             {
                 return plan->target(info.role, info.roleIndex);
             };
         }
         auto makePool = [&](ThreadRole role, unsigned count, std::size_t capacity)
         {
-            return std::make_unique<bh_net::CoroutinePool>(count, std::max<std::size_t>(1, capacity),
+            return make_segmented_unique<bh_net::CoroutinePool>(count, std::max<std::size_t>(1, capacity),
                                                            pinned, 0, impl_->affinity, role, config_.dispatchLocality, config_.workerDispatchSelector,
                                                            0, config_.workerIdleSpinCount, config_.workerNice, config_.workerSchedPolicy,
                                                            config_.workerStartHook);
@@ -2163,7 +2181,7 @@ namespace bh_http
 
         // Validate even custom selectors. A blocking helper must always share
         // a physical core with a real, successfully registered Worker.
-        std::vector<unsigned> covered;
+        PooledVector<unsigned> covered{BlockMemPool::threadLocal()};
         auto blockingAffinity = [&](const ThreadAffinityInfo &info, std::span<const CPUCoreInfo> cpus)
         {
             const int target = impl_->affinity ? impl_->affinity(info, cpus) : -1;
@@ -2177,11 +2195,11 @@ namespace bh_http
             covered.push_back(b.clusterId);
             return target;
         };
-        impl_->blockingPool = std::make_unique<bh_net::BlockingPool>(
+        impl_->blockingPool = make_segmented_unique<bh_net::BlockingPool>(
             blockingIoThreads, pinned, blockingAffinity, 0,
             config_.maxBlockingQueuedJobs, config_.maxBlockingQueuedBytes);
         if (router_.needsAsyncMiddlewareBridge())
-            impl_->middlewarePool = std::make_unique<bh_net::BlockingPool>(
+            impl_->middlewarePool = make_segmented_unique<bh_net::BlockingPool>(
                 blockingIoThreads, pinned, blockingAffinity, 0,
                 config_.maxBlockingQueuedJobs, config_.maxBlockingQueuedBytes);
         if (pinned)
@@ -2191,24 +2209,27 @@ namespace bh_http
                     throw std::invalid_argument("Missing local BlockingIo thread");
         }
         impl_->bindIo(impl_->mainLoop, ThreadRole::MainAccept, 0, 1, pinned);
-        impl_->ioLoopPool = std::make_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
+        impl_->ioLoopPool = make_segmented_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
         impl_->ioLoopPool->start();
         auto loops = impl_->ioLoopPool->getLoops();
         impl_->ioCoroutineLoops.clear();
         impl_->ioCoroutineLoops.reserve(loops.size());
         for (auto *loop : loops)
         {
-            auto state = std::make_unique<IoCoroutineLoop>(loop);
+            auto state = make_segmented_unique<IoCoroutineLoop>(loop);
             auto *ptr = state.get();
             onLoop(loop, [ptr]
                    { bh_net::detail::currentCoroutineContext = &ptr->context; });
             impl_->ioCoroutineLoops.push_back(std::move(state));
         }
-        auto missing = impl_->activeClusters;
+        PooledVector<unsigned> missing{BlockMemPool::threadLocal()};
+        for (auto id : impl_->activeClusters) missing.push_back(id);
         for (unsigned i = 0; i < loops.size(); ++i)
         {
             const auto cluster = impl_->bindIo(loops[i], ThreadRole::HttpIo, i, ioThreads, pinned);
-            std::erase(missing, cluster);
+            for (auto it = std::find(missing.begin(), missing.end(), cluster); it != missing.end();
+                 it = std::find(missing.begin(), missing.end(), cluster))
+                missing.erase(it);
         }
         if (!missing.empty())
             throw std::invalid_argument("Missing local HTTP I/O thread");
@@ -2320,12 +2341,11 @@ namespace bh_http
 
     void Server::drain()
     {
-        auto loops = impl_->ioLoopPool ? impl_->ioLoopPool->getLoops()
-                                       : std::vector<trantor::EventLoop *>{};
         auto barrier = [&]
         {
-            for (auto *loop : loops)
-                onLoop(loop, [] {});
+            if (auto *pool = impl_->ioLoopPool.get())
+                for (std::size_t i = 0; i < pool->size(); ++i)
+                    onLoop(pool->getLoop(i), [] {});
         };
         // Stop ingress before draining callbacks. Keep UDP descriptors valid for replies.
         for (auto &tcp : impl_->tcpEndpoints)
@@ -2344,7 +2364,7 @@ namespace bh_http
             udp->stopReading();
         if (!impl_->httpServers.empty())
         {
-            std::vector<trantor::TcpConnectionPtr> connections;
+            PooledVector<trantor::TcpConnectionPtr> connections{BlockMemPool::threadLocal()};
             onLoop(impl_->mainLoop, [this]
                    {
 #ifdef BH_HTTP_ENABLE_H3
@@ -2357,9 +2377,7 @@ namespace bh_http
                 auto *srvLoop = impl_->httpServerLoops[i];
                 auto part = onLoop(srvLoop, [srv]
                                    { return srv->stopAccepting(); });
-                connections.insert(connections.end(),
-                                   std::make_move_iterator(part.begin()),
-                                   std::make_move_iterator(part.end()));
+                for (auto &conn : part) connections.push_back(std::move(conn));
             }
             for (const auto &conn : connections)
             {

@@ -11,7 +11,7 @@ namespace detail { struct QuicResources; }
 // Owned and driven by one event loop, including TLS, QUIC timers and QPACK.
 struct Http3Server {
     using Dispatch = std::function<void(Request&&, HttpStreamPtr)>;
-    static std::unique_ptr<Http3Server> start(trantor::EventLoop*, const ServerConfig&, Dispatch,
+    static std::shared_ptr<Http3Server> start(trantor::EventLoop*, const ServerConfig&, Dispatch,
                                               std::shared_ptr<detail::QuicResources>, bh_net::BlockingPool&);
     virtual ~Http3Server() = default;
     virtual void drain() = 0;

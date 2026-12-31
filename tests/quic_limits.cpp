@@ -45,26 +45,26 @@ void testLimits() {
     cfg.maxQuicConnections = 2;
     cfg.maxQuicConnectionsPerIp = 1;
     QuicResources r(cfg);
-    std::string ip = "127.0.0.1";
-    check(r.admit(cfg, ip));
+    PooledString ip("127.0.0.1", BlockMemPool::global());
+    check(r.admit(cfg, ip.view()));
     check(!r.admit(cfg, "::1"));
     r.established();
-    check(!r.admit(cfg, ip));
+    check(!r.admit(cfg, ip.view()));
     check(r.admit(cfg, "::1"));
     check(!r.admit(cfg, "127.0.0.2"));
     check(!r.migrate(cfg, ip, "::1") && ip == "127.0.0.1");
     check(r.migrate(cfg, ip, "127.0.0.2") && r.byIp.size() == 2);
-    r.retire(ip, false);
+    r.retire(ip.view(), false);
     r.retire("::1", true);
     auto counters = r.snapshot();
     check(counters.activeConnections == 0 && counters.pendingHandshakes == 0 && r.byIp.empty());
     check(counters.pendingRejects == 1 && counters.connectionRejects == 1 && counters.ipRejects == 2);
     cfg.maxQuicConnectionsPerIp = 0;
-    check(r.admit(cfg, ip));
+    check(r.admit(cfg, ip.view()));
     r.established();
-    check(r.admit(cfg, ip) && r.byIp.empty());
-    r.retire(ip, false);
-    r.retire(ip, true);
+    check(r.admit(cfg, ip.view()) && r.byIp.empty());
+    r.retire(ip.view(), false);
+    r.retire(ip.view(), true);
 }
 
 void testMemory() {

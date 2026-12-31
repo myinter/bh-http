@@ -2,10 +2,12 @@
 #include "Http3Client.hpp"
 #include "ProtocolMemory.hpp"
 #include "Scratch.hpp"
+#include "PeerAddress.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "bh_net/UdpEndpoint.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -69,11 +71,11 @@ ngtcp2_tstamp nowNs() noexcept {
 }
 
 struct PendingH3Req {
-    std::string method;
-    std::string target;
-    std::string contentType;
-    std::string authorization;
-    std::string accept;
+    PooledString method{BlockMemPool::global()};
+    PooledString target{BlockMemPool::global()};
+    PooledString contentType{BlockMemPool::global()};
+    PooledString authorization{BlockMemPool::global()};
+    PooledString accept{BlockMemPool::global()};
     Request::SharedBody reqBody;
     std::size_t reqBodyOffset = 0;
     std::size_t maxRespBodyBytes = 8 * 1024 * 1024;
@@ -91,11 +93,11 @@ struct PendingH3Req {
 // 单个 host:port 的可复用多路复用 QUIC + HTTP/3 客户端会话。
 struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
     trantor::EventLoop* loop = nullptr;
-    std::string key;
-    std::string host;
+    PooledString key{BlockMemPool::global()};
+    PooledString host{BlockMemPool::global()};
     std::uint16_t port = 443;
     bool verifyTls = true;
-    std::function<void(const std::string&)> onEvict;
+    std::function<void(std::string_view)> onEvict;
 
     SocketFd fd = kInvalidFd;
     SegmentedUniquePtr<trantor::Channel> channel;
@@ -144,7 +146,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         }
         if (onEvict) {
             auto evict = std::exchange(onEvict, nullptr);
-            evict(key);
+            evict(key.view());
         }
         if (expiryTimer != 0 && loop) {
             loop->invalidateTimer(expiryTimer);
@@ -368,15 +370,15 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
                               const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(v.data())),
                               n.size(), v.size(), NGHTTP3_NV_FLAG_NONE};
         };
-        std::array<nghttp3_nv, 7> nva{};
-        std::size_t nvCount = 0;
-        nva[nvCount++] = makeNv(":method", req->method);
-        nva[nvCount++] = makeNv(":scheme", "https");
-        nva[nvCount++] = makeNv(":authority", authority.view());
-        nva[nvCount++] = makeNv(":path", req->target);
-        if (!req->contentType.empty()) nva[nvCount++] = makeNv("content-type", req->contentType);
-        if (!req->authorization.empty()) nva[nvCount++] = makeNv("authorization", req->authorization);
-        if (!req->accept.empty()) nva[nvCount++] = makeNv("accept", req->accept);
+        PooledVector<nghttp3_nv> nva{BlockMemPool::threadLocal()};
+        nva.reserve(7);
+        nva.push_back(makeNv(":method", req->method));
+        nva.push_back(makeNv(":scheme", "https"));
+        nva.push_back(makeNv(":authority", authority.view()));
+        nva.push_back(makeNv(":path", req->target));
+        if (!req->contentType.empty()) nva.push_back(makeNv("content-type", req->contentType));
+        if (!req->authorization.empty()) nva.push_back(makeNv("authorization", req->authorization));
+        if (!req->accept.empty()) nva.push_back(makeNv("accept", req->accept));
 
         nghttp3_data_reader dr{};
         nghttp3_data_reader* drPtr = nullptr;
@@ -408,7 +410,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         // Never replay an unsafe operation after it may have reached the peer.
         if (req->method != "GET" && req->method != "HEAD") req->onFallback = nullptr;
         activeStreams[streamId] = req;
-        if (nghttp3_conn_submit_request(h3, streamId, nva.data(), nvCount, drPtr, nullptr) != 0) {
+        if (nghttp3_conn_submit_request(h3, streamId, nva.data(), nva.size(), drPtr, nullptr) != 0) {
             activeStreams.erase(streamId);
             failRequest(req, bh_net::ClientError::ProtocolError);
         }
@@ -495,7 +497,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         scheduleExpiry();
     }
 
-    bool start(const std::string& ip) {
+    bool start(std::string_view ip) {
         static const int osslInit = ngtcp2_crypto_ossl_init();
         if (osslInit != 0) return false;
         remotePeer = bh_net::UdpPeer::fromIpPort(ip, port);
@@ -525,7 +527,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         ssl.reset(SSL_new(sslCtx.get()));
         if (!ssl || ngtcp2_crypto_ossl_configure_client_session(ssl.get()) != 0) return false;
         SSL_set_connect_state(ssl.get());
-        if (host == ip) {
+        if (host.view() == ip) {
             if (verifyTls && X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), host.c_str()) != 1)
                 return false;
         } else {
@@ -682,7 +684,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
 
 struct Http3ClientPool::Impl : std::enable_shared_from_this<Impl> {
     std::mutex mu;
-    PooledHashMap<std::string, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> sessions{BlockMemPool::global()};
+    PooledHashMap<PooledString, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> sessions{BlockMemPool::global()};
     std::atomic<bool> closed{false};
 };
 
@@ -690,13 +692,13 @@ Http3ClientPool::Http3ClientPool() : impl_(make_segmented_shared<Impl>()) {}
 Http3ClientPool::~Http3ClientPool() { close(); }
 
 void Http3ClientPool::execute(trantor::EventLoop* loop,
-                              std::string host,
+                              std::string_view host,
                               std::uint16_t port,
-                              std::string method,
-                              std::string target,
-                              std::string contentType,
-                              std::string authorization,
-                              std::string accept,
+                              std::string_view method,
+                              std::string_view target,
+                              std::string_view contentType,
+                              std::string_view authorization,
+                              std::string_view accept,
                               Request::SharedBody body,
                               bool verifyTls,
                               std::size_t maxResponseBodyBytes,
@@ -709,18 +711,21 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
         return;
     }
     auto req = make_segmented_shared<PendingH3Req>();
-    req->method = std::move(method);
-    req->target = std::move(target);
-    req->contentType = std::move(contentType);
-    req->authorization = std::move(authorization);
-    req->accept = std::move(accept);
+    req->method = method;
+    req->target = target;
+    req->contentType = contentType;
+    req->authorization = authorization;
+    req->accept = accept;
     req->reqBody = std::move(body);
     req->maxRespBodyBytes = maxResponseBodyBytes;
     req->timeout = timeout;
     req->state = std::move(state);
     req->onFallback = std::move(onFallback);
 
-    const std::string key = host + ":" + std::to_string(port);
+    PooledString key{BlockMemPool::global()};
+    key.append(host);
+    key.push_back(':');
+    key.appendNumber(port);
     std::shared_ptr<H3ClientSession> session;
     bool isNew = false;
     {
@@ -742,7 +747,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
             session->port = port;
             session->verifyTls = verifyTls;
             std::weak_ptr<Impl> weakImpl = impl_;
-            session->onEvict = [weakImpl, identity = session.get()](const std::string& k) {
+            session->onEvict = [weakImpl, identity = session.get()](std::string_view k) {
                 if (auto s = weakImpl.lock()) {
                     std::lock_guard<std::mutex> g(s->mu);
                     auto it = s->sessions.find(k);
@@ -765,21 +770,22 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
             });
         }
         const auto& host = session->host;
-        if (host.empty() || host.find('\0') != std::string::npos) {
+        if (host.empty() || host.view().find('\0') != std::string_view::npos) {
             session->closeAll(bh_net::ClientError::InvalidArgument);
             return;
         }
         unsigned char addr[16];
         if (inet_pton(AF_INET, host.c_str(), addr) == 1 || inet_pton(AF_INET6, host.c_str(), addr) == 1) {
-            if (!session->start(host)) session->closeAll(bh_net::ClientError::ConnectFailed);
+            if (!session->start(host.view())) session->closeAll(bh_net::ClientError::ConnectFailed);
             return;
         }
         session->resolver = trantor::Resolver::newResolver(session->loop);
-        session->resolver->resolve(host, [weak = session->weak_from_this()](const trantor::InetAddress& address) {
+        session->resolver->resolve(std::string(host.view()), [weak = session->weak_from_this()](const trantor::InetAddress& address) {
             if (auto owner = weak.lock()) {
                 owner->loop->queueInLoop([owner, address] {
                     if (owner->closed.load()) return;
-                    if (address.isUnspecified() || !owner->start(address.toIp()))
+                    if (address.isUnspecified() ||
+                        !owner->start(peerIp(address, BlockMemPool::threadLocal()).view()))
                         owner->closeAll(bh_net::ClientError::ConnectFailed);
                 });
             }
@@ -789,7 +795,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
 
 void Http3ClientPool::close() {
     if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-    PooledHashMap<std::string, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> copy{BlockMemPool::global()};
+    PooledHashMap<PooledString, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> copy{BlockMemPool::global()};
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         copy.swap(impl_->sessions);

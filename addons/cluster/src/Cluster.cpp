@@ -394,7 +394,7 @@ void ClusterRpc::start() {
         connToNodeId_.erase(ch->id());
     };
     trantor::InetAddress addr(config_.listenHost, config_.listenPort);
-    server_ = std::make_unique<bh_net::TcpEndpoint>(
+    server_ = make_segmented_unique<bh_net::TcpEndpoint>(
         loop_, addr, "bh_cluster_" + config_.nodeId, codec_, std::move(handlers), config_.ioThreads);
     server_->start();
 
@@ -442,7 +442,7 @@ std::shared_ptr<ClusterRpc::PeerSession> ClusterRpc::getOrCreatePeer(const std::
         if (!it->second->closed.load(std::memory_order_acquire)) return it->second;
         peers_.erase(it);
     }
-    auto peer = std::make_shared<PeerSession>();
+    auto peer = make_segmented_shared<PeerSession>();
     peer->targetNodeId = targetNodeId;
     peers_.try_emplace(PooledString(targetNodeId, BlockMemPool::global()), peer);
     return peer;
@@ -473,7 +473,7 @@ void ClusterRpc::ensurePeerConnected(const std::shared_ptr<PeerSession>& peer) {
             return;
         }
         trantor::InetAddress addr(host, port);
-        peer->client = std::make_shared<trantor::TcpClient>(loop_, addr, "bh_cluster_peer_" + peer->targetNodeId);
+        peer->client = make_segmented_shared<trantor::TcpClient>(loop_, addr, "bh_cluster_peer_" + peer->targetNodeId);
         std::weak_ptr<PeerSession> weakPeer = peer;
 
         peer->client->setConnectionCallback([this, weakPeer](const trantor::TcpConnectionPtr& c) {

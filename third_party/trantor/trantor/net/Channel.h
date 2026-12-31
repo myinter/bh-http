@@ -33,7 +33,8 @@ class EventLoop;
 class TRANTOR_EXPORT Channel : NonCopyable
 {
   public:
-    using EventCallback = PooledFunc;
+    using EventCallback = SmallPooledFunc;
+    using RawCallback = void (*)(void *);
     /**
      * @brief Construct a new Channel instance.
      *
@@ -51,11 +52,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void setReadCallback(const EventCallback &cb)
     {
-        readCallback_ = cb;
+        ensureGeneric().read = cb;
     };
     void setReadCallback(EventCallback &&cb)
     {
-        readCallback_ = std::move(cb);
+        ensureGeneric().read = std::move(cb);
     }
 
     /**
@@ -67,11 +68,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void setWriteCallback(const EventCallback &cb)
     {
-        writeCallback_ = cb;
+        ensureGeneric().write = cb;
     };
     void setWriteCallback(EventCallback &&cb)
     {
-        writeCallback_ = std::move(cb);
+        ensureGeneric().write = std::move(cb);
     }
 
     /**
@@ -81,11 +82,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void setCloseCallback(const EventCallback &cb)
     {
-        closeCallback_ = cb;
+        ensureGeneric().close = cb;
     }
     void setCloseCallback(EventCallback &&cb)
     {
-        closeCallback_ = std::move(cb);
+        ensureGeneric().close = std::move(cb);
     }
 
     /**
@@ -95,11 +96,11 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void setErrorCallback(const EventCallback &cb)
     {
-        errorCallback_ = cb;
+        ensureGeneric().error = cb;
     }
     void setErrorCallback(EventCallback &&cb)
     {
-        errorCallback_ = std::move(cb);
+        ensureGeneric().error = std::move(cb);
     }
 
     /**
@@ -111,12 +112,30 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void setEventCallback(const EventCallback &cb)
     {
-        eventCallback_ = cb;
+        ensureGeneric().event = cb;
     }
     void setEventCallback(EventCallback &&cb)
     {
-        eventCallback_ = std::move(cb);
+        ensureGeneric().event = std::move(cb);
     }
+
+    // 轻量回调模式：连接热路径只保存 owner 与 4 个静态函数指针（40B），
+    // 无需为每个 Channel 构造/析构 5 个 PooledFunc，也避免 120B 回调存储。
+    void setRawCallbacks(void *owner,
+                         RawCallback read,
+                         RawCallback write,
+                         RawCallback close,
+                         RawCallback error)
+    {
+        rawOwner_ = owner;
+        rawRead_ = read;
+        rawWrite_ = write;
+        rawClose_ = close;
+        rawError_ = error;
+        reset_segmented_raw(genericCallbacks_);
+    }
+
+    ~Channel();
 
     /**
      * @brief Return the fd of the socket.
@@ -299,17 +318,34 @@ class TRANTOR_EXPORT Channel : NonCopyable
     {
         index_ = index;
     };
+    struct GenericCallbacks
+    {
+        EventCallback read;
+        EventCallback write;
+        EventCallback error;
+        EventCallback close;
+        EventCallback event;
+    };
+    GenericCallbacks &ensureGeneric()
+    {
+        rawOwner_ = nullptr;
+        if (!genericCallbacks_)
+            genericCallbacks_ = make_segmented_raw<GenericCallbacks>();
+        return *genericCallbacks_;
+    }
+
     EventLoop *loop_;
     const int fd_;
     int events_;
     int revents_;
     int index_;
     bool addedToLoop_{false};
-    EventCallback readCallback_;
-    EventCallback writeCallback_;
-    EventCallback errorCallback_;
-    EventCallback closeCallback_;
-    EventCallback eventCallback_;
+    void *rawOwner_ = nullptr;
+    RawCallback rawRead_ = nullptr;
+    RawCallback rawWrite_ = nullptr;
+    RawCallback rawClose_ = nullptr;
+    RawCallback rawError_ = nullptr;
+    GenericCallbacks *genericCallbacks_ = nullptr;
     std::weak_ptr<void> tie_;
     bool tied_;
 };

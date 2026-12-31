@@ -10,12 +10,13 @@
 
 namespace trantor
 {
-// Copyable void() callable with 32-byte inline storage (fits this + ptr or
-// 2 shared_ptrs with zero heap allocation) and SegmentedObjectPool fallback
-// via make_segmented_shared for larger callables (avoids BlockMemPool::global()).
-class PooledFunc
+// Copyable void() callable with configurable inline storage and
+// SegmentedObjectPool fallback via make_segmented_shared for larger callables
+// (avoids BlockMemPool::global()).
+template <std::size_t InlineBytes = 32>
+class BasicPooledFunc
 {
-    static constexpr std::size_t kInlineBytes = 32;
+    static constexpr std::size_t kInlineBytes = InlineBytes;
     static constexpr std::size_t kAlign = alignof(std::max_align_t);
 
     struct VTable
@@ -32,22 +33,22 @@ class PooledFunc
     };
 
   public:
-    PooledFunc() noexcept = default;
-    PooledFunc(std::nullptr_t) noexcept
+    BasicPooledFunc() noexcept = default;
+    BasicPooledFunc(std::nullptr_t) noexcept
     {
     }
 
     template <typename Fn,
               typename Decay = std::decay_t<Fn>,
-              std::enable_if_t<!std::is_same_v<Decay, PooledFunc> &&
+              std::enable_if_t<!std::is_same_v<Decay, BasicPooledFunc> &&
                                    std::is_invocable_v<Decay &>,
                                int> = 0>
-    PooledFunc(Fn &&fn)
+    BasicPooledFunc(Fn &&fn)
     {
         assign(std::forward<Fn>(fn));
     }
 
-    PooledFunc(const PooledFunc &other) : vtable_(other.vtable_)
+    BasicPooledFunc(const BasicPooledFunc &other) : vtable_(other.vtable_)
     {
         if (vtable_)
         {
@@ -55,7 +56,7 @@ class PooledFunc
         }
     }
 
-    PooledFunc(PooledFunc &&other) noexcept : vtable_(other.vtable_)
+    BasicPooledFunc(BasicPooledFunc &&other) noexcept : vtable_(other.vtable_)
     {
         if (vtable_)
         {
@@ -64,23 +65,23 @@ class PooledFunc
         }
     }
 
-    PooledFunc &operator=(std::nullptr_t) noexcept
+    BasicPooledFunc &operator=(std::nullptr_t) noexcept
     {
         reset();
         return *this;
     }
 
-    PooledFunc &operator=(const PooledFunc &other)
+    BasicPooledFunc &operator=(const BasicPooledFunc &other)
     {
         if (this != &other)
         {
-            PooledFunc tmp(other);
+            BasicPooledFunc tmp(other);
             swap(tmp);
         }
         return *this;
     }
 
-    PooledFunc &operator=(PooledFunc &&other) noexcept
+    BasicPooledFunc &operator=(BasicPooledFunc &&other) noexcept
     {
         if (this != &other)
         {
@@ -95,7 +96,7 @@ class PooledFunc
         return *this;
     }
 
-    ~PooledFunc()
+    ~BasicPooledFunc()
     {
         reset();
     }
@@ -109,11 +110,11 @@ class PooledFunc
         }
     }
 
-    void swap(PooledFunc &other) noexcept
+    void swap(BasicPooledFunc &other) noexcept
     {
         if (this == &other)
             return;
-        PooledFunc tmp(std::move(other));
+        BasicPooledFunc tmp(std::move(other));
         other = std::move(*this);
         *this = std::move(tmp);
     }
@@ -189,5 +190,10 @@ class PooledFunc
     alignas(kAlign) std::byte storage_[kInlineBytes]{};
     const VTable *vtable_ = nullptr;
 };
+
+using PooledFunc = BasicPooledFunc<32>;
+// 事件通道回调只需容纳 [this] / shared_ptr / weak_ptr 等小捕获（≤16B），
+// 更小的内联容量可减少每个 Channel 的常驻内存。
+using SmallPooledFunc = BasicPooledFunc<16>;
 
 }  // namespace trantor

@@ -26,9 +26,9 @@ namespace {
 
 struct ParsedWsUrl {
     bool wss = false;
-    std::string host;
+    PooledString host{BlockMemPool::global()};
     std::uint16_t port = 80;
-    std::string target = "/";
+    PooledString target{"/", BlockMemPool::global()};
 };
 
 bool parseWsUrl(std::string_view url, ParsedWsUrl& out) {
@@ -45,12 +45,12 @@ bool parseWsUrl(std::string_view url, ParsedWsUrl& out) {
     }
     const std::size_t slash = url.find('/');
     const std::string_view authority = (slash == std::string_view::npos) ? url : url.substr(0, slash);
-    out.target = (slash == std::string_view::npos) ? "/" : std::string(url.substr(slash));
+    out.target = (slash == std::string_view::npos) ? std::string_view("/") : url.substr(slash);
     if (authority.empty()) return false;
 
     const std::size_t colon = authority.rfind(':');
     if (colon != std::string_view::npos && authority.find(']') == std::string_view::npos) {
-        out.host = std::string(authority.substr(0, colon));
+        out.host = authority.substr(0, colon);
         const auto portStr = authority.substr(colon + 1);
         std::uint16_t port = 0;
         const auto res = std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
@@ -59,7 +59,7 @@ bool parseWsUrl(std::string_view url, ParsedWsUrl& out) {
         }
         out.port = port;
     } else {
-        out.host = std::string(authority);
+        out.host = authority;
     }
     return !out.host.empty();
 }
@@ -385,11 +385,12 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                     return;
                 }
                 const auto attempt = ++self->generation;
-                trantor::InetAddress addr(parsed.host, parsed.port);
+                const std::string host(parsed.host.view());  // Trantor 接口要求 std::string
+                trantor::InetAddress addr(host, parsed.port);
                 self->client = make_segmented_shared<trantor::TcpClient>(self->loop, addr, "bh_ws_client");
                 if (parsed.wss) {
                     auto tls = trantor::TLSPolicy::defaultClientPolicy();
-                    tls->setHostname(parsed.host);
+                    tls->setHostname(host);
                     tls->setValidate(self->config.verifyTls);
                     self->client->enableSSL(std::move(tls));
                 }
@@ -402,13 +403,18 @@ bh_net::ClientAwaitable<void> WebSocketClient::connect(std::string_view url,
                         s->text = {};
                         s->fragmentBuf.clear();
                         s->conn = c;
-                        std::string req = "GET " + parsed.target + " HTTP/1.1\r\n"
-                                          "Host: " + parsed.host + ":" + std::to_string(parsed.port) + "\r\n"
-                                          "Upgrade: websocket\r\n"
-                                          "Connection: Upgrade\r\n"
-                                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                                          "Sec-WebSocket-Version: 13\r\n\r\n";
-                        c->send(req);
+                        PooledString req{BlockMemPool::threadLocal()};
+                        req.append("GET ");
+                        req.append(parsed.target.view());
+                        req.append(" HTTP/1.1\r\nHost: ");
+                        req.append(parsed.host.view());
+                        req.push_back(':');
+                        req.appendNumber(parsed.port);
+                        req.append("\r\nUpgrade: websocket\r\n"
+                                   "Connection: Upgrade\r\n"
+                                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                   "Sec-WebSocket-Version: 13\r\n\r\n");
+                        c->send(req.data(), req.size());
                     } else {
                         s->openGeneration.store(0, std::memory_order_release);
                         s->conn.reset();

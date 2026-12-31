@@ -124,7 +124,7 @@ struct Session : std::enable_shared_from_this<Session> {
     // Remember partial early HEADERS even if QPACK completes after the handshake.
     PooledHashMap<int64_t, bool> earlyStreams{BlockMemPool::threadLocal()};
     PooledHashMap<int64_t, std::shared_ptr<Stream>> streams{BlockMemPool::threadLocal()};
-    std::string ip;
+    PooledString ip{BlockMemPool::global()};
     ngtcp2_crypto_conn_ref ref{};
     ngtcp2_crypto_ossl_ctx* crypto = nullptr;
     SSL* ssl = nullptr;
@@ -166,7 +166,7 @@ struct Session : std::enable_shared_from_this<Session> {
     void retire() {
         if (dead) return;
         dead = true;
-        server.resources->retire(ip, handshaking);
+        server.resources->retire(ip.view(), handshaking);
         if (timer) server.loop->invalidateTimer(timer);
         for (auto& [id, stream] : streams) stream->cancel();
         for (const auto& [key, unused] : ids) server.routes.erase(key.view());
@@ -334,7 +334,8 @@ struct Session : std::enable_shared_from_this<Session> {
                 peer.length = path->remote.addrlen;
                 std::memcpy(&peer.storage, path->remote.addr, peer.length);
                 auto& s = get(p);
-                if (!s.server.resources->migrate(s.server.cfg, s.ip, peer.ip())) return failure;
+                if (!s.server.resources->migrate(s.server.cfg, s.ip,
+                        peer.ip(BlockMemPool::threadLocal()).view())) return failure;
             }
             return 0;
         };
@@ -735,8 +736,8 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
         if (draining) return;
         ngtcp2_pkt_hd hd{};
         if (ngtcp2_accept(&hd, bytes, packet.size())) return;
-        auto ip = peer.ip();
-        if (!resources->admit(cfg, ip)) return;
+        auto ip = peer.ip(BlockMemPool::threadLocal());
+        if (!resources->admit(cfg, ip.view())) return;
         session = make_segmented_shared<Session>(*this);
         session->ip = std::move(ip);
         if (!session->init(hd, path)) return session->retire();
@@ -773,8 +774,8 @@ Listener::~Listener() {
 }
 } // namespace
 
-std::unique_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn,
+std::shared_ptr<Http3Server> Http3Server::start(trantor::EventLoop* loop, const ServerConfig& cfg, Dispatch fn,
                                                   std::shared_ptr<QuicResources> limits, bh_net::BlockingPool& pool) {
-    return std::make_unique<Listener>(loop, cfg, std::move(fn), std::move(limits), pool);
+    return make_segmented_shared<Listener>(loop, cfg, std::move(fn), std::move(limits), pool);
 }
 } // namespace bh_http

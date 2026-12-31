@@ -212,9 +212,9 @@ TLS HTTP/1 同步请求会把独占的明文正文块归还给原连接。仅处
 
 A synchronous TLS echo can prepend its header in private space before the exact detached view. The shared body stays read-only. For synchronous TLS HTTP/1 requests, the last body owner can return the plaintext block to its connection. Pipelined trailing data and outstanding references prevent recycling. A positive idle timeout also releases empty plaintext storage after OpenSSL buffers are safely released.
 
-TCP 的 `initialReadBufferBytes` 包含 8 字节前缀。配置至少 512 字节时，清空后可复用总容量不超过 16 KiB 的扩容块。分段增长时，若数据和前缀仍能放入 16 KiB，就限制扩容预留，避免因倍增跨过回收线。较大初始容量仍保留原有的两倍容量规则。小于 512 字节时沿用小缓冲回收策略。Socket BIO 直连的 TLS 明文缓冲独立从 2 KiB 开始，按需分配。
+TCP 的 `initialReadBufferBytes` 包含 8 字节前缀。首次读取先申请 128 字节小块（120 字节可写），足以单次读完常见小请求且不必为每条空闲长连接预留完整初始块；遇到半包或更大请求时再按初始容量扩容。配置至少 512 字节时，清空后可复用总容量不超过 16 KiB 的扩容块。分段增长时，若数据和前缀仍能放入 16 KiB，就限制扩容预留，避免因倍增跨过回收线。较大初始容量仍保留原有的两倍容量规则。小于 512 字节时沿用小缓冲回收策略。Socket BIO 直连的 TLS 明文缓冲独立从 2 KiB 开始，按需分配。
 
-TCP `initialReadBufferBytes` includes an 8-byte prefix. Starting at 512 bytes, buffers retain up to 16 KiB including the prefix, or more for large initial capacities. Growth avoids crossing that boundary solely for spare capacity. Direct socket BIO connections use a separate lazy 2 KiB TLS plaintext buffer.
+TCP `initialReadBufferBytes` includes an 8-byte prefix. The first read starts from a 128-byte block (120 writable bytes), growing to the configured initial capacity only when a partial or larger request needs it. Starting at 512 bytes, buffers retain up to 16 KiB including the prefix, or more for large initial capacities. Growth avoids crossing that boundary solely for spare capacity. Direct socket BIO connections use a separate lazy 2 KiB TLS plaintext buffer.
 
 同一 I/O 线程上启用延时回收的直连 TLS 连接达到 64 条时，按最多 64 条合并检查。活跃连接只标记活动，低于阈值后在下次检查恢复独立计时。持续高连接数时仍回收真正空闲的缓冲，通常在一到两个空闲周期内完成，未收齐的记录和待写数据除外。
 

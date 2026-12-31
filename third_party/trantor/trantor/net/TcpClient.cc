@@ -165,26 +165,25 @@ void TcpClient::newConnection(int sockfd)
     {
         conn = make_segmented_shared<TcpConnectionImpl>(loop_, sockfd, peerAddr);
     }
-    conn->setConnectionCallback(connectionCallback_);
-    conn->setRecvMsgCallback(messageCallback_);
-    conn->setWriteCompleteCallback(writeCompleteCallback_);
-
     std::weak_ptr<TcpClient> weakSelf(shared_from_this());
-    auto closeCb = std::function<void(const TcpConnectionPtr &)>(
-        [weakSelf](const TcpConnectionPtr &c) {
-            if (auto self = weakSelf.lock())
-            {
-                self->removeConnection(c);
-            }
-            // Else the TcpClient instance has already been destroyed
-            else
-            {
-                LOG_TRACE << "TcpClient::removeConnection was skipped because "
-                             "TcpClient instanced already freed";
-                c->getLoop()->queueInLoop([c] { c->connectDestroyed(); });
-            }
-        });
-    conn->setCloseCallback(std::move(closeCb));
+    auto callbacks = make_segmented_shared<TcpCallbacks>();
+    callbacks->connection = connectionCallback_;
+    callbacks->recvMsg = messageCallback_;
+    callbacks->writeComplete = writeCompleteCallback_;
+    callbacks->close = [weakSelf](const TcpConnectionPtr &c) {
+        if (auto self = weakSelf.lock())
+        {
+            self->removeConnection(c);
+        }
+        // Else the TcpClient instance has already been destroyed
+        else
+        {
+            LOG_TRACE << "TcpClient::removeConnection was skipped because "
+                         "TcpClient instanced already freed";
+            c->getLoop()->queueInLoop([c] { c->connectDestroyed(); });
+        }
+    };
+    conn->setCallbacks(std::move(callbacks));
     {
         SmartLock::Guard lock(mutex_);
         connection_ = conn;

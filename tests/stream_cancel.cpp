@@ -1,4 +1,5 @@
 #include "CancellableStream.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <atomic>
 #include <barrier>
@@ -72,7 +73,7 @@ void testConcurrentRegistration() {
     std::thread first(disconnect), second(disconnect);
     for (int i = 0; i < rounds; ++i) {
         auto& trial = trials[i];
-        auto callback = [&trial, token = std::make_shared<int>(1)] {
+        auto callback = [&trial, token = make_segmented_shared<int>(1)] {
             trial.calls.fetch_add(trial.stream.cancelled() ? *token : 10);
         };
         sync.arrive_and_wait();

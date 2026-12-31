@@ -29,7 +29,7 @@ struct QuicResources {
                 protocolPoolBytes.load(), protocolPoolPeakBytes.load()};
     }
 
-    bool addIp(const std::string& ip, size_t cap) {
+    bool addIp(std::string_view ip, size_t cap) {
         if (!cap) return true;
         auto it = byIp.find(ip);
         if (it != byIp.end()) {
@@ -43,11 +43,11 @@ struct QuicResources {
         byIp.try_emplace(PooledString(ip, BlockMemPool::global()), size_t{1});
         return true;
     }
-    void dropIp(const std::string& ip) {
+    void dropIp(std::string_view ip) {
         auto it = byIp.find(ip);
         if (it != byIp.end() && !--it->second) byIp.erase(it);
     }
-    bool admit(const ServerConfig& cfg, const std::string& ip) {
+    bool admit(const ServerConfig& cfg, std::string_view ip) {
         if (active >= cfg.maxQuicConnections) {
             ++connectionRejects;
             return false;
@@ -62,18 +62,19 @@ struct QuicResources {
         ++accepted;
         return true;
     }
-    bool migrate(const ServerConfig& cfg, std::string& from, std::string to) {
-        if (from == to) return true;
-        if (!addIp(to, cfg.maxQuicConnectionsPerIp)) return false;
-        dropIp(from);
-        from = std::move(to);
+    bool migrate(const ServerConfig& cfg, PooledString& from, std::string_view to) {
+        if (from.view() == to) return true;
+        PooledString next(to, BlockMemPool::global());
+        if (!addIp(next.view(), cfg.maxQuicConnectionsPerIp)) return false;
+        dropIp(from.view());
+        from = std::move(next);
         return true;
     }
     void established() {
         --pending;
         ++completed;
     }
-    void retire(const std::string& ip, bool handshaking) {
+    void retire(std::string_view ip, bool handshaking) {
         if (handshaking) --pending;
         --active;
         dropIp(ip);

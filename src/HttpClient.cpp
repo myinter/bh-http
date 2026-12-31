@@ -4,6 +4,7 @@
 #include "bh_http/HttpClient.hpp"
 #include "SimdScan.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #ifdef BH_HTTP_ENABLE_H2
@@ -22,8 +23,6 @@
 #include <deque>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <vector>
 #include <algorithm>
 
 namespace bh_http {
@@ -32,9 +31,9 @@ namespace {
 
 struct ParsedUrl {
     bool https = false;
-    std::string host;
+    PooledString host{BlockMemPool::global()};
     std::uint16_t port = 80;
-    std::string target = "/";
+    PooledString target{"/", BlockMemPool::global()};
 };
 
 bool parseUrl(std::string_view url, ParsedUrl& out) {
@@ -52,12 +51,12 @@ bool parseUrl(std::string_view url, ParsedUrl& out) {
 
     const std::size_t slash = url.find('/');
     const std::string_view authority = (slash == std::string_view::npos) ? url : url.substr(0, slash);
-    out.target = (slash == std::string_view::npos) ? "/" : std::string(url.substr(slash));
+    out.target = (slash == std::string_view::npos) ? std::string_view("/") : url.substr(slash);
     if (authority.empty()) return false;
 
     const std::size_t colon = authority.rfind(':');
     if (colon != std::string_view::npos && authority.find(']') == std::string_view::npos) {
-        out.host = std::string(authority.substr(0, colon));
+        out.host = authority.substr(0, colon);
         const auto portStr = authority.substr(colon + 1);
         std::uint16_t port = 0;
         const auto res = std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
@@ -66,9 +65,18 @@ bool parseUrl(std::string_view url, ParsedUrl& out) {
         }
         out.port = port;
     } else {
-        out.host = std::string(authority);
+        out.host = authority;
     }
     return !out.host.empty();
+}
+
+PooledString connectionKey(const ParsedUrl& url) {
+    PooledString key{BlockMemPool::threadLocal()};
+    key.append(url.https ? "https://" : "http://");
+    key.append(url.host.view());
+    key.push_back(':');
+    key.appendNumber(url.port);
+    return key;
 }
 
 std::string_view methodName(Method m) noexcept {
@@ -350,7 +358,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     // immediately with Overloaded when the host is at its configured limit.
     struct Slot {
         std::weak_ptr<Impl> owner;
-        std::string key;
+        PooledString key{BlockMemPool::global()};
         ~Slot() {
             if (auto p = owner.lock()) {
                 std::lock_guard lock(p->slotsMu);
@@ -360,15 +368,19 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         }
     };
     std::mutex slotsMu;
-    std::unordered_map<std::string, std::size_t> slots;
-    std::vector<std::weak_ptr<PooledConn>> connections;
-    std::shared_ptr<Slot> reserveSlot(const std::string& key) {
+    PooledHashMap<PooledString, std::size_t, PooledStringHash, PooledStringEqual> slots{BlockMemPool::global()};
+    PooledVector<std::weak_ptr<PooledConn>> connections{BlockMemPool::global()};
+    std::shared_ptr<Slot> reserveSlot(std::string_view key) {
         auto slot = make_segmented_shared<Slot>();
         slot->key = key;
         std::lock_guard lock(slotsMu);
-        auto& count = slots[key];
+        auto it = slots.find(key);
+        if (it == slots.end()) {
+            it = slots.try_emplace(PooledString(key, BlockMemPool::global()), 0).first;
+        }
+        auto& count = it->second;
         if (count >= config.maxConnectionsPerHost) {
-            if (!count) slots.erase(key);
+            if (!count) slots.erase(it);
             return {};
         }
         ++count;
@@ -378,7 +390,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     struct PooledConn {
         std::shared_ptr<Slot> slot;
         trantor::EventLoop* loop = nullptr;
-        std::string key;
+        PooledString key{BlockMemPool::global()};
         std::shared_ptr<trantor::TcpClient> client;
         trantor::TcpConnectionPtr conn;
         ResponseParser parser;
@@ -411,7 +423,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     std::mutex poolMu;
     PooledHashMap<PooledString, PooledDeque<std::shared_ptr<PooledConn>>, PooledStringHash, PooledStringEqual> idlePools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
-    PooledHashMap<std::string, std::shared_ptr<PooledConn>, PooledStringHash, PooledStringEqual> h2Sessions{BlockMemPool::global()};
+    PooledHashMap<PooledString, std::shared_ptr<PooledConn>, PooledStringHash, PooledStringEqual> h2Sessions{BlockMemPool::global()};
 #endif
 #ifdef BH_HTTP_ENABLE_H3
     detail::Http3ClientPool h3Pool;
@@ -441,7 +453,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         return state;
     }
 
-    std::shared_ptr<PooledConn> findActiveH2(const std::string& key) {
+    std::shared_ptr<PooledConn> findActiveH2(std::string_view key) {
         std::lock_guard<std::mutex> lock(poolMu);
         auto it = h2Sessions.find(key);
         if (it != h2Sessions.end() && it->second) {
@@ -452,10 +464,10 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
 
     static void submitH2StreamOnLoop(const std::shared_ptr<PooledConn>& pc,
                                      const ParsedUrl& url,
-                                     const std::string& reqMethod,
-                                     const std::string& reqContentType,
-                                     const std::string& reqAuth,
-                                     const std::string& reqAccept,
+                                     std::string_view reqMethod,
+                                     std::string_view reqContentType,
+                                     std::string_view reqAuth,
+                                     std::string_view reqAccept,
                                      Request::SharedBody reqBodyCopy,
                                      std::chrono::milliseconds effectiveTimeout,
                                      std::shared_ptr<bh_net::ClientOpState<Response>> state) {
@@ -469,15 +481,15 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                               const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(v.data())),
                               n.size(), v.size(), NGHTTP2_NV_FLAG_NONE};
         };
-        std::array<nghttp2_nv, 7> nva{};
-        std::size_t nvCount = 0;
-        nva[nvCount++] = makeNv(":method", reqMethod);
-        nva[nvCount++] = makeNv(":scheme", url.https ? "https" : "http");
-        nva[nvCount++] = makeNv(":authority", authority.view());
-        nva[nvCount++] = makeNv(":path", url.target);
-        if (!reqContentType.empty()) nva[nvCount++] = makeNv("content-type", reqContentType);
-        if (!reqAuth.empty()) nva[nvCount++] = makeNv("authorization", reqAuth);
-        if (!reqAccept.empty()) nva[nvCount++] = makeNv("accept", reqAccept);
+        PooledVector<nghttp2_nv> nva{BlockMemPool::threadLocal()};
+        nva.reserve(7);
+        nva.push_back(makeNv(":method", reqMethod));
+        nva.push_back(makeNv(":scheme", url.https ? "https" : "http"));
+        nva.push_back(makeNv(":authority", authority.view()));
+        nva.push_back(makeNv(":path", url.target));
+        if (!reqContentType.empty()) nva.push_back(makeNv("content-type", reqContentType));
+        if (!reqAuth.empty()) nva.push_back(makeNv("authorization", reqAuth));
+        if (!reqAccept.empty()) nva.push_back(makeNv("accept", reqAccept));
 
         nghttp2_data_provider prd{};
         nghttp2_data_provider* prdPtr = nullptr;
@@ -502,7 +514,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             };
             prdPtr = &prd;
         }
-        const int32_t sid = nghttp2_submit_request(pc->h2, nullptr, nva.data(), nvCount, prdPtr, nullptr);
+        const int32_t sid = nghttp2_submit_request(pc->h2, nullptr, nva.data(), nva.size(), prdPtr, nullptr);
         if (sid > 0) {
             auto& stream = pc->h2Streams[sid];
             stream.state = state;
@@ -529,7 +541,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     }
 #endif
 
-    std::shared_ptr<PooledConn> borrowIdle(const std::string& key) {
+    std::shared_ptr<PooledConn> borrowIdle(std::string_view key) {
         std::lock_guard<std::mutex> lock(poolMu);
         auto it = idlePools.find(key);
         if (it == idlePools.end()) return nullptr;
@@ -551,7 +563,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         std::lock_guard<std::mutex> lock(poolMu);
         auto it = idlePools.find(pc->key);
         if (it == idlePools.end()) {
-            it = idlePools.try_emplace(PooledString(pc->key, BlockMemPool::global()), PooledDeque<std::shared_ptr<PooledConn>>{}).first;
+            it = idlePools.try_emplace(PooledString(pc->key.view(), BlockMemPool::global()), PooledDeque<std::shared_ptr<PooledConn>>{}).first;
         }
         auto& q = it->second;
         if (q.size() < config.maxConnectionsPerHost) {
@@ -569,8 +581,6 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
             return;
         }
-        const std::string key =
-            (url.https ? "https://" : "http://") + url.host + ":" + std::to_string(url.port);
         if (!url.https && config.version == HttpVersion::Http3) {
             state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::InvalidArgument));
             return;
@@ -586,9 +596,9 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             if (allowFallback) {
                 auto self = shared_from_this();
                 fallback = [self, url, method = req.method(),
-                            reqContentType = std::string(req.header("content-type")),
-                            reqAuth = std::string(req.header("authorization")),
-                            reqAccept = std::string(req.header("accept")),
+                            reqContentType = PooledString(req.header("content-type"), BlockMemPool::global()),
+                            reqAuth = PooledString(req.header("authorization"), BlockMemPool::global()),
+                            reqAccept = PooledString(req.header("accept"), BlockMemPool::global()),
                             reqBody = req.shareBody(),
                             effectiveTimeout, state]() mutable {
                     if (self->closed.load()) {
@@ -604,9 +614,9 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 };
             }
             h3Pool.execute(
-                pickLoop(), url.host, url.port, std::string(methodName(req.method())),
-                url.target, std::string(req.header("content-type")),
-                std::string(req.header("authorization")), std::string(req.header("accept")),
+                pickLoop(), url.host.view(), url.port, methodName(req.method()),
+                url.target.view(), req.header("content-type"),
+                req.header("authorization"), req.header("accept"),
                 req.shareBody(), config.verifyTls,
                 config.maxResponseBodyBytes, config.connectTimeout, effectiveTimeout, std::move(state), std::move(fallback));
             return;
@@ -624,12 +634,11 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                            Request req,
                            std::chrono::milliseconds effectiveTimeout,
                            std::shared_ptr<bh_net::ClientOpState<Response>> state) {
-        const std::string key =
-            (url.https ? "https://" : "http://") + url.host + ":" + std::to_string(url.port);
-        const std::string reqMethod(methodName(req.method()));
-        const std::string reqContentType(req.header("content-type"));
-        const std::string reqAuth(req.header("authorization"));
-        const std::string reqAccept(req.header("accept"));
+        const auto key = connectionKey(url);
+        const auto reqMethod = methodName(req.method());
+        const PooledString reqContentType(req.header("content-type"), BlockMemPool::global());
+        const PooledString reqAuth(req.header("authorization"), BlockMemPool::global());
+        const PooledString reqAccept(req.header("accept"), BlockMemPool::global());
         auto reqBodyCopy = req.shareBody();
         const bool isHead = (req.method() == Method::Head);
 
@@ -683,7 +692,8 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
         auto self = shared_from_this();
-        loop->runInLoop([self, loop, url = std::move(url), key, wire = std::move(wire), isHead,
+        loop->runInLoop([self, loop, url = std::move(url),
+                         key = PooledString(key.view(), BlockMemPool::global()), wire = std::move(wire), isHead,
                          effectiveTimeout, state, reqMethod, reqContentType, reqAuth, reqAccept,
                          reqBodyCopy = std::move(reqBodyCopy), slot = std::move(slot)]() mutable {
             auto pc = make_segmented_shared<PooledConn>();
@@ -698,7 +708,8 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 cancelled = self->closed.load();
                 if (!cancelled) {
                     auto& list = self->connections;
-                    std::erase_if(list, [](const auto& weak) { return weak.expired(); });
+                    auto end = std::remove_if(list.begin(), list.end(), [](const auto& weak) { return weak.expired(); });
+                    while (list.end() != end) list.pop_back();
                     list.emplace_back(pc);
                 }
             }
@@ -712,11 +723,12 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             pc->activeState = state;
             pc->parser.reset(isHead, self->config.maxResponseBodyBytes);
 
-            trantor::InetAddress addr(url.host, url.port);
+            const std::string host(url.host.view());
+            trantor::InetAddress addr(host, url.port);
             pc->client = make_segmented_shared<trantor::TcpClient>(loop, addr, "bh_http_client");
             if (url.https) {
                 auto tls = trantor::TLSPolicy::defaultClientPolicy();
-                tls->setHostname(url.host);
+                tls->setHostname(host);
                 tls->setValidate(self->config.verifyTls);
 #ifdef BH_HTTP_ENABLE_H2
                 if (self->config.enableHttp2 && self->config.version != HttpVersion::Http1) {
@@ -1000,7 +1012,7 @@ void HttpClient::close() {
     impl_->h3Pool.close();
 #endif
     // Include active and connecting H1 requests, not only idle connections.
-    std::vector<std::shared_ptr<Impl::PooledConn>> connections;
+    PooledVector<std::shared_ptr<Impl::PooledConn>> connections{BlockMemPool::threadLocal()};
     {
         std::lock_guard lock(impl_->slotsMu);
         for (auto& weak : impl_->connections)
@@ -1018,7 +1030,7 @@ void HttpClient::close() {
         pc->loop->queueInLoop([pc] {
             auto active = std::exchange(pc->activeState, nullptr);
 #ifdef BH_HTTP_ENABLE_H2
-            std::vector<std::shared_ptr<bh_net::ClientOpState<Response>>> streams;
+            PooledVector<std::shared_ptr<bh_net::ClientOpState<Response>>> streams{BlockMemPool::threadLocal()};
             while (!pc->h2Streams.empty()) {
                 const auto sid = pc->h2Streams.begin()->first;
                 streams.push_back(Impl::discardH2(pc.get(), sid));

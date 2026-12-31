@@ -1,6 +1,7 @@
 #pragma once
 
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <array>
 #include <atomic>
@@ -111,7 +112,7 @@ public:
         for (auto& [owner, handle] : bindings) {
             if (owner == this) return *handle.slot;
         }
-        auto slot = std::make_shared<TlsMetricsSlot>();
+        auto slot = make_segmented_shared<TlsMetricsSlot>();
         {
             SmartLock::Guard lock(mu_);
             slots_.push_back(slot);

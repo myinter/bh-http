@@ -1,4 +1,5 @@
 #pragma once
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include "HttpTypes.hpp"
 #include "bh_net/TlsCapabilities.hpp"
@@ -270,7 +271,7 @@ namespace bh_http
         ServerConfig config_;
         Router router_;
         bh_net::ConnectionHub hub_;
-        std::unique_ptr<Impl> impl_;
+        SegmentedUniquePtr<Impl> impl_;
     };
 
 } // namespace bh_http

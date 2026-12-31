@@ -1,5 +1,7 @@
 #pragma once
 
+#include <BHCppHPToolKit/HPContainer/PooledArray.hpp>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +24,7 @@ public:
     explicit SpscRing(std::size_t requestedCapacity = 2048)
         : capacity_(normalizeCapacity(requestedCapacity)),
           mask_(capacity_ - 1),
-          slots_(std::make_unique<T[]>(capacity_)) {}
+          slots_(BlockMemPool::global(), capacity_) {}
 
     SpscRing(const SpscRing&) = delete;
     SpscRing& operator=(const SpscRing&) = delete;
@@ -80,7 +82,7 @@ private:
 
     const std::size_t capacity_;
     const std::size_t mask_;
-    std::unique_ptr<T[]> slots_;
+    PooledArray<T> slots_;
 
     alignas(64) std::atomic<std::size_t> tail_{0};
     std::size_t headCache_ = 0;

@@ -1,5 +1,6 @@
 #include "bh_http/WebSocket.hpp"
 #include "SimdScan.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -154,7 +155,7 @@ namespace bh_http
     {
         const std::size_t combinedLen = clientKey.size() + kWsMagicGuid.size();
         std::array<char, 128> stackBuf{};
-        std::string heapBuf;
+        PooledString heapBuf{BlockMemPool::threadLocal()};
         const char *combined = stackBuf.data();
         if (combinedLen <= stackBuf.size())
         {

@@ -13,6 +13,8 @@
  */
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/exports.h>
@@ -83,7 +85,10 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
         assert(!started_);
         loopPoolPtr_ = make_segmented_shared<EventLoopThreadPool>(num);
         loopPoolPtr_->start();
-        ioLoops_ = loopPoolPtr_->getLoops();
+        auto loops = loopPoolPtr_->getLoops();
+        ioLoops_.clear();
+        ioLoops_.reserve(loops.size());
+        for (auto *loop : loops) ioLoops_.push_back(loop);
         numIoLoops_ = ioLoops_.size();
     }
 
@@ -100,7 +105,10 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
         assert(!started_);
         loopPoolPtr_ = pool;
         loopPoolPtr_->start();  // TODO: should not start by TcpServer
-        ioLoops_ = loopPoolPtr_->getLoops();
+        auto loops = loopPoolPtr_->getLoops();
+        ioLoops_.clear();
+        ioLoops_.reserve(loops.size());
+        for (auto *loop : loops) ioLoops_.push_back(loop);
         numIoLoops_ = ioLoops_.size();
     }
 
@@ -116,7 +124,9 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     {
         assert(!ioLoops.empty());
         assert(!started_);
-        ioLoops_ = ioLoops;
+        ioLoops_.clear();
+        ioLoops_.reserve(ioLoops.size());
+        for (auto *loop : ioLoops) ioLoops_.push_back(loop);
         numIoLoops_ = ioLoops_.size();
         loopPoolPtr_.reset();
     }
@@ -235,7 +245,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
      */
     std::vector<EventLoop *> getIoLoops() const
     {
-        return ioLoops_;
+        return {ioLoops_.begin(), ioLoops_.end()};
     }
 
     /**
@@ -298,7 +308,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     std::unique_ptr<Acceptor> acceptorPtr_;
     std::string serverName_;
     PooledHashMap<TcpConnectionPtr, uint8_t> connSet_{BlockMemPool::global()};
-
+    std::shared_ptr<TcpCallbacks> connectionCallbacks_;
     RecvMessageCallback recvMessageCallback_;
     ConnectionCallback connectionCallback_;
     WriteCompleteCallback writeCompleteCallback_;
@@ -313,7 +323,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     // If one of `setIoLoopNum()`, `setIoLoopThreadPool()` and `setIoLoops()` is
     // called, `ioLoops_` will hold the loops passed in.
     // Otherwise, it should contain only one element, which is `loop_`.
-    std::vector<EventLoop *> ioLoops_;
+    PooledVector<EventLoop *> ioLoops_{BlockMemPool::global()};
     size_t nextLoopIdx_{0};
     size_t numIoLoops_{0};
 

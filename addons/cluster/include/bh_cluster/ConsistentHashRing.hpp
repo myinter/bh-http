@@ -2,6 +2,8 @@
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 
 #include <algorithm>
@@ -77,7 +79,7 @@ public:
             snap->begin(), snap->end(), h,
             [](const VNode& v, std::uint64_t target) { return v.hash < target; });
         if (it == snap->end()) it = snap->begin();
-        return it->nodeId;
+        return std::string(it->nodeId.view());
     }
 
     std::vector<std::string> locateN(std::string_view key, std::size_t count) const {
@@ -97,8 +99,9 @@ public:
         result.reserve(count);
         for (std::size_t i = 0; i < n && result.size() < count; ++i) {
             const auto& candidate = (*snap)[(startIdx + i) % n].nodeId;
-            if (std::find(result.begin(), result.end(), candidate) == result.end()) {
-                result.push_back(candidate);
+            if (std::none_of(result.begin(), result.end(),
+                    [&](const auto& id) { return std::string_view(id) == candidate.view(); })) {
+                result.emplace_back(candidate.view());
             }
         }
         return result;
@@ -107,11 +110,11 @@ public:
 private:
     struct VNode {
         std::uint64_t hash = 0;
-        std::string nodeId;
+        PooledString nodeId{BlockMemPool::global()};
     };
 
     void rebuildLocked() {
-        auto next = std::make_shared<std::vector<VNode>>();
+        auto next = make_segmented_shared<PooledVector<VNode>>(BlockMemPool::global());
         std::size_t total = 0;
         for (const auto& [_, w] : nodes_) total += static_cast<std::size_t>(defaultVnodes_) * w;
         next->reserve(total);
@@ -119,16 +122,17 @@ private:
             const std::uint32_t vnodes = defaultVnodes_ * w;
             const std::string_view idView = id.view();
             for (std::uint32_t i = 0; i < vnodes; ++i) {
-                std::string label;
+                PooledString label{BlockMemPool::threadLocal()};
                 label.reserve(idView.size() + 16);
-                label.append(idView).push_back('#');
-                label.append(std::to_string(i));
-                next->push_back(VNode{stableHash64(label), std::string(idView)});
+                label.append(idView);
+                label.push_back('#');
+                label.appendNumber(i);
+                next->push_back(VNode{stableHash64(label.view()), PooledString(idView, BlockMemPool::global())});
             }
         }
         std::sort(next->begin(), next->end(),
                   [](const VNode& a, const VNode& b) { return a.hash < b.hash; });
-        std::atomic_store_explicit(&snapshot_, std::shared_ptr<const std::vector<VNode>>(std::move(next)),
+        std::atomic_store_explicit(&snapshot_, std::shared_ptr<const PooledVector<VNode>>(std::move(next)),
                                    std::memory_order_release);
     }
 
@@ -136,7 +140,7 @@ private:
     mutable SmartLock writeMu_;
     PooledHashMap<PooledString, std::uint32_t, std::hash<std::string_view>> nodes_{
         BlockMemPool::global()};
-    std::shared_ptr<const std::vector<VNode>> snapshot_;
+    std::shared_ptr<const PooledVector<VNode>> snapshot_;
 };
 
 }  // namespace bh_cluster

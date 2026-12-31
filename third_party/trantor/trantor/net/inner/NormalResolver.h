@@ -6,6 +6,7 @@
 // Author: Tao An
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <trantor/utils/SmartSync.h>
 #include <trantor/net/Resolver.h>
 #include <trantor/utils/NonCopyable.h>
@@ -27,7 +28,7 @@ class NormalResolver : public Resolver,
     virtual void resolve(const std::string& hostname,
                          const ResolverResultsCallback& callback) override;
     explicit NormalResolver(size_t timeout)
-        : timeout_(timeout), resolveBuffer_(kResolveBufferLength)
+        : timeout_(timeout), resolveBuffer_(BlockMemPool::global(), kResolveBufferLength)
     {
     }
     virtual ~NormalResolver()
@@ -63,6 +64,6 @@ class NormalResolver : public Resolver,
         return queue;
     }
     const size_t timeout_;
-    std::vector<char> resolveBuffer_;
+    PooledVector<char> resolveBuffer_;
 };
 }  // namespace trantor

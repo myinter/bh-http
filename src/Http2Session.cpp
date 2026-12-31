@@ -1,4 +1,5 @@
 #include "ProtocolMemory.hpp"
+#include "PeerAddress.hpp"
 #include "Http2Session.hpp"
 #include "Exchange.hpp"
 #include "FileRead.hpp"
@@ -72,8 +73,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     Session(const trantor::TcpConnectionPtr& conn, const ServerConfig& cfg, DispatchRequest fn, bh_net::BlockingPool& pool)
         : connection(conn), maxBody(cfg.maxBodyBytes), maxFileChunk(std::min(cfg.fileChunkBytes, cfg.maxQueuedResponseBytes) > 1 ? std::bit_floor(std::min(cfg.fileChunkBytes, cfg.maxQueuedResponseBytes)) : 0), forceHeaderMap(cfg.forceHeaderMap), fileReadNoCache(cfg.fileReadNoCache),
           allowedOrigin(cfg.allowedOrigin, BlockMemPool::global()),
-          altSvc(detail::altSvc(cfg), BlockMemPool::global()),
-          remoteIp(conn ? conn->peerAddr().toIp() : std::string{}, BlockMemPool::global()),
+          altSvc(detail::altSvc(cfg)),
+          remoteIp(conn ? detail::peerIp(conn->peerAddr(), BlockMemPool::global()) : PooledString{BlockMemPool::global()}),
           dispatch(std::move(fn)), blocking(pool), available(cfg.maxQueuedResponseBytes),
           inputAvailable(std::max(cfg.maxBodyBytes, cfg.maxQueuedResponseBytes)) {}
 

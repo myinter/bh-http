@@ -22,6 +22,7 @@
 #include <trantor/net/Certificate.h>
 #include <trantor/net/TLSPolicy.h>
 #include <trantor/net/AsyncStream.h>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <memory>
 #include <functional>
 #include <string>
@@ -35,6 +36,16 @@ class TimingWheel;
 struct SSLContext;
 using SSLContextPtr = std::shared_ptr<SSLContext>;
 
+// 同一 TcpServer/TcpClient 创建的连接共享一份回调集合，避免每条连接内嵌
+// 4 个 std::function（128B）。单独 set*Callback 时按需复制（COW）。
+struct TcpCallbacks
+{
+    RecvMessageCallback recvMsg;
+    ConnectionCallback connection;
+    CloseCallback close;
+    WriteCompleteCallback writeComplete;
+};
+
 /**
  * @brief This class represents a TCP connection.
  *
@@ -47,7 +58,11 @@ class TRANTOR_EXPORT TcpConnection
     friend class TcpClient;
 
     TcpConnection() = default;
-    virtual ~TcpConnection(){};
+    virtual ~TcpConnection()
+    {
+        reset_segmented_raw_local(rareCallbacks_);
+        reset_segmented_raw_local(tlsPolicy_);
+    };
 
     /**
      * @brief Send some data to the peer.
@@ -357,52 +372,59 @@ class TRANTOR_EXPORT TcpConnection
 
     void setValidationPolicy(TLSPolicy &&policy)
     {
-        tlsPolicy_ = std::move(policy);
+        auto *fresh = make_segmented_raw_local<TLSPolicy>(std::move(policy));
+        reset_segmented_raw_local(tlsPolicy_);
+        tlsPolicy_ = fresh;
+    }
+
+    void setCallbacks(std::shared_ptr<TcpCallbacks> callbacks)
+    {
+        callbacks_ = std::move(callbacks);
     }
 
     void setRecvMsgCallback(const RecvMessageCallback &cb)
     {
-        recvMsgCallback_ = cb;
+        ensureMutableCallbacks().recvMsg = cb;
     }
     void setRecvMsgCallback(RecvMessageCallback &&cb)
     {
-        recvMsgCallback_ = std::move(cb);
+        ensureMutableCallbacks().recvMsg = std::move(cb);
     }
     void setConnectionCallback(const ConnectionCallback &cb)
     {
-        connectionCallback_ = cb;
+        ensureMutableCallbacks().connection = cb;
     }
     void setConnectionCallback(ConnectionCallback &&cb)
     {
-        connectionCallback_ = std::move(cb);
+        ensureMutableCallbacks().connection = std::move(cb);
     }
     void setWriteCompleteCallback(const WriteCompleteCallback &cb)
     {
-        writeCompleteCallback_ = cb;
+        ensureMutableCallbacks().writeComplete = cb;
     }
     void setWriteCompleteCallback(WriteCompleteCallback &&cb)
     {
-        writeCompleteCallback_ = std::move(cb);
+        ensureMutableCallbacks().writeComplete = std::move(cb);
     }
     void setCloseCallback(const CloseCallback &cb)
     {
-        closeCallback_ = cb;
+        ensureMutableCallbacks().close = cb;
     }
     void setCloseCallback(CloseCallback &&cb)
     {
-        closeCallback_ = std::move(cb);
+        ensureMutableCallbacks().close = std::move(cb);
     }
     CloseCallback getCloseCallback() const
     {
-        return closeCallback_;
+        return callbacks_ ? callbacks_->close : CloseCallback{};
     }
     void setSSLErrorCallback(const SSLErrorCallback &cb)
     {
-        sslErrorCallback_ = cb;
+        ensureRareCallbacks().sslErrorCallback = cb;
     }
     void setSSLErrorCallback(SSLErrorCallback &&cb)
     {
-        sslErrorCallback_ = std::move(cb);
+        ensureRareCallbacks().sslErrorCallback = std::move(cb);
     }
 
     // TODO: These should be internal APIs
@@ -415,14 +437,98 @@ class TRANTOR_EXPORT TcpConnection
     virtual void forwardToTLSBuffer(MsgBuffer *buffer) = 0;
 
   protected:
-    // callbacks
-    RecvMessageCallback recvMsgCallback_;
-    ConnectionCallback connectionCallback_;
-    CloseCallback closeCallback_;
-    WriteCompleteCallback writeCompleteCallback_;
-    HighWaterMarkCallback highWaterMarkCallback_;
-    SSLErrorCallback sslErrorCallback_;
-    TLSPolicy tlsPolicy_;
+    // 低频回调（高水位与 TLS 错误）独立延迟分配，普通 HTTP 连接不承担存储成本。
+    struct RareCallbacks
+    {
+        HighWaterMarkCallback highWaterMarkCallback;
+        SSLErrorCallback sslErrorCallback;
+    };
+
+    RareCallbacks &ensureRareCallbacks()
+    {
+        if (!rareCallbacks_)
+            rareCallbacks_ = make_segmented_raw_local<RareCallbacks>();
+        return *rareCallbacks_;
+    }
+    TcpCallbacks &ensureMutableCallbacks()
+    {
+        if (!callbacks_)
+        {
+            callbacks_ = make_segmented_shared<TcpCallbacks>();
+        }
+        else if (callbacks_.use_count() > 1)
+        {
+            // 与其它连接共享服务器级回调集合时，单独修改需先复制，避免串改。
+            callbacks_ = make_segmented_shared<TcpCallbacks>(*callbacks_);
+        }
+        return *callbacks_;
+    }
+    bool hasRecvMsgCallback() const noexcept
+    {
+        return callbacks_ && static_cast<bool>(callbacks_->recvMsg);
+    }
+    void invokeRecvMsgCallback(const TcpConnectionPtr &conn, MsgBuffer *buf) const
+    {
+        if (callbacks_ && callbacks_->recvMsg)
+            callbacks_->recvMsg(conn, buf);
+    }
+    bool hasConnectionCallback() const noexcept
+    {
+        return callbacks_ && static_cast<bool>(callbacks_->connection);
+    }
+    void invokeConnectionCallback(const TcpConnectionPtr &conn) const
+    {
+        if (callbacks_ && callbacks_->connection)
+            callbacks_->connection(conn);
+    }
+    bool hasWriteCompleteCallback() const noexcept
+    {
+        return callbacks_ && static_cast<bool>(callbacks_->writeComplete);
+    }
+    void invokeWriteCompleteCallback(const TcpConnectionPtr &conn) const
+    {
+        if (callbacks_ && callbacks_->writeComplete)
+            callbacks_->writeComplete(conn);
+    }
+    bool hasCloseCallback() const noexcept
+    {
+        return callbacks_ && static_cast<bool>(callbacks_->close);
+    }
+    void invokeCloseCallback(const TcpConnectionPtr &conn) const
+    {
+        if (callbacks_ && callbacks_->close)
+            callbacks_->close(conn);
+    }
+    bool hasHighWaterMarkCallback() const noexcept
+    {
+        return rareCallbacks_ && static_cast<bool>(rareCallbacks_->highWaterMarkCallback);
+    }
+    void storeHighWaterMarkCallback(const HighWaterMarkCallback &cb)
+    {
+        ensureRareCallbacks().highWaterMarkCallback = cb;
+    }
+    void notifyHighWaterMark(const TcpConnectionPtr &conn, size_t bytes) const
+    {
+        if (rareCallbacks_ && rareCallbacks_->highWaterMarkCallback)
+            rareCallbacks_->highWaterMarkCallback(conn, bytes);
+    }
+    void notifySslError(SSLError err) const
+    {
+        if (rareCallbacks_ && rareCallbacks_->sslErrorCallback)
+            rareCallbacks_->sslErrorCallback(err);
+    }
+    // 在连接所属 I/O 线程归还线程本地池对象，确保跨线程析构时也不会误用本地池。
+    void releaseThreadLocalResources() noexcept
+    {
+        reset_segmented_raw_local(rareCallbacks_);
+        reset_segmented_raw_local(tlsPolicy_);
+    }
+
+    // 连接回调共享服务器级回调集合，单连接只占一个 shared_ptr。
+    std::shared_ptr<TcpCallbacks> callbacks_;
+    RareCallbacks *rareCallbacks_ = nullptr;
+    // TLS 校验策略只在客户端需要时存在，使用对象池裸指针分配，析构时归还池。
+    TLSPolicy *tlsPolicy_ = nullptr;
 
   private:
     std::shared_ptr<void> contextPtr_;

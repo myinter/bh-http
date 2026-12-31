@@ -1,4 +1,5 @@
 #pragma once
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include "Channel.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
@@ -151,7 +152,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    SegmentedUniquePtr<Impl> impl_;
 };
 
 }  // namespace bh_net

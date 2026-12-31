@@ -4,6 +4,7 @@
 #include "bh_cluster/NodeRegistry.hpp"
 #include "bh_cluster/RouteStore.hpp"
 #include "bh_cluster/SessionRouter.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include "bh_net/Runtime.hpp"
 #include <trantor/net/EventLoopThread.h>
@@ -365,9 +366,9 @@ void testMultiNodeClusterEndToEnd() {
 
     // --- Part B: Cross-gateway IM push, room broadcast, and duplicate-login kick ---
     // --- 测试 B：跨网关 IM 私聊推送、单次编码房间广播与重复登录自动互踢 ---
-    auto ch1 = std::make_shared<MockChannel>(101);  // user 1001's initial connection on gw-1 | 用户 1001 在 gw-1 的旧连接
-    auto ch2 = std::make_shared<MockChannel>(202);  // another member in room "lobby" on gw-2 | 房间 lobby 在 gw-2 上的其他成员
-    auto ch3 = std::make_shared<MockChannel>(303);  // user 1001's new connection on gw-2     | 用户 1001 在 gw-2 的新连接
+    auto ch1 = make_segmented_shared<MockChannel>(101);  // user 1001's initial connection on gw-1 | 用户 1001 在 gw-1 的旧连接
+    auto ch2 = make_segmented_shared<MockChannel>(202);  // another member in room "lobby" on gw-2 | 房间 lobby 在 gw-2 上的其他成员
+    auto ch3 = make_segmented_shared<MockChannel>(303);  // user 1001's new connection on gw-2     | 用户 1001 在 gw-2 的新连接
     hubGw1.registerChannel(ch1);
     hubGw2.registerChannel(ch2);
     hubGw2.registerChannel(ch3);

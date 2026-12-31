@@ -13,6 +13,8 @@
  */
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
 
 #include <trantor/net/EventLoopThread.h>
 #include <trantor/exports.h>
@@ -87,7 +89,7 @@ class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
     std::vector<EventLoop *> getLoops() const;
 
   private:
-    std::vector<std::shared_ptr<EventLoopThread>> loopThreadVector_;
+    PooledVector<std::shared_ptr<EventLoopThread>> loopThreadVector_{BlockMemPool::global()};
     std::atomic<size_t> loopIndex_{0};
 };
 }  // namespace trantor

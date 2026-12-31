@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <string>
+#include <string_view>
 
 namespace bh_http::detail {
 
@@ -23,13 +23,13 @@ public:
     ~Http3ClientPool();
 
     void execute(trantor::EventLoop* loop,
-                 std::string host,
+                 std::string_view host,
                  std::uint16_t port,
-                 std::string method,
-                 std::string target,
-                 std::string contentType,
-                 std::string authorization,
-                 std::string accept,
+                 std::string_view method,
+                 std::string_view target,
+                 std::string_view contentType,
+                 std::string_view authorization,
+                 std::string_view accept,
                  Request::SharedBody body,
                  bool verifyTls,
                  std::size_t maxResponseBodyBytes,

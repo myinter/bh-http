@@ -3,6 +3,7 @@
 #include "bh_web_ext/RateLimiter.hpp"
 #include "bh_web_ext/SecurityMiddleware.hpp"
 #include "bh_web_ext/StaticFiles.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledArray.hpp>
 
 #include <algorithm>
 #include <array>
@@ -685,16 +686,15 @@ int isalLevelFor(int level) noexcept {
 
 // ISA-L 2/3 级需要外部 level_buf，大小由库内宏给出；按线程复用并按需扩容。
 struct IsalThreadLevelBuf {
-    std::unique_ptr<std::uint8_t[]> buffer;
+    PooledArray<std::uint8_t> buffer;
     std::size_t capacity = 0;
 
     std::uint8_t* ensure(std::size_t need) {
         if (need > capacity) {
-            buffer.reset();
-            buffer = std::make_unique<std::uint8_t[]>(need);
-            capacity = buffer ? need : 0;
+            buffer = PooledArray<std::uint8_t>(BlockMemPool::threadLocal(), need);
+            capacity = need;
         }
-        return buffer.get();
+        return buffer.data();
     }
 };
 

@@ -4,8 +4,10 @@
 #include <trantor/net/TcpConnection.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <trantor/net/EventLoop.h>
 #include <stdexcept>
 
@@ -14,6 +16,28 @@ namespace bh_net {
 namespace {
 
 std::atomic<std::uint64_t> nextTcpChannelId{1};
+
+// 在目标事件循环上同步执行一个空任务并等待其完成，用于确保该循环已经处理完
+// 先前投递的回调（连接关闭、connectDestroyed 等）。若当前线程就是目标循环线程，
+// 无法通过阻塞等待自身队列，直接返回。
+void drainEventLoop(trantor::EventLoop* loop) {
+    if (!loop || loop->isInLoopThread()) return;
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+    } state;
+    loop->queueInLoop([&state] {
+        {
+            std::lock_guard<std::mutex> lock(state.mu);
+            state.done = true;
+        }
+        // 持锁通知，避免等待方返回后提前销毁 state。
+        state.cv.notify_one();
+    });
+    std::unique_lock<std::mutex> lock(state.mu);
+    state.cv.wait(lock, [&state] { return state.done; });
+}
 
 class TcpChannel final : public IMessageChannel {
 public:
@@ -201,6 +225,7 @@ struct TcpEndpoint::Impl {
     // Retain loops across TcpServer::stop(). Close callbacks and queued
     // Worker replies must finish before the event loops can be destroyed.
     std::shared_ptr<trantor::EventLoopThreadPool> ioPool;
+    trantor::EventLoop* acceptLoop = nullptr;
     trantor::TcpServer server;
     bool stopped = false;
     std::shared_ptr<ICodec> codec;
@@ -213,8 +238,9 @@ struct TcpEndpoint::Impl {
          TcpHandlers h,
          std::size_t ioThreads,
          std::size_t initialReadBufferBytes)
-        : server(loop, addr, name, /*reUseAddr=*/true, /*reUsePort=*/true),
-          codec(c ? std::move(c) : std::make_shared<RawStreamCodec>()),
+        : acceptLoop(loop),
+          server(loop, addr, name, /*reUseAddr=*/true, /*reUsePort=*/true),
+          codec(c ? std::move(c) : make_segmented_shared<RawStreamCodec>()),
           handlers(std::move(h)) {
 #ifdef BH_HTTP_ENABLE_JSON
         if (handlers.onJson && dynamic_cast<RawStreamCodec*>(codec.get()))
@@ -261,7 +287,7 @@ TcpEndpoint::TcpEndpoint(trantor::EventLoop* loop,
                          TcpHandlers handlers,
                          std::size_t ioThreads,
                          std::size_t initialReadBufferBytes)
-    : impl_(std::make_unique<Impl>(loop, listenAddr, std::move(name), std::move(codec),
+    : impl_(make_segmented_unique<Impl>(loop, listenAddr, std::move(name), std::move(codec),
                                    std::move(handlers), ioThreads, initialReadBufferBytes)) {}
 
 TcpEndpoint::~TcpEndpoint() { stop(); }
@@ -273,10 +299,19 @@ std::vector<trantor::EventLoop*> TcpEndpoint::ioLoops() const {
 void TcpEndpoint::start() { impl_->server.start(); }
 
 void TcpEndpoint::stop() {
-    if (impl_ && !impl_->stopped) {
-        impl_->stopped = true;
-        impl_->server.stop();
-    }
+    if (!impl_ || impl_->stopped) return;
+    impl_->stopped = true;
+    impl_->server.stop();
+
+    // TcpServer::stop() 只负责把 forceClose 投递到各连接循环，随后立即重置线程池；
+    // 连接关闭后的回调链（forceClose -> handleClose -> connectionClosed ->
+    // handleCloseInLoop -> connectDestroyed）仍可能在队列中执行并引用 TcpServer / 端点对象。
+    // 在释放端点前按顺序排空：连接循环执行 forceClose，接收循环移除连接，连接循环执行
+    // connectDestroyed，确保所有回调都在对象销毁前完成。
+    const auto ioLoops = impl_->server.getIoLoops();
+    for (auto* loop : ioLoops) drainEventLoop(loop);
+    drainEventLoop(impl_->acceptLoop);
+    for (auto* loop : ioLoops) drainEventLoop(loop);
 }
 
 std::uint16_t TcpEndpoint::boundPort() const noexcept {

@@ -38,6 +38,11 @@ Channel::Channel(EventLoop *loop, int fd)
 {
 }
 
+Channel::~Channel()
+{
+    reset_segmented_raw(genericCallbacks_);
+}
+
 void Channel::remove()
 {
     assert(events_ == kNoneEvent);
@@ -70,22 +75,55 @@ void Channel::handleEvent()
 }
 void Channel::handleEventSafely()
 {
-    if (eventCallback_)
+    if (rawOwner_)
     {
-        eventCallback_();
+        if ((revents_ & POLLHUP) && !(revents_ & POLLIN))
+        {
+            if (rawClose_)
+                rawClose_(rawOwner_);
+        }
+        if (revents_ & (POLLNVAL | POLLERR))
+        {
+            if (rawError_)
+                rawError_(rawOwner_);
+        }
+#ifdef __linux__
+        if (revents_ & (POLLIN | POLLPRI | POLLRDHUP))
+#else
+        if (revents_ & (POLLIN | POLLPRI))
+#endif
+        {
+            if (rawRead_)
+                rawRead_(rawOwner_);
+        }
+#ifdef _WIN32
+        if ((revents_ & POLLOUT) && !(revents_ & POLLHUP))
+#else
+        if (revents_ & POLLOUT)
+#endif
+        {
+            if (rawWrite_)
+                rawWrite_(rawOwner_);
+        }
+        return;
+    }
+    if (!genericCallbacks_)
+        return;
+    auto &generic = *genericCallbacks_;
+    if (generic.event)
+    {
+        generic.event();
         return;
     }
     if ((revents_ & POLLHUP) && !(revents_ & POLLIN))
     {
-        // LOG_TRACE<<"handle close";
-        if (closeCallback_)
-            closeCallback_();
+        if (generic.close)
+            generic.close();
     }
     if (revents_ & (POLLNVAL | POLLERR))
     {
-        // LOG_TRACE<<"handle error";
-        if (errorCallback_)
-            errorCallback_();
+        if (generic.error)
+            generic.error();
     }
 #ifdef __linux__
     if (revents_ & (POLLIN | POLLPRI | POLLRDHUP))
@@ -93,9 +131,8 @@ void Channel::handleEventSafely()
     if (revents_ & (POLLIN | POLLPRI))
 #endif
     {
-        // LOG_TRACE<<"handle read";
-        if (readCallback_)
-            readCallback_();
+        if (generic.read)
+            generic.read();
     }
 #ifdef _WIN32
     if ((revents_ & POLLOUT) && !(revents_ & POLLHUP))
@@ -103,9 +140,8 @@ void Channel::handleEventSafely()
     if (revents_ & POLLOUT)
 #endif
     {
-        // LOG_TRACE<<"handle write";
-        if (writeCallback_)
-            writeCallback_();
+        if (generic.write)
+            generic.write();
     }
 }
 

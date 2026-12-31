@@ -1,11 +1,11 @@
 #include "bh_http/Router.hpp"
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledList.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
-#include <deque>
 #include <optional>
 
 namespace bh_http {
@@ -67,27 +67,27 @@ struct Router::Node {
     // string_view keys + stable key storage keep the hash entry compact (16B) and
     // avoid PooledString::data() indirection on every route lookup.
     using StaticMap =
-        PooledHashMap<std::string_view, std::unique_ptr<Node>, PooledStringHash, PooledStringEqual>;
+        PooledHashMap<std::string_view, SegmentedUniquePtr<Node>, PooledStringHash, PooledStringEqual>;
 
     // Flat cache-local list for typical nodes (<= 16 static children); promotes to hash map above that.
-    std::vector<std::pair<std::string, std::unique_ptr<Node>>> staticList;
-    std::unique_ptr<StaticMap> staticMap;
-    // std::deque keeps element addresses stable across push_back, so string_view keys stay valid.
-    std::deque<PooledString> staticKeyStorage;
+    PooledVector<std::pair<PooledString, SegmentedUniquePtr<Node>>> staticList{BlockMemPool::global()};
+    SegmentedUniquePtr<StaticMap> staticMap;
+    // List nodes keep string_view keys stable as new routes are registered.
+    PooledList<PooledString> staticKeyStorage{BlockMemPool::global()};
 
     Node* ensureStaticChild(std::string_view seg) {
         if (!staticMap) {
             for (auto& [k, child] : staticList) {
-                if (k == seg) return child.get();
+                if (k.view() == seg) return child.get();
             }
             if (staticList.size() < kFlatStaticMax) {
-                staticList.emplace_back(std::string(seg), std::make_unique<Node>());
+                staticList.emplace_back(PooledString(seg, BlockMemPool::global()), make_segmented_unique<Node>());
                 return staticList.back().second.get();
             }
-            staticMap = std::make_unique<StaticMap>(BlockMemPool::global());
+            staticMap = make_segmented_unique<StaticMap>(BlockMemPool::global());
             staticMap->reserve(staticList.size() + 1);
             for (auto& [k, child] : staticList) {
-                staticKeyStorage.emplace_back(k, BlockMemPool::global());
+                staticKeyStorage.push_back(k.view(), BlockMemPool::global());
                 staticMap->try_emplace(staticKeyStorage.back().view(), std::move(child));
             }
             staticList.clear();
@@ -95,25 +95,25 @@ struct Router::Node {
         if (auto it = staticMap->find(seg); it != staticMap->end()) {
             return it->second.get();
         }
-        staticKeyStorage.emplace_back(seg, BlockMemPool::global());
-        auto [it, inserted] = staticMap->try_emplace(staticKeyStorage.back().view(), std::make_unique<Node>());
+        staticKeyStorage.push_back(seg, BlockMemPool::global());
+        auto [it, inserted] = staticMap->try_emplace(staticKeyStorage.back().view(), make_segmented_unique<Node>());
         (void)inserted;
         return it->second.get();
     }
 
     // Single param segment ":name"
-    std::string paramName;
-    std::unique_ptr<Node> paramChild;
+    PooledString paramName{BlockMemPool::global()};
+    SegmentedUniquePtr<Node> paramChild;
 
     // Dot-separated dual param segment ":left.:right" (e.g. /media/:hash.:ext)
-    std::string dotLeftName;
-    std::string dotRightName;
-    std::unique_ptr<Node> dotChild;
+    PooledString dotLeftName{BlockMemPool::global()};
+    PooledString dotRightName{BlockMemPool::global()};
+    SegmentedUniquePtr<Node> dotChild;
 
     // Wildcard catch-all "*"
-    std::unique_ptr<Node> wildcardChild;
+    SegmentedUniquePtr<Node> wildcardChild;
 
-    std::vector<RouteEntry> handlers;
+    PooledVector<RouteEntry> handlers{BlockMemPool::global()};
 
     const Node* matchSegments(const PathSegments& segments,
                               std::size_t index,
@@ -129,7 +129,7 @@ struct Router::Node {
         // 1. Exact static segment match (cache-local linear scan, zero hash for small nodes).
         if (!staticMap) {
             for (const auto& [k, child] : staticList) {
-                if (k == seg) {
+                if (k.view() == seg) {
                     if (const Node* hit = child->matchSegments(segments, index + 1, params)) {
                         return hit;
                     }
@@ -147,8 +147,8 @@ struct Router::Node {
             const std::size_t dot = seg.rfind('.');
             if (dot != std::string_view::npos && dot > 0 && dot + 1 < seg.size()) {
                 const std::size_t saved = params.size();
-                params.add(dotLeftName, seg.substr(0, dot));
-                params.add(dotRightName, seg.substr(dot + 1));
+                params.add(dotLeftName.view(), seg.substr(0, dot));
+                params.add(dotRightName.view(), seg.substr(dot + 1));
                 if (const Node* hit = dotChild->matchSegments(segments, index + 1, params)) {
                     return hit;
                 }
@@ -159,7 +159,7 @@ struct Router::Node {
         // 3. Single named param ":name".
         if (paramChild) {
             const std::size_t saved = params.size();
-            params.add(paramName, seg);
+            params.add(paramName.view(), seg);
             if (const Node* hit = paramChild->matchSegments(segments, index + 1, params)) {
                 return hit;
             }
@@ -174,7 +174,7 @@ struct Router::Node {
     }
 };
 
-Router::Router() : root_(std::make_unique<Node>()) {}
+Router::Router() : root_(make_segmented_unique<Node>()) {}
 Router::~Router() = default;
 
 void Router::use(Middleware middleware) {
@@ -193,7 +193,7 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const auto seg = segments[i];
         if (seg == "*") {
-            if (!node->wildcardChild) node->wildcardChild = std::make_unique<Node>();
+            if (!node->wildcardChild) node->wildcardChild = make_segmented_unique<Node>();
             node = node->wildcardChild.get();
             break;
         }
@@ -201,17 +201,17 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
         if (seg.starts_with(':') && dotParam != std::string_view::npos && dotParam > 1 &&
             dotParam + 2 < seg.size()) {
             if (!node->dotChild) {
-                node->dotChild = std::make_unique<Node>();
-                node->dotLeftName = std::string(seg.substr(1, dotParam - 1));
-                node->dotRightName = std::string(seg.substr(dotParam + 2));
+                node->dotChild = make_segmented_unique<Node>();
+                node->dotLeftName.assign(seg.substr(1, dotParam - 1));
+                node->dotRightName.assign(seg.substr(dotParam + 2));
             }
             node = node->dotChild.get();
             continue;
         }
         if (seg.starts_with(':') && seg.size() > 1) {
             if (!node->paramChild) {
-                node->paramChild = std::make_unique<Node>();
-                node->paramName = std::string(seg.substr(1));
+                node->paramChild = make_segmented_unique<Node>();
+                node->paramName.assign(seg.substr(1));
             }
             node = node->paramChild.get();
             continue;
@@ -240,7 +240,7 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const auto seg = segments[i];
         if (seg == "*") {
-            if (!node->wildcardChild) node->wildcardChild = std::make_unique<Node>();
+            if (!node->wildcardChild) node->wildcardChild = make_segmented_unique<Node>();
             node = node->wildcardChild.get();
             break;
         }
@@ -248,17 +248,17 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
         if (seg.starts_with(':') && dotParam != std::string_view::npos && dotParam > 1 &&
             dotParam + 2 < seg.size()) {
             if (!node->dotChild) {
-                node->dotChild = std::make_unique<Node>();
-                node->dotLeftName = std::string(seg.substr(1, dotParam - 1));
-                node->dotRightName = std::string(seg.substr(dotParam + 2));
+                node->dotChild = make_segmented_unique<Node>();
+                node->dotLeftName.assign(seg.substr(1, dotParam - 1));
+                node->dotRightName.assign(seg.substr(dotParam + 2));
             }
             node = node->dotChild.get();
             continue;
         }
         if (seg.starts_with(':') && seg.size() > 1) {
             if (!node->paramChild) {
-                node->paramChild = std::make_unique<Node>();
-                node->paramName = std::string(seg.substr(1));
+                node->paramChild = make_segmented_unique<Node>();
+                node->paramName.assign(seg.substr(1));
             }
             node = node->paramChild.get();
             continue;

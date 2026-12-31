@@ -4,9 +4,10 @@
 #define BH_DISABLE_GLOBAL_QUEUES
 #endif
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledArray.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <BHCppHPToolKit/Memory/PoolThreadContext.hpp>
-#include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiPlatforms/PlatformThread.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 
@@ -217,13 +218,13 @@ namespace bh_net
 
     struct WorkerTieredBucket
     {
-        std::vector<std::size_t> primary, smt;
+        PooledVector<std::size_t> primary{BlockMemPool::global()}, smt{BlockMemPool::global()};
         // Separate cache lines and cursors avoid coupling between busy clusters.
         struct alignas(64) Cursor
         {
             std::atomic<std::size_t> value{0};
         };
-        std::unique_ptr<Cursor> cursor = std::make_unique<Cursor>();
+        SegmentedUniquePtr<Cursor> cursor = make_segmented_unique<Cursor>();
 
         std::size_t shard(std::uint64_t key, std::size_t invalid) const noexcept
         {
@@ -237,7 +238,7 @@ namespace bh_net
 
     struct WorkerDispatchTable
     {
-        std::vector<WorkerTieredBucket> byCluster;
+        PooledVector<WorkerTieredBucket> byCluster{BlockMemPool::global()};
 
         void add(const WorkerLoopTopology &info)
         {
@@ -325,7 +326,7 @@ namespace bh_net
             if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system))
                 throw std::runtime_error("Cannot read process CPU mask");
             const auto &hardware = multi_platforms::getCPUCoreInfos();
-            std::vector<unsigned> ids;
+            PooledVector<unsigned> ids{BlockMemPool::threadLocal()};
             for (const auto &c : hardware)
                 if (c.index < sizeof(mask) * 8 && (mask & (DWORD_PTR{1} << c.index)))
                     ids.push_back(c.index);
@@ -402,18 +403,18 @@ namespace bh_net
         {
             unsigned id, primary;
             bool hasPrimary;
-            std::vector<unsigned> siblings;
+            PooledVector<unsigned> siblings{BlockMemPool::threadLocal()};
         };
         struct Domain
         {
             unsigned id;
-            std::vector<Core> cores;
-            std::vector<unsigned> io, primary, smt;
+            PooledVector<Core> cores{BlockMemPool::threadLocal()};
+            PooledVector<unsigned> io{BlockMemPool::threadLocal()}, primary{BlockMemPool::threadLocal()}, smt{BlockMemPool::threadLocal()};
         };
         TopologyThreadPlan plan;
         if (cpus.empty())
             return plan;
-        std::vector<Domain> domains;
+        PooledVector<Domain> domains{BlockMemPool::threadLocal()};
         for (const auto &c : cpus)
         {
             auto d = std::find_if(domains.begin(), domains.end(),
@@ -423,7 +424,7 @@ namespace bh_net
             {
                 if (maxClusters && domains.size() >= maxClusters)
                     continue;
-                domains.push_back({c.clusterId, {}, {}, {}, {}});
+                domains.push_back({c.clusterId});
                 d = std::prev(domains.end());
             }
             if (c.type == CPUCoreType::Little)
@@ -433,7 +434,7 @@ namespace bh_net
                                    { return v.id == c.physicalCoreId; });
             const bool primary = c.type != CPUCoreType::HyperThread;
             if (it == d->cores.end())
-                d->cores.push_back({c.physicalCoreId, c.index, primary, {}});
+                d->cores.push_back({c.physicalCoreId, c.index, primary});
             else if (primary && !it->hasPrimary)
             {
                 it->siblings.push_back(it->primary);
@@ -475,7 +476,7 @@ namespace bh_net
                 else
                 {
                     d.primary.push_back(c.primary);
-                    d.smt.insert(d.smt.end(), c.siblings.begin(), c.siblings.end());
+                    for (auto sibling : c.siblings) d.smt.push_back(sibling);
                 }
             }
         }
@@ -709,7 +710,7 @@ namespace bh_net
             timerBase_ = std::chrono::steady_clock::now();
             ringCapacity_ = nextRingCapacity(maxPending);
             ringMask_ = ringCapacity_ - 1;
-            ring_ = std::make_unique<RingSlot[]>(ringCapacity_);
+            ring_ = PooledArray<RingSlot>(BlockMemPool::global(), ringCapacity_);
             for (std::size_t i = 0; i < ringCapacity_; ++i)
             {
                 ring_[i].sequence.store(i, std::memory_order_relaxed);
@@ -1244,7 +1245,7 @@ namespace bh_net
         const std::size_t maxPending_;
         std::size_t ringCapacity_ = 0;
         std::size_t ringMask_ = 0;
-        std::unique_ptr<RingSlot[]> ring_;
+        PooledArray<RingSlot> ring_;
         alignas(64) std::atomic<std::size_t> enqueuePos_{0};
         alignas(64) std::atomic<std::size_t> dequeuePos_{0};
         alignas(64) std::atomic<std::size_t> pendingAtomic_{0};
@@ -1362,7 +1363,7 @@ namespace bh_net
             for (unsigned index = 0; index < count; ++index)
             {
                 const unsigned cpu = availableCpus()[(firstCpu + index) % cpus].index;
-                loops_.push_back(std::make_unique<EventLoop>(
+                loops_.push_back(make_segmented_unique<EventLoop>(
                     cpu, maxPending, pinToCpu, selector, index, count, cpus, role, workerCoresPerIo,
                     idleSpinCount, niceValue, schedPolicy, startHook));
                 const auto &loop = *loops_.back();
@@ -1392,7 +1393,7 @@ namespace bh_net
         }
         std::span<const WorkerLoopTopology> workerTopologies() const noexcept
         {
-            return workerTopologies_;
+            return {workerTopologies_.data(), workerTopologies_.size()};
         }
 
         // Dispatch to a deterministic worker shard (e.g. conn->id()) to preserve per-connection FIFO order.
@@ -1507,7 +1508,8 @@ namespace bh_net
             const auto none = loops_.size();
             if (dispatchSelector_)
             {
-                const auto chosen = dispatchSelector_(cluster, pinned_ ? multi_platforms::getCurrentCPUNumaNode() : 0, workerTopologies_);
+                const auto chosen = dispatchSelector_(cluster, pinned_ ? multi_platforms::getCurrentCPUNumaNode() : 0,
+                    {workerTopologies_.data(), workerTopologies_.size()});
                 if (chosen < none && workerTopologies_[chosen].clusterId == cluster &&
                     loops_[chosen]->hasCapacity())
                     return chosen;
@@ -1537,8 +1539,8 @@ namespace bh_net
             return best;
         }
 
-        std::vector<std::unique_ptr<EventLoop>> loops_;
-        std::vector<WorkerLoopTopology> workerTopologies_;
+        PooledVector<SegmentedUniquePtr<EventLoop>> loops_{BlockMemPool::global()};
+        PooledVector<WorkerLoopTopology> workerTopologies_{BlockMemPool::global()};
         WorkerDispatchTable dispatchTable_;
         bool pinned_;
         WorkerDispatchSelector dispatchSelector_;

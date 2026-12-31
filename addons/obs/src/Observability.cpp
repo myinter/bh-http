@@ -1,6 +1,7 @@
 #include "bh_obs/Observability.hpp"
 
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -183,7 +184,7 @@ AsyncLogger::ThreadRing* AsyncLogger::tryGetThreadRing() noexcept {
         for (auto& [ownerId, handle] : bindings) {
             if (ownerId == instanceId_) return handle.ring.get();
         }
-        auto ring = std::make_shared<ThreadRing>(config_.ringCapacity);
+        auto ring = make_segmented_shared<ThreadRing>(config_.ringCapacity);
         {
             SmartLock::Guard lock(ringsMu_);
             rings_.push_back(ring);

@@ -102,7 +102,7 @@ class TcpConnectionImpl : public TcpConnection,
     void setHighWaterMarkCallback(const HighWaterMarkCallback &cb,
                                   size_t markLen) override
     {
-        highWaterMarkCallback_ = cb;
+        storeHighWaterMarkCallback(cb);
         highWaterMarkLen_ = markLen;
     }
 
@@ -216,13 +216,39 @@ class TcpConnectionImpl : public TcpConnection,
                           MsgBuffer::LazyInit{}};
     using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
     WriteQueue writeBufferList_;
+    // TLS 升级/握手期间的暂存状态：普通 HTTP 连接不分配，避免每连接常驻约 100B。
+    struct TlsPendingState
+    {
+        std::function<void(const TcpConnectionPtr &)> upgradeCallback;
+        WriteQueue pendingTlsWriteBufferList;
+        TLSPolicyPtr pendingTlsPolicy;
+        std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback;
+    };
+    TlsPendingState &ensureTlsPendingState()
+    {
+        if (!tlsPending_)
+            tlsPending_ = make_segmented_raw_local<TlsPendingState>();
+        return *tlsPending_;
+    }
+    void releaseTlsPendingState() noexcept
+    {
+        reset_segmented_raw_local(tlsPending_);
+    }
+    bool hasPendingTlsWrites() const noexcept
+    {
+        return tlsPending_ && !tlsPending_->pendingTlsWriteBufferList.empty();
+    }
     void readCallback();
     void writeCallback();
     void startPendingEncryption();
     void finishEncryptionHandshake();
     // 本地地址延迟到首次访问时解析，避免每个新连接都执行一次 getsockname。
-    mutable std::once_flag localAddrOnce_;
-    mutable InetAddress localAddr_;
+    struct LocalAddrState
+    {
+        std::once_flag once;
+        InetAddress addr;
+    };
+    mutable LocalAddrState *localAddrState_ = nullptr;
     InetAddress peerAddr_;
     // Only the I/O loop transitions the connection. Workers may sample its
     // status concurrently before queueing a send. The loop rechecks on write.
@@ -254,10 +280,7 @@ class TcpConnectionImpl : public TcpConnection,
 
     // std::unique_ptr<std::vector<char>> fileBufferPtr_;
     std::shared_ptr<TLSProvider> tlsProviderPtr_;
-    std::function<void(const TcpConnectionPtr &)> upgradeCallback_;
-    WriteQueue pendingTlsWriteBufferList_;
-    TLSPolicyPtr pendingTlsPolicy_;
-    std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback_;
+    TlsPendingState *tlsPending_ = nullptr;
     bool pendingTlsIsServer_{false};
     bool encryptionPending_{false};
     bool tlsHandshakePending_{false};

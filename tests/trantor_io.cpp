@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -99,7 +100,7 @@ void testConcurrentQuit() {
 void testIdleWheelBursts() {
     using namespace std::chrono_literals;
     trantor::EventLoop loop;
-    auto wheel = std::make_shared<trantor::TimingWheel>(&loop, 1, 0.01f, 10);
+    auto wheel = make_segmented_shared<trantor::TimingWheel>(&loop, 1, 0.01f, 10);
     struct Link : trantor::TimingWheel::IdleNode {
         unsigned* total = nullptr;
         unsigned calls = 0;
@@ -131,10 +132,10 @@ void testIdleWheelBursts() {
 
 void testIdleRenewal() {
     trantor::EventLoop loop;
-    auto wheel = std::make_shared<trantor::TimingWheel>(&loop, 1, 0.05f, 24);
+    auto wheel = make_segmented_shared<trantor::TimingWheel>(&loop, 1, 0.05f, 24);
     int pair[2];
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "idle socket pair");
-    auto conn = std::make_shared<trantor::TcpConnectionImpl>(
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
         &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
     using Clock = std::chrono::steady_clock;
     Clock::time_point last, closed;
@@ -361,7 +362,7 @@ void testTrantorIoLimits() {
         require(!bh_net::TlsCapabilities::detectSocket(fd).hardwareEnabled(),
                 "loopback should not select hardware TLS");
         require(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0, "accept failed");
-        auto conn = std::make_shared<trantor::TcpConnectionImpl>(
+        auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
             &loop, fd, trantor::InetAddress());
         int closes = 0;
         conn->setCloseCallback([&](const auto&) { ++closes; loop.quit(); });

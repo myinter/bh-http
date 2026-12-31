@@ -13,6 +13,8 @@
  */
 
 #pragma once
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+
 
 #include <trantor/utils/SmartSync.h>
 #include <trantor/utils/NonCopyable.h>
@@ -70,7 +72,7 @@ class ObjectPool : public NonCopyable,
     }
 
   private:
-    std::vector<T *> objs_;
+    PooledVector<T *> objs_{BlockMemPool::global()};
     SmartLock mtx_;
 };
 }  // namespace trantor

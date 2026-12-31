@@ -8,6 +8,7 @@
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 #include <trantor/net/EventLoop.h>
 
@@ -98,7 +99,7 @@ private:
     ClusterRpcConfig config_;
     NodeRegistry& registry_;
     std::shared_ptr<bh_net::ICodec> codec_;
-    std::unique_ptr<bh_net::TcpEndpoint> server_;
+    SegmentedUniquePtr<bh_net::TcpEndpoint> server_;
 
     std::atomic<std::uint64_t> nextSeqId_{1};
     std::atomic<bool> stopping_{false};

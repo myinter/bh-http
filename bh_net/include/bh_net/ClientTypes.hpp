@@ -363,7 +363,7 @@ public:
                     throw std::invalid_argument("Invalid BlockingIo affinity");
                 const auto cluster = pinned_ ? allowedCpu(target).clusterId : 0;
                 if (queues_.size() <= cluster) queues_.resize(cluster + 1);
-                if (!queues_[cluster]) queues_[cluster] = std::make_unique<Queue>();
+                if (!queues_[cluster]) queues_[cluster] = make_segmented_unique<Queue>();
                 std::promise<void> ready;
                 auto started = ready.get_future();
                 workers_.emplace_back([this, q = queues_[cluster].get(), target,
@@ -435,8 +435,8 @@ private:
     bool pinned_;
     std::size_t maxQueuedJobs_, maxQueuedBytes_;
     std::mutex joinMutex_;
-    std::vector<std::unique_ptr<Queue>> queues_;
-    std::vector<std::thread> workers_;
+    PooledVector<SegmentedUniquePtr<Queue>> queues_{BlockMemPool::global()};
+    PooledVector<std::thread> workers_{BlockMemPool::global()};
 };
 
 // Direct awaitable for offload(): eliminates starter std::function allocation.

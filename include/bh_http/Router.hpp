@@ -3,6 +3,8 @@
 #include "HttpStream.hpp"
 #include "HttpTypes.hpp"
 #include "bh_net/Runtime.hpp"
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <functional>
 #include <memory>
@@ -103,14 +105,14 @@ public:
 
 private:
     struct Node;
-    std::unique_ptr<Node> root_;
+    SegmentedUniquePtr<Node> root_;
     std::vector<Middleware> globalMiddlewares_;
 };
 
 class RouteGroup {
 public:
     RouteGroup(Router& router, std::string prefix, std::vector<Middleware> middlewares)
-        : router_(router), prefix_(std::move(prefix)), middlewares_(std::move(middlewares)) {}
+        : router_(router), prefix_(prefix, BlockMemPool::global()), middlewares_(std::move(middlewares)) {}
 
     void get(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
         router_.addRoute(Method::Get, join(pattern), std::move(handler), dispatch, middlewares_);
@@ -126,19 +128,17 @@ public:
     }
 
 private:
-    std::string join(std::string_view suffix) const {
-        if (suffix.empty() || suffix == "/") return prefix_;
-        if (prefix_.ends_with('/') && suffix.starts_with('/')) {
-            return prefix_ + std::string(suffix.substr(1));
-        }
-        if (!prefix_.ends_with('/') && !suffix.starts_with('/')) {
-            return prefix_ + "/" + std::string(suffix);
-        }
-        return prefix_ + std::string(suffix);
+    PooledString join(std::string_view suffix) const {
+        PooledString path(prefix_.view(), BlockMemPool::threadLocal());
+        if (suffix.empty() || suffix == "/") return path;
+        if (prefix_.view().ends_with('/') && suffix.starts_with('/')) suffix.remove_prefix(1);
+        else if (!prefix_.view().ends_with('/') && !suffix.starts_with('/')) path.push_back('/');
+        path.append(suffix);
+        return path;
     }
 
     Router& router_;
-    std::string prefix_;
+    PooledString prefix_;
     std::vector<Middleware> middlewares_;
 };
 
