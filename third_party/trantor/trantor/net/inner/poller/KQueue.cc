@@ -71,7 +71,7 @@ void KQueue::resetAfterFork()
     }
 }
 
-void KQueue::poll(int timeoutMs, ChannelList *activeChannels)
+void KQueue::poll(int timeoutMs, PooledChannelList *activeChannels)
 {
     struct timespec timeout;
     timeout.tv_sec = timeoutMs / 1000;
@@ -112,16 +112,13 @@ void KQueue::poll(int timeoutMs, ChannelList *activeChannels)
 }
 
 void KQueue::fillActiveChannels(int numEvents,
-                                ChannelList *activeChannels) const
+                                PooledChannelList *activeChannels)
 {
     assert(static_cast<size_t>(numEvents) <= events_.size());
-    // kqueue can return both filters for one fd in either order. Preserve
-    // both bits and dispatch once, without a map or a second single-fd pass.
-    if (numEvents > 1) {
-        for (int i = 0; i < numEvents; ++i) {
-            if (events_[i].filter == EVFILT_READ || events_[i].filter == EVFILT_WRITE)
-                static_cast<Channel *>(events_[i].udata)->setRevents(0);
-        }
+    if (++batch_ == 0)
+    {
+        for (auto &entry : channels_) entry.second.second->kqueueBatch_ = 0;
+        ++batch_;
     }
     for (int i = 0; i < numEvents; ++i)
     {
@@ -134,24 +131,21 @@ void KQueue::fillActiveChannels(int numEvents,
             continue;
         }
 #endif
-        Channel *channel = static_cast<Channel *>(events_[i].udata);
-        assert(channels_.find(channel->fd()) != channels_.end());
-        const int previous = numEvents > 1 ? channel->revents() : 0;
         int events = events_[i].filter;
-        if (events == EVFILT_READ)
-        {
-            channel->setRevents(previous | POLLIN);
-        }
-        else if (events == EVFILT_WRITE)
-        {
-            channel->setRevents(previous | POLLOUT);
-        }
-        else
+        if (events != EVFILT_READ && events != EVFILT_WRITE)
         {
             LOG_ERROR << "events=" << events;
             continue;
         }
-        if (!previous) activeChannels->push_back(channel);
+        Channel *channel = static_cast<Channel *>(events_[i].udata);
+        assert(channels_.find(channel->fd()) != channels_.end());
+        if (channel->kqueueBatch_ != batch_)
+        {
+            channel->kqueueBatch_ = batch_;
+            channel->setRevents(0);
+            activeChannels->push_back(channel);
+        }
+        channel->setRevents(channel->revents() | (events == EVFILT_READ ? POLLIN : POLLOUT));
     }
 }
 
@@ -305,7 +299,7 @@ KQueue::KQueue(EventLoop *loop) : Poller(loop)
 KQueue::~KQueue()
 {
 }
-void KQueue::poll(int, ChannelList *)
+void KQueue::poll(int, PooledChannelList *)
 {
 }
 void KQueue::updateChannel(Channel *)

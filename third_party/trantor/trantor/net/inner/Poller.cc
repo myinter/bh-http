@@ -13,6 +13,7 @@
  */
 
 #include "Poller.h"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #ifdef __linux__
 #include "poller/EpollPoller.h"
 #elif defined _WIN32
@@ -24,13 +25,13 @@
 #include "poller/PollPoller.h"
 #endif
 using namespace trantor;
-Poller *Poller::newPoller(EventLoop *loop)
+std::shared_ptr<Poller> Poller::newPoller(EventLoop *loop)
 {
 #if defined __linux__ || defined _WIN32
-    return new EpollPoller(loop);
+    return make_segmented_shared<EpollPoller>(loop);
 #elif defined __FreeBSD__ || defined __OpenBSD__ || defined __APPLE__
-    return new KQueue(loop);
+    return make_segmented_shared<KQueue>(loop);
 #else
-    return new PollPoller(loop);
+    return make_segmented_shared<PollPoller>(loop);
 #endif
 }

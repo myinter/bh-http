@@ -10,9 +10,11 @@
 #include <trantor/net/Resolver.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/net/EventLoopThread.h>
-#include <map>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <memory>
-#include <string.h>
+#include <string_view>
 
 extern "C"
 {
@@ -31,79 +33,31 @@ class AresResolver : public Resolver,
     AresResolver(trantor::EventLoop* loop, size_t timeout);
     ~AresResolver();
 
-    virtual void resolve(const std::string& hostname,
-                         const Callback& cb) override
+    void resolve(std::string_view hostname, PooledResultsCallback cb) override
     {
-        bool cached = false;
-        InetAddress inet;
+        std::shared_ptr<PooledResults> results;
         {
             SmartLock::Guard lock(globalMutex());
-            auto iter = globalCache().find(hostname);
-            if (iter != globalCache().end())
-            {
-                auto& cachedAddr = iter->second;
-                if (timeout_ == 0 ||
-                    cachedAddr.second.after(timeout_) > trantor::Date::date())
-                {
-                    inet = (*cachedAddr.first)[0];
-                    cached = true;
-                }
-            }
+            auto it = globalCache().find(hostname);
+            if (it != globalCache().end() &&
+                (timeout_ == 0 || it->second.second.after(timeout_) > Date::date()))
+                results = it->second.first;
         }
-        if (cached)
+        if (results)
         {
-            cb(inet);
+            cb(*results);
             return;
         }
         if (loop_->isInLoopThread())
         {
-            resolveInLoop(hostname,
-                          [cb](const std::vector<trantor::InetAddress>& inets) {
-                              cb(inets[0]);
-                          });
+            startQuery(make_segmented_raw<QueryData>(this, std::move(cb), hostname));
         }
         else
         {
-            loop_->queueInLoop([thisPtr = shared_from_this(), hostname, cb]() {
-                thisPtr->resolveInLoop(
-                    hostname,
-                    [cb](const std::vector<trantor::InetAddress>& inets) {
-                        cb(inets[0]);
-                    });
-            });
-        }
-    }
-
-    virtual void resolve(const std::string& hostname,
-                         const ResolverResultsCallback& cb) override
-    {
-        std::shared_ptr<std::vector<trantor::InetAddress>> inets_ptr{nullptr};
-        {
-            SmartLock::Guard lock(globalMutex());
-            auto iter = globalCache().find(hostname);
-            if (iter != globalCache().end())
-            {
-                auto& cachedAddr = iter->second;
-                if (timeout_ == 0 ||
-                    cachedAddr.second.after(timeout_) > trantor::Date::date())
-                {
-                    inets_ptr = cachedAddr.first;
-                }
-            }
-        }
-        if (inets_ptr)
-        {
-            cb(*inets_ptr);
-            return;
-        }
-        if (loop_->isInLoopThread())
-        {
-            resolveInLoop(hostname, cb);
-        }
-        else
-        {
-            loop_->queueInLoop([thisPtr = shared_from_this(), hostname, cb]() {
-                thisPtr->resolveInLoop(hostname, cb);
+            loop_->queueInLoop([self = shared_from_this(), hostname = PooledString(hostname),
+                                cb = std::move(cb)]() mutable {
+                self->startQuery(make_segmented_raw<QueryData>(
+                    self.get(), std::move(cb), hostname.view()));
             });
         }
     }
@@ -112,35 +66,31 @@ class AresResolver : public Resolver,
     struct QueryData
     {
         AresResolver* owner_;
-        ResolverResultsCallback callback_;
-        std::string hostname_;
-        QueryData(AresResolver* o,
-                  const ResolverResultsCallback& cb,
-                  const std::string& hostname)
-            : owner_(o), callback_(cb), hostname_(hostname)
+        PooledResultsCallback callback_;
+        PooledString hostname_;
+        QueryData(AresResolver* owner, PooledResultsCallback callback,
+                  std::string_view hostname)
+            : owner_(owner), callback_(std::move(callback)), hostname_(hostname)
         {
         }
     };
-    void resolveInLoop(const std::string& hostname,
-                       const ResolverResultsCallback& cb);
+    void startQuery(QueryData* query);
     void init();
     trantor::EventLoop* loop_;
     std::shared_ptr<bool> loopValid_;
     ares_channel ctx_{nullptr};
     bool timerActive_{false};
-    using ChannelList = std::map<int, std::unique_ptr<trantor::Channel>>;
-    ChannelList channels_;
-    static std::unordered_map<
-        std::string,
-        std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,
-                  trantor::Date>>&
-    globalCache()
+    using ChannelList = PooledHashMap<int, std::shared_ptr<trantor::Channel>>;
+    ChannelList channels_{BlockMemPool::global()};
+    using DnsCache = PooledHashMap<
+        PooledString,
+        std::pair<std::shared_ptr<PooledResults>,
+                  trantor::Date>,
+        PooledStringHash,
+        PooledStringEqual>;
+    static DnsCache& globalCache()
     {
-        static std::unordered_map<
-            std::string,
-            std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,
-                      trantor::Date>>
-            dnsCache;
+        static DnsCache dnsCache{BlockMemPool::global()};
         return dnsCache;
     }
     static SmartLock& globalMutex()
@@ -160,8 +110,7 @@ class AresResolver : public Resolver,
     void onTimer();
     void onQueryResult(int status,
                        struct ares_addrinfo* result,
-                       const std::string& hostname,
-                       const ResolverResultsCallback& callback);
+                       QueryData& query);
     void onSockCreate(int sockfd, int type);
     void onSockStateChange(int sockfd, bool read, bool write);
 

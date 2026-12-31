@@ -617,6 +617,9 @@ namespace bh_http
         struct ConnectionContext : std::enable_shared_from_this<ConnectionContext>
         {
             HttpParser parser;
+            // Only touched on the connection's I/O loop. Format once on first use.
+            PooledString peerIp{BlockMemPool::global()};
+            bool peerIpInitialized = false;
             // Yielded HTTP/1 input must outlive the receive callback. New
             // socket data is appended here until the continuation catches up.
             std::shared_ptr<trantor::MsgBuffer> deferredInput;
@@ -653,6 +656,9 @@ namespace bh_http
             std::size_t inFlightReserved = 0;
             std::uint64_t sequence = 0;
             bool closing = false;
+            // Accessed only on the connection loop, including nested callbacks.
+            unsigned borrowDepth = 0;
+            bool clearWhenUnborrowed = false;
 
             ConnectionContext(const ServerConfig &cfg, const PooledString &allowedOriginStr,
                               const PooledString &altSvcStr)
@@ -736,6 +742,24 @@ namespace bh_http
                 if (!resumingHttp && !httpResumePending && pendingEmpty())
                     conn->deferPeerClose(false);
             }
+        };
+
+        // A synchronous close may run inside a receive or write callback.
+        // Defer clearing until the outermost borrower exits, even if the loop
+        // is nested or stopping. No task or connection reference is queued.
+        struct ContextBorrow
+        {
+            const trantor::TcpConnectionPtr &conn;
+            ConnectionContext *ctx;
+            ContextBorrow(const trantor::TcpConnectionPtr &c, ConnectionContext *p) noexcept
+                : conn(c), ctx(p) { if (ctx) ++ctx->borrowDepth; }
+            ~ContextBorrow()
+            {
+                if (ctx && --ctx->borrowDepth == 0 && ctx->clearWhenUnborrowed)
+                    conn->clearContext();
+            }
+            ContextBorrow(const ContextBorrow &) = delete;
+            ContextBorrow &operator=(const ContextBorrow &) = delete;
         };
 
         StreamResult Http1Stream::sendResponse(Response &&value)
@@ -860,30 +884,29 @@ namespace bh_http
         // RAII 回收守卫：确保 Request 在任意退出路径（Inline、Worker 协程、预检、404、503）都能安全归还复用池。
         struct RequestRecycler
         {
-            Request &req;
+            Request *req;
             bool active = true;
+            explicit RequestRecycler(Request &value) noexcept : req(&value) {}
+            // Handle owners recycle themselves, including on failed admission.
+            explicit RequestRecycler(RequestPool::Handle &) noexcept : req(nullptr) {}
             ~RequestRecycler()
             {
-                if (active)
-                    RequestPool::release(std::move(req));
+                if (active && req)
+                    RequestPool::release(std::move(*req));
             }
         };
 
+        static Request &requestRef(Request &request) noexcept { return request; }
+        static Request &requestRef(RequestPool::Handle &request) noexcept { return *request; }
+
         // HTTP/1 files are sent by the transport. Keep the offload awaiter and
         // suspended response out of the frame for synchronous HTTP/1 handlers.
-        bh_net::Task runHttp1Worker(HttpStreamPtr stream, Request request, RouteRef matched)
+        // The frame owns either the stable HTTP/1 slot or the legacy value.
+        template <class Owner>
+        bh_net::Task runWorkerRequest(HttpStreamPtr stream, Owner owner, RouteRef matched)
         {
-            RequestRecycler recycler{request};
-            stream->sendResponse(executeRouteRef(matched, request));
-            co_return;
-        }
-
-        // All parameters are taken by value so C++20 stores them inside the coroutine frame
-        // rather than dangling on a temporary lambda closure.
-        bh_net::Task runWorkerRequest(HttpStreamPtr stream, Request request, RouteRef matched)
-        {
-            RequestRecycler recycler{request};
-            auto res = executeRouteRef(matched, request);
+            RequestRecycler recycler{owner};
+            auto res = executeRouteRef(matched, requestRef(owner));
             stream->sendResponse(std::move(res));
             co_return;
         }
@@ -943,12 +966,14 @@ namespace bh_http
 
         // Protocol adapters deliver a normalized Request and their own stream.
         // Scheduling and application routing never depend on TCP or H1 ordering.
+        template <class Owner>
         void dispatchRequest(const Router &router, bh_net::CoroutinePool &pool,
                              bh_net::BlockingPool *middlewarePool, const std::atomic<bool> *middlewareStopping,
                              std::string_view allowedOrigin,
-                             Request &&request, HttpStreamPtr stream, const RouteRef *resolved = nullptr)
+                             Owner &&owner, HttpStreamPtr stream, const RouteRef *resolved = nullptr)
         {
-            RequestRecycler recycler{request};
+            RequestRecycler recycler{owner};
+            Request &request = requestRef(owner);
             // CORS preflight fast path
             if (request.method() == Method::Options && !allowedOrigin.empty())
             {
@@ -987,8 +1012,9 @@ namespace bh_http
                         targetBytes > SIZE_MAX - sizeof(Request) - bodyBytes
                             ? SIZE_MAX : sizeof(Request) + bodyBytes + targetBytes;
                     if (!middlewarePool->enqueue([&router, &pool, matched, stream, loop, middlewareStopping,
-                                                  request = std::move(request)]() mutable {
-                        RequestRecycler recycle{request};
+                                                  owner = std::move(owner)]() mutable {
+                        RequestRecycler recycle{owner};
+                        Request &request = requestRef(owner);
                         auto proxy = make_segmented_shared<MiddlewareStream>(stream);
                         proxy->attach();
                         bool invoked = false;
@@ -1077,11 +1103,8 @@ namespace bh_http
                 recycler.active = false;
                 if (!pool.dispatchLazy([&]
                                        {
-            // RouteRef is a cheap borrowed view into the immutable Router; copying
-            // it (six pointers/flags) avoids per-request std::function/vector copies.
-            if (stream->protocol() == HttpProtocol::Http1)
-                return runHttp1Worker(stream, std::move(request), matched);
-            return runWorkerRequest(stream, std::move(request), matched); }))
+            // RouteRef points into the immutable Router.
+            return runWorkerRequest(stream, std::move(owner), matched); }))
                 {
                     recycler.active = true;
                     stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
@@ -1603,6 +1626,7 @@ namespace bh_http
                 {
                     if (auto ctx = conn->getContext<ConnectionContext>())
                     {
+                        ctx->closing = true;
 #ifdef BH_HTTP_ENABLE_H2
                         if (ctx->h2)
                             ctx->h2->disconnect();
@@ -1613,14 +1637,18 @@ namespace bh_http
                         ctx->parser.reset();
                         if (ctx->ws)
                             ctx->webSocket().onDisconnected();
+                        if (ctx->borrowDepth)
+                            ctx->clearWhenUnborrowed = true;
+                        else
+                            conn->clearContext();
                     }
-                    conn->clearContext();
                 }
             };
             auto onWriteComplete = [](const trantor::TcpConnectionPtr &conn)
             {
-                if (auto ctx = conn->getContext<ConnectionContext>())
+                if (auto *ctx = conn->getContextRaw<ConnectionContext>())
                 {
+                    ContextBorrow borrow{conn, ctx};
 #ifdef BH_HTTP_ENABLE_H2
                     if (ctx->h2)
                         return ctx->h2->flush();
@@ -1628,11 +1656,12 @@ namespace bh_http
                     ctx->flushReady(conn);
                 }
             };
-            auto processReceived = [this, dispatch, &config](const auto &self,
+            auto processReceived = [this, &config](const auto &self,
                                       const trantor::TcpConnectionPtr &conn,
                                       trantor::MsgBuffer *buf,
-                                      const std::shared_ptr<ConnectionContext> &ctx) -> void
+                                      ConnectionContext *ctx) -> void
             {
+                ContextBorrow borrow{conn, ctx};
                 if (ctx && ctx->deferredInput && buf != &*ctx->deferredInput)
                 {
                     if (!ctx->httpResumePending && !ctx->deferredInput->readableBytes())
@@ -1684,11 +1713,11 @@ namespace bh_http
                 constexpr size_t maxRequestsPerTurn = 32;
                 constexpr auto requestBudget = std::chrono::microseconds(1000);
                 size_t requests = 0;
-                const auto started = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point started{};
                 while (!ctx->closing && buf->readableBytes() && !stopped)
                 {
                     if (requests >= maxRequestsPerTurn ||
-                        (requests && requests % 8 == 0 &&
+                        ((requests == 1 || (requests > 1 && requests % 8 == 0)) &&
                          std::chrono::steady_clock::now() - started >= requestBudget))
                     {
                         if (buf->readableBytes() > config.maxDeferredHttpInputBytes)
@@ -1704,12 +1733,12 @@ namespace bh_http
                         // Stop accepting more plaintext while the existing
                         // pipeline is waiting for its next parsing slice.
                         conn->setReadPaused(true);
-                        conn->getLoop()->queueInLoop([self, conn, ctx] {
+                        conn->getLoop()->queueInLoop([self, conn, ctx = ctx->shared_from_this()] {
                             ctx->httpResumePending = false;
                             if (conn->connected() && !ctx->closing && ctx->deferredInput)
                             {
                                 ctx->resumingHttp = true;
-                                self(self, conn, &*ctx->deferredInput, ctx);
+                                self(self, conn, &*ctx->deferredInput, ctx.get());
                                 ctx->resumingHttp = false;
                             }
                             if (!ctx->httpResumePending)
@@ -1723,8 +1752,8 @@ namespace bh_http
                         fail(Status::ServiceUnavailable);
                         return;
                     }
-                    ParsedRequest item;
-                    const auto status = ctx->parser.parseOne(*buf, item);
+                    OwnedParsedRequest item;
+                    const auto status = ctx->parser.parseOneOwned(*buf, item);
                     if (status == ParseStatus::BadRequest)
                         return fail(Status::BadRequest);
                     if (status == ParseStatus::PayloadTooLarge)
@@ -1732,20 +1761,27 @@ namespace bh_http
                     if (status != ParseStatus::Complete)
                         return;
                     ++requests;
+                    // Time the first handler too when more input is buffered.
+                    // A single request with no trailing bytes needs no clock read.
+                    if (requests == 1 && buf->readableBytes())
+                        started = std::chrono::steady_clock::now();
+                    Request &request = *item.request;
                     auto attachPeer = [&] {
-                        // IPv4 地址命中 PooledString SSO，按需生成可省去每连接常驻 32B 缓存。
-                        const auto ip = detail::peerIp(conn->peerAddr(), BlockMemPool::threadLocal());
-                        item.request.setRemoteIp(ip.view());
+                        if (!ctx->peerIpInitialized) {
+                            ctx->peerIp = detail::peerIp(conn->peerAddr(), BlockMemPool::global());
+                            ctx->peerIpInitialized = true;
+                        }
+                        request.setRemoteIp(ctx->peerIp.view());
                     };
 
-                    if (item.isWebSocketUpgrade && item.request.method() == Method::Get)
+                    if (item.isWebSocketUpgrade && request.method() == Method::Get)
                     {
                         batch.flush();
-                        const auto wsIt = wsRoutes.find(item.request.path());
+                        const auto wsIt = wsRoutes.find(request.path());
                         if (wsIt != wsRoutes.end())
                         {
                             std::array<char, 192> reply;
-                            const auto handshake = WebSocketConnection::buildHandshakeResponse(item.request, reply);
+                            const auto handshake = WebSocketConnection::buildHandshakeResponse(request, reply);
                             if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
                                 return fail(Status::BadRequest);
                             conn->send(handshake.data(), handshake.size());
@@ -1757,7 +1793,7 @@ namespace bh_http
                             if (wsIt->second.onOpen)
                             {
                                 attachPeer();
-                                try { wsIt->second.onOpen(wsConn, item.request); }
+                                try { wsIt->second.onOpen(wsConn, request); }
                                 catch (...) { conn->forceClose(); return; }
                             }
                             // Release idle HTTP parser/response state after upgrade.
@@ -1770,21 +1806,20 @@ namespace bh_http
                         }
                     }
                     attachPeer();
-                    const bool isHead = item.request.method() == Method::Head;
+                    const bool isHead = request.method() == Method::Head;
                     const auto origin = ctx->allowedOriginView().empty() ? std::string_view{}
-                                                                         : item.request.header("origin");
+                                                                         : request.header("origin");
                     // 同步 Inline 路由快速路径：队列为空且无待写时直接执行并回包，
                     // 不创建 Http1Stream；复杂响应或流水线背压时回退到通用流路径。
-                    if (!isHead && item.request.method() != Method::Options &&
+                    if (!isHead && request.method() != Method::Options &&
                         ctx->pendingEmpty() && !conn->outputPending())
                     {
                         const auto matched = owner->router_.matchRef(
-                            item.request.method(), item.request.path(), item.request.params());
+                            request.method(), request.path(), request.params());
                         if (matched.found && !matched.asyncHandler &&
                             matched.dispatch == Dispatch::Inline)
                         {
-                            RequestRecycler recycler{item.request};
-                            Response res = executeRouteRef(matched, item.request);
+                            Response res = executeRouteRef(matched, request);
                             // No queued stream here. Oversized replies still go through
                             // Http1Stream's normal budget rejection before any bytes are sent.
                             if (res.queuedBytes() <= config.maxQueuedResponseBytes &&
@@ -1817,12 +1852,17 @@ namespace bh_http
                     }
                     batch.flush();
                     auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
-                    dispatch(std::move(item.request), std::move(stream));
+                    if (stopped)
+                        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
+                    else
+                        dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
+                            middlewarePool.get(), &middlewareStopping, config.allowedOrigin,
+                            std::move(item.request), std::move(stream));
                 }
             };
             auto onRecvMessage = [processReceived](const trantor::TcpConnectionPtr &conn,
                                                    trantor::MsgBuffer *buf) {
-                processReceived(processReceived, conn, buf, conn->getContext<ConnectionContext>());
+                processReceived(processReceived, conn, buf, conn->getContextRaw<ConnectionContext>());
             };
             auto configureTcpServer = [&](trantor::EventLoop *acceptLoop,
                                           const trantor::InetAddress &bindAddr,

@@ -17,6 +17,7 @@
 
 #pragma once
 #include <trantor/net/IoDiagnostics.h>
+#include <trantor/net/callbacks.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/Date.h>
 #include <trantor/utils/LockFreeQueue.h>
@@ -31,7 +32,13 @@
 #include <chrono>
 #include <limits>
 #include <atomic>
-#include <unordered_set>
+#include <array>
+#include <optional>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <mutex>
 
 namespace trantor
 {
@@ -39,6 +46,7 @@ class Poller;
 class TimerQueue;
 class Channel;
 using ChannelList = std::vector<Channel *>;
+using PooledChannelList = PooledVector<Channel *>;
 using Func = PooledFunc;
 using TimerId = uint64_t;
 enum
@@ -185,6 +193,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
      */
     void queueInLoop(const Func &f);
     void queueInLoop(Func &&f);
+
+    // Thread safe. Destruction is queued on this loop and may run only
+    // after the current callback returns.
+    void queueConnectionDestruction(const TcpConnectionPtr &connection);
 
     /**
      * @brief Run a function at a time point.
@@ -351,14 +363,20 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::atomic<bool> looping_;
     std::thread::id threadId_;
     std::atomic<bool> quit_;
-    std::unique_ptr<Poller> poller_;
+    std::shared_ptr<Poller> poller_;
 
-    ChannelList activeChannels_;
+    PooledChannelList activeChannels_{BlockMemPool::global()};
     Channel *currentActiveChannel_;
     SchedulingOptions scheduling_;
     size_t ioReadyCount_ = 0;
     bool ioTaskPressure_ = false;
-    std::unordered_set<Channel *> removedDuringDispatch_;
+    // Channel addresses are compared only, including after destruction.
+    std::array<Channel *, 8> removedInline_{};
+    size_t removedCount_ = 0;
+    std::optional<PooledHashMap<Channel *, bool>> removedOverflow_;
+    void rememberRemoved(Channel *channel);
+    bool wasRemoved(Channel *channel) const;
+    void clearRemoved() noexcept;
     std::chrono::steady_clock::time_point dispatchStart_;
     size_t dispatchedSinceYield_ = 0;
 
@@ -369,11 +387,23 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
         std::chrono::steady_clock::time_point enqueued;
     };
     MpscQueue<QueuedTask> funcs_;
+    std::array<QueuedTask, 8> remoteTasks_;
+    size_t remoteIndex_ = 0, remoteCount_ = 0;
+    bool hasRemoteTasks()
+    {
+        return remoteIndex_ < remoteCount_ || !funcs_.empty();
+    }
+    bool takeRemoteTask(QueuedTask &task);
+    std::mutex destructionMutex_;
+    PooledVector<TcpConnectionPtr> pendingDestructions_{BlockMemPool::global()};
+    size_t destructionIndex_ = 0;
+    bool destructionScheduled_ = false;
+    void drainConnectionDestructions();
     // Only the owner thread accesses this queue. Tasks posted while consuming
     // a batch are left for the next loop turn.
-    std::deque<QueuedTask> localFuncs_;
+    PooledDeque<QueuedTask> localFuncs_;
     std::atomic<std::uint64_t> diagnosticTaskDepth_{0};
-    std::unique_ptr<TimerQueue> timerQueue_;
+    SegmentedUniquePtr<TimerQueue> timerQueue_;
     MpscQueue<Func> funcsOnQuit_;
     bool callingFuncs_{false};
     // 记录是否已经向唤醒 fd 写入过一次通知。
@@ -383,11 +413,11 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::atomic<std::uint64_t> diagnosticWakeWrites_{0};
 #ifdef __linux__
     int wakeupFd_;
-    std::unique_ptr<Channel> wakeupChannelPtr_;
+    SegmentedUniquePtr<Channel> wakeupChannelPtr_;
 #elif defined _WIN32
 #else
     int wakeupFd_[2];
-    std::unique_ptr<Channel> wakeupChannelPtr_;
+    SegmentedUniquePtr<Channel> wakeupChannelPtr_;
 #endif
 
     bool doRunInLoopFuncs(bool drainAll = false);

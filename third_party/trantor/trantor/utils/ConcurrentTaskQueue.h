@@ -14,6 +14,8 @@
 
 #pragma once
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
+#include <trantor/utils/PooledFunc.h>
 
 
 #include <trantor/utils/SmartSync.h>
@@ -52,6 +54,7 @@ class TRANTOR_EXPORT ConcurrentTaskQueue : public TaskQueue
      */
     virtual void runTaskInQueue(const std::function<void()> &task);
     virtual void runTaskInQueue(std::function<void()> &&task);
+    void runPooledTask(PooledFunc task);
 
     /**
      * @brief Get the name of the queue.
@@ -82,7 +85,7 @@ class TRANTOR_EXPORT ConcurrentTaskQueue : public TaskQueue
     size_t queueCount_;
     std::string queueName_;
 
-    std::queue<std::function<void()>> taskQueue_;
+    PooledDeque<PooledFunc> taskQueue_;
     PooledVector<std::thread> threads_{BlockMemPool::global()};
 
     SmartLock taskMutex_;

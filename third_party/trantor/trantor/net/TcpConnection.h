@@ -279,6 +279,14 @@ class TRANTOR_EXPORT TcpConnection
         return std::static_pointer_cast<T>(contextPtr_);
     }
 
+    // Borrow only on the connection loop while the owner guarantees that the
+    // context cannot be replaced or cleared. Use getContext() for async work.
+    template <typename T>
+    T *getContextRaw() const noexcept
+    {
+        return static_cast<T *>(contextPtr_.get());
+    }
+
     /**
      * @brief Return true if the custom data is set by user.
      *

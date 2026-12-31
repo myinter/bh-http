@@ -22,7 +22,6 @@
 #include <assert.h>
 
 using namespace trantor;
-using namespace std::placeholders;
 
 namespace
 {
@@ -55,7 +54,8 @@ AresResolver::LibraryInitializer::LibraryInitializer()
 {
     ares_library_init(ARES_LIB_INIT_ALL);
 
-    hints_ = new ares_addrinfo_hints;
+    static ares_addrinfo_hints hints{};
+    hints_ = &hints;
     hints_->ai_flags = 0;
     hints_->ai_family = AF_INET;
     hints_->ai_socktype = 0;
@@ -64,7 +64,6 @@ AresResolver::LibraryInitializer::LibraryInitializer()
 AresResolver::LibraryInitializer::~LibraryInitializer()
 {
     ares_library_cleanup();
-    delete hints_;
 }
 
 AresResolver::LibraryInitializer AresResolver::libraryInitializer_;
@@ -118,34 +117,35 @@ AresResolver::~AresResolver()
         ares_destroy(ctx_);
 }
 
-void AresResolver::resolveInLoop(const std::string& hostname,
-                                 const ResolverResultsCallback& cb)
+void AresResolver::startQuery(QueryData* query)
 {
+    SegmentedUniquePtr<QueryData> owner(query);
     loop_->assertInLoopThread();
 #ifdef _WIN32
-    if (hostname == "localhost")
+    if (query->hostname_.view() == "localhost")
     {
-        const static std::vector<trantor::InetAddress> localhost_{
-            trantor::InetAddress{"127.0.0.1", 0}};
-        cb(localhost_);
+        PooledResults localhost{BlockMemPool::global()};
+        localhost.emplace_back("127.0.0.1", 0);
+        query->callback_(localhost);
         return;
     }
 #endif
     init();
-    QueryData* queryData = new QueryData(this, cb, hostname);
+    owner.release();  // c-ares may invoke the callback synchronously.
     ares_getaddrinfo(ctx_,
-                     hostname.c_str(),
+                     query->hostname_.c_str(),
                      NULL,
                      libraryInitializer_.hints_,
                      &AresResolver::ares_hostcallback_,
-                     queryData);
+                     query);
     struct timeval tv;
     struct timeval* tvp = ares_timeout(ctx_, NULL, &tv);
     double timeout = getSeconds(tvp);
     if (!timerActive_ && timeout >= 0.0)
     {
-        loop_->runAfter(timeout,
-                        std::bind(&AresResolver::onTimer, shared_from_this()));
+        loop_->runAfter(timeout, [self = shared_from_this()]() {
+            self->onTimer();
+        });
         timerActive_ = true;
     }
     return;
@@ -170,20 +170,26 @@ void AresResolver::onTimer()
     }
     else
     {
-        loop_->runAfter(timeout,
-                        std::bind(&AresResolver::onTimer, shared_from_this()));
+        loop_->runAfter(timeout, [self = shared_from_this()]() {
+            self->onTimer();
+        });
     }
 }
 
 void AresResolver::onQueryResult(int status,
                                  struct ares_addrinfo* result,
-                                 const std::string& hostname,
-                                 const ResolverResultsCallback& callback)
+                                 QueryData& query)
 {
     LOG_TRACE << "onQueryResult " << status;
-    auto inets_ptr = make_segmented_shared<std::vector<trantor::InetAddress>>();
+    auto inets_ptr = make_segmented_shared<PooledResults>(BlockMemPool::global());
+    auto& addresses = *inets_ptr;
     if (result)
     {
+        size_t count = 0;
+        for (auto* node = result->nodes; node; node = node->ai_next)
+            if (node->ai_family == AF_INET || node->ai_family == AF_INET6)
+                ++count;
+        addresses.reserve(count);
         auto pptr = (struct ares_addrinfo_node*)result->nodes;
         for (; pptr != NULL; pptr = pptr->ai_next)
         {
@@ -191,13 +197,13 @@ void AresResolver::onQueryResult(int status,
             if (pptr->ai_family == AF_INET)
             {
                 struct sockaddr_in* addr4 = (struct sockaddr_in*)pptr->ai_addr;
-                inets_ptr->emplace_back(trantor::InetAddress{*addr4});
+                addresses.emplace_back(trantor::InetAddress{*addr4});
             }
             else if (pptr->ai_family == AF_INET6)
             {
                 struct sockaddr_in6* addr6 =
                     (struct sockaddr_in6*)pptr->ai_addr;
-                inets_ptr->emplace_back(trantor::InetAddress{*addr6});
+                addresses.emplace_back(trantor::InetAddress{*addr6});
             }
             else
             {
@@ -206,22 +212,26 @@ void AresResolver::onQueryResult(int status,
         }
         ares_freeaddrinfo(result);
     }
-    if (inets_ptr->empty())
+    if (addresses.empty())
     {
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof addr);
         addr.sin_family = AF_INET;
         addr.sin_port = 0;
         InetAddress inet(addr);
-        inets_ptr->emplace_back(std::move(inet));
+        addresses.emplace_back(std::move(inet));
     }
     {
         SmartLock::Guard lock(globalMutex());
-        auto& addrItem = globalCache()[hostname];
+        auto& cache = globalCache();
+        auto it = cache.find(query.hostname_.view());
+        if (it == cache.end())
+            it = cache.try_emplace(PooledString(query.hostname_.view())).first;
+        auto& addrItem = it->second;
         addrItem.first = inets_ptr;
         addrItem.second = trantor::Date::date();
     }
-    callback(*inets_ptr);
+    query.callback_(*inets_ptr);
 }
 
 void AresResolver::onSockCreate(int sockfd, int type)
@@ -229,10 +239,10 @@ void AresResolver::onSockCreate(int sockfd, int type)
     (void)type;
     loop_->assertInLoopThread();
     assert(channels_.find(sockfd) == channels_.end());
-    Channel* channel = new Channel(loop_, sockfd);
-    channel->setReadCallback(std::bind(&AresResolver::onRead, this, sockfd));
+    auto channel = make_segmented_shared<Channel>(loop_, sockfd);
+    channel->setReadCallback([this, sockfd]() { onRead(sockfd); });
     channel->enableReading();
-    channels_[sockfd].reset(channel);
+    channels_.try_emplace(sockfd, std::move(channel));
 }
 
 void AresResolver::onSockStateChange(int sockfd, bool read, bool write)
@@ -248,10 +258,15 @@ void AresResolver::onSockStateChange(int sockfd, bool read, bool write)
         loop_->assertInLoopThread();
         ChannelList::iterator it = channels_.find(sockfd);
         assert(it != channels_.end());
+        if (it == channels_.end())
+            return;
         // remove
         it->second->disableAll();
         it->second->remove();
+        auto channel = std::move(it->second);
         channels_.erase(it);
+        // The current event batch may still refer to this channel.
+        loop_->queueInLoop([channel = std::move(channel)]() {});
     }
 }
 
@@ -261,13 +276,8 @@ void AresResolver::ares_hostcallback_(void* data,
                                       struct ares_addrinfo* hostent)
 {
     (void)timeouts;
-    QueryData* query = static_cast<QueryData*>(data);
-
-    query->owner_->onQueryResult(status,
-                                 hostent,
-                                 query->hostname_,
-                                 query->callback_);
-    delete query;
+    SegmentedUniquePtr<QueryData> query(static_cast<QueryData*>(data));
+    query->owner_->onQueryResult(status, hostent, *query);
 }
 
 #ifdef _WIN32

@@ -11,7 +11,7 @@
 
 find_path(C-ARES_INCLUDE_DIRS ares.h)
 find_library(C-ARES_LIBRARIES NAMES cares)
-if(C-ARES_INCLUDE_DIRS AND C-ARES_LIBRARIES)
+if(C-ARES_INCLUDE_DIRS AND C-ARES_LIBRARIES AND NOT TARGET c-ares_lib)
   add_library(c-ares_lib INTERFACE IMPORTED)
   set_target_properties(
     c-ares_lib

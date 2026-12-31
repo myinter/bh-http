@@ -13,9 +13,11 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/BhHttpOptimizations.cmake)
 option(BH_HTTP_ENABLE_JSON "Enable JSON support (yyjson)" ON)
 option(BH_HTTP_ENABLE_H2 "Enable HTTP/2 over TLS using nghttp2" OFF)
 option(BH_HTTP_ENABLE_H3 "Enable HTTP/3 over QUIC using ngtcp2 + nghttp3 + OpenSSL 3.5+" OFF)
+option(BH_HTTP_ENABLE_CARES "Enable the c-ares DNS resolver" OFF)
 option(BH_HTTP_ENABLE_OBS "Build optional bh-http-obs observability addon" OFF)
 option(BH_HTTP_ENABLE_WEB_EXT "Build optional bh-http-web-ext commercial web addon" OFF)
 option(BH_NET_ENABLE_CLUSTER "Build optional bh-net-cluster distributed RPC/routing addon" OFF)
+option(BH_HTTP_REQUEST_POOL_STATS "Instrument request pool operations for benchmarks" OFF)
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -26,7 +28,7 @@ function(bh_add_transport)
   set(BH_HTTP_EMBEDDED_TRANTOR ON)
   set(BUILD_SHARED_LIBS OFF)
   set(BUILD_TESTING OFF)
-  set(BUILD_C-ARES OFF)
+  set(BUILD_C-ARES ${BH_HTTP_ENABLE_CARES})
   set(USE_SPDLOG OFF)
   add_subdirectory(third_party/trantor)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -73,6 +75,10 @@ add_library(bh-http STATIC
 )
 add_library(bh::http ALIAS bh-http)
 target_compile_features(bh-http PUBLIC cxx_std_20)
+if(BH_HTTP_REQUEST_POOL_STATS)
+  # Request's layout includes a diagnostic owner marker in this build.
+  target_compile_definitions(bh-http PUBLIC BH_HTTP_REQUEST_POOL_STATS=1)
+endif()
 target_include_directories(bh-http PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bh_net/include>
@@ -84,6 +90,12 @@ target_link_libraries(bh-http PUBLIC
   $<BUILD_INTERFACE:bh_http_transport>
   BHCppHPToolKit::BHCppHPToolKit Threads::Threads OpenSSL::SSL OpenSSL::Crypto
 )
+if(BH_HTTP_ENABLE_CARES)
+  target_link_libraries(bh-http PRIVATE $<INSTALL_INTERFACE:c-ares_lib>)
+  if(APPLE)
+    target_link_libraries(bh-http PRIVATE $<INSTALL_INTERFACE:resolv>)
+  endif()
+endif()
 if(WIN32)
   target_link_libraries(bh-http PUBLIC ws2_32 rpcrt4 crypt32 secur32 iphlpapi)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
@@ -212,6 +224,10 @@ endif()
 
 if(BH_HTTP_IN_TREE)
   return()
+endif()
+if(BH_HTTP_ENABLE_CARES)
+  install(FILES third_party/trantor/cmake_modules/Findc-ares.cmake
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http)
 endif()
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/bh-http)
 set_target_properties(bh-http PROPERTIES EXPORT_NAME http)

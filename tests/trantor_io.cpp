@@ -19,6 +19,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -749,6 +750,80 @@ void testReadFdNonBlocking() {
     close(pair[0]);
 }
 
+void testSmallReadvBudget() {
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "readv socketpair");
+    require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "readv nonblocking");
+    trantor::MsgBuffer buffer(1016, trantor::MsgBuffer::LazyInit{});
+    const std::string payload(400, 'v');
+    require(write(pair[1], payload.data(), payload.size()) == 400, "readv prime");
+    int error = 0;
+    size_t offered = 0;
+    require(buffer.readFd(pair[0], &error, &offered, 200) == 200 && offered == 200,
+            "readv must respect byte budget");
+    require(buffer.readFd(pair[0], &error, &offered, 200) == 200 && offered <= 200,
+            "readv remainder");
+    require(buffer.read(400) == payload, "readv payload mismatch");
+    buffer.releaseStorage();
+    require(write(pair[1], payload.data(), payload.size()) == 400, "readv second prime");
+    require(buffer.readFd(pair[0], &error, &offered) == 400 &&
+                buffer.read(400) == payload, "readv overflow copy");
+    buffer.releaseStorage();
+    require(write(pair[1], "x", 1) == 1 && buffer.readFd(pair[0], &error) == 1,
+            "small first read");
+    buffer.retrieveAll();
+    require(write(pair[1], payload.data(), payload.size()) == 400, "reuse prime");
+    require(buffer.readFd(pair[0], &error, &offered) == 120 && offered == 120,
+            "reused small buffer uses direct read");
+    require(buffer.readFd(pair[0], &error) == 280 && buffer.read(400) == payload,
+            "reused buffer remainder");
+    close(pair[0]);
+    close(pair[1]);
+}
+
+void testBoundedReservation() {
+    trantor::MsgBuffer buffer(16);
+    buffer.append("abcdefghijkl", 12);
+    buffer.retrieve(8);
+    buffer.reserveWritableBytes(32);
+    require(buffer.readableBytes() == 4 && buffer.writableBytes() == 32 &&
+                std::string(buffer.peek(), 4) == "ijkl", "bounded reservation");
+    bool rejected = false;
+    try { buffer.reserveWritableBytes(std::numeric_limits<size_t>::max()); }
+    catch (const std::bad_alloc &) { rejected = true; }
+    require(rejected && buffer.readableBytes() == 4, "reservation overflow");
+}
+
+void testBatchedConnectionDestruction() {
+    trantor::EventLoop loop;
+    constexpr size_t count = 130;
+    std::vector<std::shared_ptr<trantor::TcpConnectionImpl>> connections;
+    std::array<int, count> peers{};
+    unsigned disconnected = 0;
+    for (size_t i = 0; i < count; ++i) {
+        int pair[2];
+        require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "destroy socketpair");
+        peers[i] = pair[1];
+        auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+            &loop, pair[0], trantor::InetAddress());
+        conn->setConnectionCallback([&](const auto &c) {
+            if (!c->connected()) ++disconnected;
+        });
+        conn->connectEstablished();
+        connections.push_back(std::move(conn));
+    }
+    std::thread producer([&] {
+        for (const auto &conn : connections) loop.queueConnectionDestruction(conn);
+    });
+    producer.join();
+    require(disconnected == 0, "connection destroyed synchronously");
+    loop.queueInLoop([&] { loop.quit(); });
+    loop.loop();
+    require(disconnected == count, "batched destruction lost connections on quit");
+    connections.clear();
+    for (int fd : peers) close(fd);
+}
+
 void testTrantorIoLimits() {
     constexpr size_t budget = 65536;
     char path[] = "/tmp/bh-trantor-XXXXXX";
@@ -850,5 +925,8 @@ int main() {
     testMsgBufferPooledStorage();
     testReadBufferRetention();
     testReadFdNonBlocking();
+    testSmallReadvBudget();
+    testBoundedReservation();
+    testBatchedConnectionDestruction();
     testTrantorIoLimits();
 }

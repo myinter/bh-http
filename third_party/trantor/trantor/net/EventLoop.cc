@@ -18,6 +18,7 @@
 // Author: Tao An
 
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/TcpConnection.h>
 #include <trantor/utils/Logger.h>
 
 #include "Poller.h"
@@ -76,10 +77,10 @@ EventLoop::EventLoop()
       poller_(Poller::newPoller(this)),
       currentActiveChannel_(nullptr),
       eventHandling_(false),
-      timerQueue_(new TimerQueue(this)),
+      timerQueue_(make_segmented_unique<TimerQueue>(this)),
 #ifdef __linux__
       wakeupFd_(createEventfd()),
-      wakeupChannelPtr_(new Channel(this, wakeupFd_)),
+      wakeupChannelPtr_(make_segmented_unique<Channel>(this, wakeupFd_)),
 #endif
       threadLocalLoopPtr_(&t_loopInThisThread)
 {
@@ -91,7 +92,9 @@ EventLoop::EventLoop()
     t_loopInThisThread = this;
     activeChannels_.reserve(256);
 #ifdef __linux__
-    wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
+    wakeupChannelPtr_->setRawCallbacks(
+        this, [](void *owner) { static_cast<EventLoop *>(owner)->wakeupRead(); },
+        nullptr, nullptr, nullptr);
     wakeupChannelPtr_->enableReading();
 #elif !defined _WIN32
 #ifdef __APPLE__
@@ -102,9 +105,10 @@ EventLoop::EventLoop()
     assert(!r);
     fcntl(wakeupFd_[0], F_SETFL, O_NONBLOCK | O_CLOEXEC);
     fcntl(wakeupFd_[1], F_SETFL, O_NONBLOCK | O_CLOEXEC);
-    wakeupChannelPtr_ =
-        std::unique_ptr<Channel>(new Channel(this, wakeupFd_[0]));
-    wakeupChannelPtr_->setReadCallback(std::bind(&EventLoop::wakeupRead, this));
+    wakeupChannelPtr_ = make_segmented_unique<Channel>(this, wakeupFd_[0]);
+    wakeupChannelPtr_->setRawCallbacks(
+        this, [](void *owner) { static_cast<EventLoop *>(owner)->wakeupRead(); },
+        nullptr, nullptr, nullptr);
     wakeupChannelPtr_->enableReading();
 #else
     poller_->setEventCallback([this](uint64_t event) {
@@ -180,8 +184,39 @@ void EventLoop::removeChannel(Channel *channel)
     // A queued task may destroy a channel between two ready callbacks.
     // Remember its address without dereferencing it until this batch ends.
     if (eventHandling_)
-        removedDuringDispatch_.insert(channel);
+        rememberRemoved(channel);
     poller_->removeChannel(channel);
+}
+
+bool EventLoop::wasRemoved(Channel *channel) const
+{
+    if (removedCount_ > removedInline_.size())
+        return removedOverflow_->find(channel) != removedOverflow_->end();
+    return std::find(removedInline_.begin(), removedInline_.begin() + removedCount_,
+                     channel) != removedInline_.begin() + removedCount_;
+}
+
+void EventLoop::rememberRemoved(Channel *channel)
+{
+    if (wasRemoved(channel)) return;
+    if (removedCount_ < removedInline_.size())
+    {
+        removedInline_[removedCount_++] = channel;
+        return;
+    }
+    if (removedCount_ == removedInline_.size())
+    {
+        if (!removedOverflow_) removedOverflow_.emplace(BlockMemPool::global());
+        for (auto *entry : removedInline_) removedOverflow_->try_emplace(entry, true);
+        ++removedCount_;
+    }
+    removedOverflow_->try_emplace(channel, true);
+}
+
+void EventLoop::clearRemoved() noexcept
+{
+    if (removedCount_ > removedInline_.size()) removedOverflow_->clear();
+    removedCount_ = 0;
 }
 
 bool EventLoop::setSchedulingOptions(const SchedulingOptions &options)
@@ -278,31 +313,28 @@ void EventLoop::loop()
             if (scheduling_.adaptiveIoBudgets)
             {
                 ioReadyCount_ = activeChannels_.size();
-                ioTaskPressure_ = !localFuncs_.empty() || !funcs_.empty();
+                ioTaskPressure_ = !localFuncs_.empty() || hasRemoteTasks();
             }
-            // Timers can remove channels returned by this poll as well.
-            eventHandling_ = true;
-            dispatchStart_ = std::chrono::steady_clock::now();
-            dispatchedSinceYield_ = 0;
-            auto dispatchCleanup = makeScopeExit([this] {
-                currentActiveChannel_ = nullptr;
-                eventHandling_ = false;
-                removedDuringDispatch_.clear();
-            });
+            { // Timers and queued tasks can remove channels from this poll.
+                eventHandling_ = true;
+                if (activeChannels_.size() >= 32)
+                    dispatchStart_ = std::chrono::steady_clock::now();
+                dispatchedSinceYield_ = 0;
+                auto dispatchCleanup = makeScopeExit([this] {
+                    currentActiveChannel_ = nullptr;
+                    eventHandling_ = false;
+                    clearRemoved();
+                });
 #ifndef __linux__
-            timerQueue_->processTimers();
+                timerQueue_->processTimers();
 #endif
-            BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
-            {
-            for (auto *channel : activeChannels_)
-            {
-                if (quit_.load(std::memory_order_relaxed)) break;
-                if (!dispatchChannel(channel)) break;
+                BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
+                for (auto *channel : activeChannels_)
+                {
+                    if (!dispatchChannel(channel)) break;
+                }
+                BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
             }
-            }
-            BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
-            eventHandling_ = false;
-            removedDuringDispatch_.clear();
             // std::cout << "looping" << endl;
             pendingFunctions = doRunInLoopFuncs();
         }
@@ -337,8 +369,7 @@ void EventLoop::loop()
 bool EventLoop::dispatchChannel(Channel *channel)
 {
     if (quit_.load(std::memory_order_relaxed)) return false;
-    if (!removedDuringDispatch_.empty() &&
-        removedDuringDispatch_.find(channel) != removedDuringDispatch_.end())
+    if (removedCount_ && wasRemoved(channel))
         return true;
     currentActiveChannel_ = channel;
     channel->handleEvent();
@@ -346,7 +377,7 @@ bool EventLoop::dispatchChannel(Channel *channel)
     // Sample the clock and queue only every 32 callbacks on the hot path.
     if (++dispatchedSinceYield_ < 32) return true;
     const auto now = std::chrono::steady_clock::now();
-    if (!localFuncs_.empty() || !funcs_.empty() || now - dispatchStart_ >= scheduling_.eventBudget)
+    if (!localFuncs_.empty() || hasRemoteTasks() || now - dispatchStart_ >= scheduling_.eventBudget)
     {
         // Keep consuming this poll result. Returning to poll here can
         // repeatedly favor the same ready descriptors and starve the tail.
@@ -394,6 +425,48 @@ void EventLoop::queueInLoop(Func &&cb)
     {
         wakeup();
     }
+}
+
+void EventLoop::queueConnectionDestruction(const TcpConnectionPtr &connection)
+{
+    std::lock_guard lock(destructionMutex_);
+    pendingDestructions_.push_back(connection);
+    if (!destructionScheduled_)
+    {
+        try
+        {
+            queueInLoop([this] { drainConnectionDestructions(); });
+            destructionScheduled_ = true;
+        }
+        catch (...)
+        {
+            pendingDestructions_.pop_back();
+            throw;
+        }
+    }
+}
+
+void EventLoop::drainConnectionDestructions()
+{
+    std::array<TcpConnectionPtr, 64> batch;
+    size_t count = 0;
+    {
+        std::lock_guard lock(destructionMutex_);
+        while (count < batch.size() && destructionIndex_ < pendingDestructions_.size())
+            batch[count++] = std::move(pendingDestructions_[destructionIndex_++]);
+        if (destructionIndex_ == pendingDestructions_.size())
+        {
+            pendingDestructions_.clear();
+            destructionIndex_ = 0;
+            destructionScheduled_ = false;
+        }
+        else
+        {
+            // Keep each task bounded so other I/O and tasks can make progress.
+            queueInLoop([this] { drainConnectionDestructions(); });
+        }
+    }
+    for (size_t i = 0; i < count; ++i) batch[i]->connectDestroyed();
 }
 
 TimerId EventLoop::runAt(const Date &time, const Func &cb)
@@ -458,9 +531,21 @@ void EventLoop::invalidateTimer(TimerId id)
     if (isRunning() && timerQueue_)
         timerQueue_->invalidateTimer(id);
 }
+bool EventLoop::takeRemoteTask(QueuedTask &task)
+{
+    if (remoteIndex_ == remoteCount_)
+    {
+        remoteCount_ = funcs_.dequeueBatch(remoteTasks_.data(), remoteTasks_.size());
+        remoteIndex_ = 0;
+    }
+    if (remoteIndex_ == remoteCount_) return false;
+    task = std::move(remoteTasks_[remoteIndex_++]);
+    return true;
+}
+
 bool EventLoop::doRunInLoopFuncs(bool drainAll)
 {
-    if (localFuncs_.empty() && funcs_.empty()) return false;
+    if (localFuncs_.empty() && !hasRemoteTasks()) return false;
     // Bound a busy producer's impact on I/O and timers. A nonblocking poll
     // follows a full batch even if the queue becomes empty at the boundary.
     static constexpr size_t kMaxTasksPerTurn = 1024;
@@ -488,7 +573,7 @@ bool EventLoop::doRunInLoopFuncs(bool drainAll)
                 --localRemaining;
                 haveTask = true;
                 preferLocal = false;
-            } else if (funcs_.dequeue(task)) {
+            } else if (takeRemoteTask(task)) {
                 haveTask = true;
                 preferLocal = true;
             } else if (localRemaining) {
@@ -528,7 +613,7 @@ bool EventLoop::doRunInLoopFuncs(bool drainAll)
         }
         TRANTOR_IO_MAX(maxTaskBatch, batch);
     }
-    return !localFuncs_.empty();
+    return !localFuncs_.empty() || remoteIndex_ < remoteCount_;
 }
 void EventLoop::wakeup()
 {

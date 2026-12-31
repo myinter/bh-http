@@ -331,6 +331,70 @@ void testPipelinedZeroCopyBody() {
     check(echo.body() == payload);
 }
 
+void testOwnedRequestLifetime() {
+    HttpParser parser;
+    trantor::MsgBuffer buffer;
+    const std::string head = "POST /a?q=hello%20world HTTP/1.1\r\nHost: example\r\nContent-Length: 4\r\n\r\n";
+    buffer.append(head.data(), head.size());
+    OwnedParsedRequest first;
+    check(parser.parseOneOwned(buffer, first) == ParseStatus::NeedMore);
+    buffer.append("bodyGET /next HTTP/1.1\r\nHost: example\r\n\r\n");
+    check(parser.parseOneOwned(buffer, first) == ParseStatus::Complete);
+    auto *address = first.request.get();
+    OwnedParsedRequest second;
+    check(parser.parseOneOwned(buffer, second) == ParseStatus::Complete);
+    check(second.request.get() != address && second.request->path() == "/next");
+    std::thread worker([slot = std::move(first.request), address]() mutable {
+        check(slot.get() == address);
+        check(slot->path() == "/a" && slot->queryParam("q") == "hello world");
+        check(slot->header("host") == "example" && slot->body() == "body");
+        slot.reset();
+        auto reused = RequestPool::acquireHandle(Method::Get, "/fresh");
+        check(reused.get() == address && reused->path() == "/fresh");
+        check(reused->body().empty() && reused->queryCount() == 0 && reused->header("host").empty());
+    });
+    worker.join();
+    parser.reset();
+    check(second.request->path() == "/next");
+
+    Request source(Method::Get, "/abc");
+    source.params().add("name", source.path().substr(1));
+    Request copied = source;
+    Request moved = std::move(source);
+    source.resetForReuse();
+    check(copied.params().get("name") == "abc");
+    check(moved.params().get("name") == "abc");
+}
+
+void testLateRequestReturn() {
+    // The handle is initialized before the pool's TLS cache. Its destructor
+    // therefore runs after that cache has retired on thread exit.
+    std::thread worker([] {
+        thread_local RequestPool::Handle late;
+        late = RequestPool::acquireHandle(Method::Get, "/late");
+    });
+    worker.join();
+    auto next = RequestPool::acquireHandle(Method::Get, "/next");
+    check(next->path() == "/next");
+}
+
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+void testRequestPoolStatistics() {
+    RequestPool::trimStatisticsCaches();
+    RequestPool::resetStatistics();
+    std::vector<RequestPool::Handle> slots;
+    for (int i = 0; i < 320; ++i) slots.push_back(RequestPool::acquireHandle(Method::Get, "/"));
+    std::thread worker([slot = std::move(slots.back())]() mutable { slot.reset(); });
+    slots.pop_back();
+    worker.join();
+    slots.clear();
+    const auto stats = RequestPool::statistics();
+    check(stats.created == 320 && stats.crossThreadReturns == 1);
+    check(stats.globalEmpty >= 320 && stats.overflowDestroyed > 0);
+    RequestPool::trimStatisticsCaches();
+}
+#endif
+
 #ifndef _WIN32
 void testFileChunkReads() {
     char name[] = "/tmp/bh-file-read-XXXXXX";
@@ -405,6 +469,11 @@ int main() {
     testPrivateEchoPrefix();
     testPlaintextReuse();
     testPipelinedZeroCopyBody();
+    testOwnedRequestLifetime();
+    testLateRequestReturn();
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    testRequestPoolStatistics();
+#endif
     testBorrowedBodyDetach();
     testSharedBodyFallback();
 #ifndef _WIN32

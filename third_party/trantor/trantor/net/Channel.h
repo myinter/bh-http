@@ -21,6 +21,7 @@
 #include <functional>
 #include <assert.h>
 #include <memory>
+#include <cstdint>
 namespace trantor
 {
 class EventLoop;
@@ -362,6 +363,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
     const int fd_;
     int events_;
     int revents_;
+#if (defined(__unix__) && !defined(__linux__)) || defined(__APPLE__)
+    // Used only by kqueue to merge filters from the current poll.
+    std::uint64_t kqueueBatch_ = 0;
+#endif
     int index_;
     int registeredEvents_{-1};
     bool addedToLoop_{false};

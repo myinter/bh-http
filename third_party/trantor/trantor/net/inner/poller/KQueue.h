@@ -37,7 +37,7 @@ class KQueue : public Poller
   public:
     explicit KQueue(EventLoop *loop);
     virtual ~KQueue();
-    virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
+    virtual void poll(int timeoutMs, PooledChannelList *activeChannels) override;
     void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;
@@ -59,10 +59,11 @@ class KQueue : public Poller
     static const int kInitEventListSize = 16;
     int kqfd_;
     EventList events_;
+    std::uint64_t batch_ = 0;
     using ChannelMap = PooledHashMap<int, std::pair<int, Channel *>>;
     ChannelMap channels_{BlockMemPool::global()};
 
-    void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
+    void fillActiveChannels(int numEvents, PooledChannelList *activeChannels);
     void update(Channel *channel);
 #endif
 };

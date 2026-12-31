@@ -1,52 +1,25 @@
 #include <trantor/net/Resolver.h>
 #include <iostream>
-void dns(const std::shared_ptr<trantor::Resolver> &resolver)
+
+void dns(const std::shared_ptr<trantor::Resolver>& resolver)
 {
-    auto now = trantor::Date::now();
-    resolver->resolve("www.baidu.com", [now](const trantor::InetAddress &addr) {
-        auto interval = trantor::Date::now().microSecondsSinceEpoch() -
-                        now.microSecondsSinceEpoch();
-        std::cout << "baidu:" << addr.toIp() << " " << interval / 1000 << "ms"
-                  << std::endl;
-    });
-    resolver->resolve("www.baidu.com",
-                      [now](const std::vector<trantor::InetAddress> &addrs) {
-                          auto interval =
-                              trantor::Date::now().microSecondsSinceEpoch() -
-                              now.microSecondsSinceEpoch();
-                          for (auto &addr : addrs)
-                              std::cout << "baidu:" << addr.toIp() << " "
-                                        << interval / 1000 << "ms" << std::endl;
-                      });
-    resolver->resolve("www.google.com",
-                      [now](const trantor::InetAddress &addr) {
-                          auto interval =
-                              trantor::Date::now().microSecondsSinceEpoch() -
-                              now.microSecondsSinceEpoch();
-                          std::cout << "google:" << addr.toIp() << " "
-                                    << interval / 1000 << "ms" << std::endl;
-                      });
-    resolver->resolve("www.sina.com", [now](const trantor::InetAddress &addr) {
-        auto interval = trantor::Date::now().microSecondsSinceEpoch() -
-                        now.microSecondsSinceEpoch();
-        std::cout << "sina:" << addr.toIp() << " " << interval / 1000 << "ms"
-                  << std::endl;
-    });
-    resolver->resolve("www.xjfisfjaskfeiakdjfg.com",
-                      [now](const trantor::InetAddress &addr) {
-                          auto interval =
-                              trantor::Date::now().microSecondsSinceEpoch() -
-                              now.microSecondsSinceEpoch();
-                          std::cout << "bad address:" << addr.toIp() << " "
-                                    << interval / 1000 << "ms" << std::endl;
-                      });
-    resolver->resolve("localhost", [now](const trantor::InetAddress &addr) {
-        auto interval = trantor::Date::now().microSecondsSinceEpoch() -
-                        now.microSecondsSinceEpoch();
-        std::cout << "localhost:" << addr.toIp() << " " << interval / 1000
-                  << "ms" << std::endl;
-    });
+    const auto now = trantor::Date::now();
+    for (const auto* hostname : {"www.baidu.com", "www.google.com",
+                                 "www.sina.com", "www.xjfisfjaskfeiakdjfg.com",
+                                 "localhost"})
+    {
+        resolver->resolve(hostname, [now, hostname](const trantor::Resolver::PooledResults& addresses) {
+            const auto elapsed = trantor::Date::now().microSecondsSinceEpoch() -
+                                 now.microSecondsSinceEpoch();
+            if (addresses.empty())
+                std::cout << hostname << ": no addresses" << std::endl;
+            for (const auto& address : addresses)
+                std::cout << hostname << ": " << address.toIp() << " "
+                          << elapsed / 1000 << "ms" << std::endl;
+        });
+    }
 }
+
 int main()
 {
     trantor::EventLoop loop;

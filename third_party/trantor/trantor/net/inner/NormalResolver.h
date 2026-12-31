@@ -6,29 +6,24 @@
 // Author: Tao An
 
 #pragma once
-#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <trantor/utils/SmartSync.h>
 #include <trantor/net/Resolver.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/ConcurrentTaskQueue.h>
 #include <memory>
-#include <vector>
 #include <thread>
 
 namespace trantor
 {
-constexpr size_t kResolveBufferLength{16 * 1024};
 class NormalResolver : public Resolver,
                        public NonCopyable,
                        public std::enable_shared_from_this<NormalResolver>
 {
   public:
-    virtual void resolve(const std::string& hostname,
-                         const Callback& callback) override;
-    virtual void resolve(const std::string& hostname,
-                         const ResolverResultsCallback& callback) override;
-    explicit NormalResolver(size_t timeout)
-        : timeout_(timeout), resolveBuffer_(BlockMemPool::global(), kResolveBufferLength)
+    void resolve(std::string_view hostname, PooledResultsCallback callback) override;
+    explicit NormalResolver(size_t timeout) : timeout_(timeout)
     {
     }
     virtual ~NormalResolver()
@@ -36,18 +31,13 @@ class NormalResolver : public Resolver,
     }
 
   private:
-    static std::unordered_map<
-        std::string,
-        std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,
-                  trantor::Date>>&
-    globalCache()
+    using DnsCache = PooledHashMap<PooledString,
+        std::pair<std::shared_ptr<const PooledResults>, Date>,
+        PooledStringHash, PooledStringEqual>;
+    static DnsCache& globalCache()
     {
-        static std::unordered_map<
-            std::string,
-            std::pair<std::shared_ptr<std::vector<trantor::InetAddress>>,
-                      trantor::Date>>
-            dnsCache_;
-        return dnsCache_;
+        static DnsCache cache{BlockMemPool::global()};
+        return cache;
     }
     static SmartLock& globalMutex()
     {
@@ -64,6 +54,5 @@ class NormalResolver : public Resolver,
         return queue;
     }
     const size_t timeout_;
-    PooledVector<char> resolveBuffer_;
 };
 }  // namespace trantor

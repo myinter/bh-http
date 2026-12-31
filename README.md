@@ -427,6 +427,12 @@ server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispat
 
 直接使用 `HttpParser` 时，可在两次请求之间设置 `setBodyConsumer`。回调在解析线程收到已验证请求头和一段正文，返回 `true` 表示已消费；返回 `false` 时 `parseOne` 返回 `BodyBlocked` 且不消费这段数据。调用方应暂停接收，并在消费者可写时使用同一 `MsgBuffer` 再次解析。`Complete` 表示正文结束，且该请求的 `body()` 为空；回调中的视图仅在回调期间有效。正文长度限制对流模式同样生效。
 
+HTTP/1 服务端使用 `parseOneOwned` 转移 `RequestPool::Handle`。句柄独占稳定地址的请求，析构时归还池；可以跨线程转移。`parseOne` 和 `parse` 仍返回按值请求。同步路由和 Worker 保持请求地址稳定；现有异步处理器的签名按值接收 `Request`，调用该接口时仍需移动一次。请求中的视图仅在对应请求或其独立正文所有者存活时有效。连接 IP 在首次需要时格式化并缓存，每个请求持有自己的副本。
+
+Trantor 的 `getContextRaw` 仅供连接所属事件循环在上下文不会被替换或清除期间借用；跨线程或延迟任务使用 `getContext` 获取强引用。bh-http 在接收和写完成回调中记录借用深度。同步关闭会在最外层借用结束后清除上下文，避免额外的事件队列任务。
+
+请求池的按值接口和句柄接口共享同一组缓存。性能统计通过 CMake 的 `BH_HTTP_REQUEST_POOL_STATS=ON` 启用，默认关闭。构建 `http-parser-bench` 后可运行 `http-parser-bench 10000 all`，也可指定 `parser-value`、`parser-owned`、`parser-owned-pipeline`、`parser-owned-worker`、`parser-owned-worker-multi`、`parser-owned-large-header`、`parser-owned-large-body` 或 `parser-owned-mixed`。多线程模式使用四组独立的解析线程和 Worker。统计包含请求槽获取、跨线程归还、全局获取争用和溢出销毁。驻留字节包含请求对象和字符串及正文容量，不包含哈希表和分配器开销。统计本身会影响性能，吞吐测量请同时使用关闭统计的构建。`http-pipeline-bench --mixed 2000` 测量普通连接在不同流水线负载下的延迟。
+
 该接口目前只面向直接使用 HTTP/1 解析器的调用方，尚未接入 `Server` 路由或 HTTP/2、HTTP/3 接收端。
 
 ## 协程原生异步客户端（Coroutine-Native Async Clients）

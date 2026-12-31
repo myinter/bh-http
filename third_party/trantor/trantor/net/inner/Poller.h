@@ -36,7 +36,7 @@ class Poller : NonCopyable
     {
         ownerLoop_->assertInLoopThread();
     }
-    virtual void poll(int timeoutMs, ChannelList *activeChannels) = 0;
+    virtual void poll(int timeoutMs, PooledChannelList *activeChannels) = 0;
     virtual void setReadyBatchLimit(size_t) {}
     virtual void updateChannel(Channel *channel) = 0;
     virtual void removeChannel(Channel *channel) = 0;
@@ -52,7 +52,7 @@ class Poller : NonCopyable
     virtual void resetAfterFork()
     {
     }
-    static Poller *newPoller(EventLoop *loop);
+    static std::shared_ptr<Poller> newPoller(EventLoop *loop);
 
   private:
     EventLoop *ownerLoop_;

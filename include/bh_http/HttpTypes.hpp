@@ -13,6 +13,7 @@
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +94,23 @@ public:
     std::size_t size() const noexcept { return count_; }
     bool empty() const noexcept { return count_ == 0; }
 
+    // Route values may point into Request::target_. SSO moves change its
+    // address, so preserve offsets when a public by-value API moves a request.
+    void rebind(std::string_view before, std::string_view after) noexcept {
+        const auto begin = reinterpret_cast<std::uintptr_t>(before.data());
+        const auto rebase = [&](std::string_view value) {
+            const auto address = reinterpret_cast<std::uintptr_t>(value.data());
+            if (address >= begin && address - begin <= before.size() &&
+                value.size() <= before.size() - (address - begin))
+                return after.substr(address - begin, value.size());
+            return value;
+        };
+        for (std::size_t i = 0; i < count_; ++i) {
+            entries_[i].first = rebase(entries_[i].first);
+            entries_[i].second = rebase(entries_[i].second);
+        }
+    }
+
 private:
     std::array<std::pair<std::string_view, std::string_view>, kMaxParams> entries_{};
     std::size_t count_ = 0;
@@ -149,6 +167,76 @@ public:
 
     Request(Method method = Method::Get, std::string_view target = "/")
         : method_(method), target_(target, BlockMemPool::global()) {}
+
+    Request(const Request& other) : Request() { *this = other; }
+    Request& operator=(const Request& other) {
+        if (this == &other) return *this;
+        method_ = other.method_;
+        target_ = other.target_;
+        body_ = other.body_;
+        binaryBody_ = other.binaryBody_;
+        borrowedBody_ = other.borrowedBody_;
+        borrowedBodyOwner_ = other.borrowedBodyOwner_;
+        remoteIp_ = other.remoteIp_;
+        headerArena_ = other.headerArena_;
+        flatHeaders_ = other.flatHeaders_;
+        queryArena_ = other.queryArena_;
+        flatQueries_ = other.flatQueries_;
+        flatHeaderCount_ = other.flatHeaderCount_;
+        flatQueryCount_ = other.flatQueryCount_;
+        usingHeaderMap_ = other.usingHeaderMap_;
+        usingQueryMap_ = other.usingQueryMap_;
+        headers_ = other.headers_;
+        query_ = other.query_;
+        params_ = other.params_;
+        params_.rebind(other.target_.view(), target_.view());
+        return *this;
+    }
+    Request(Request&& other) noexcept
+        : method_(other.method_),
+          flatHeaderCount_(std::exchange(other.flatHeaderCount_, 0)),
+          flatQueryCount_(std::exchange(other.flatQueryCount_, 0)),
+          usingHeaderMap_(std::exchange(other.usingHeaderMap_, false)),
+          usingQueryMap_(std::exchange(other.usingQueryMap_, false)),
+          target_(std::move(other.target_)), body_(std::move(other.body_)),
+          binaryBody_(std::move(other.binaryBody_)),
+          borrowedBody_(std::exchange(other.borrowedBody_, std::nullopt)),
+          borrowedBodyOwner_(std::move(other.borrowedBodyOwner_)),
+          remoteIp_(std::move(other.remoteIp_)), headerArena_(std::move(other.headerArena_)),
+          flatHeaders_(other.flatHeaders_), queryArena_(std::move(other.queryArena_)),
+          flatQueries_(other.flatQueries_), headers_(std::move(other.headers_)),
+          query_(std::move(other.query_)), params_(other.params_) {
+        // A heap target kept its address; an inline target moved from the
+        // source's inline storage and needs its views rebased.
+        if (target_.isInline())
+            params_.rebind(std::string_view(other.target_.data(), target_.size()), target_.view());
+        other.params_.clear();
+    }
+    Request& operator=(Request&& other) {
+        if (this == &other) return *this;
+        const auto oldTarget = other.target_.view();
+        method_ = other.method_;
+        target_ = std::move(other.target_);
+        body_ = std::move(other.body_);
+        binaryBody_ = std::move(other.binaryBody_);
+        borrowedBody_ = std::exchange(other.borrowedBody_, std::nullopt);
+        borrowedBodyOwner_ = std::move(other.borrowedBodyOwner_);
+        remoteIp_ = std::move(other.remoteIp_);
+        headerArena_ = std::move(other.headerArena_);
+        flatHeaders_ = other.flatHeaders_;
+        queryArena_ = std::move(other.queryArena_);
+        flatQueries_ = other.flatQueries_;
+        flatHeaderCount_ = std::exchange(other.flatHeaderCount_, 0);
+        flatQueryCount_ = std::exchange(other.flatQueryCount_, 0);
+        usingHeaderMap_ = std::exchange(other.usingHeaderMap_, false);
+        usingQueryMap_ = std::exchange(other.usingQueryMap_, false);
+        headers_ = std::move(other.headers_);
+        query_ = std::move(other.query_);
+        params_ = other.params_;
+        params_.rebind(oldTarget, target_.view());
+        other.params_.clear();
+        return *this;
+    }
 
     Method method() const noexcept { return method_; }
     void setMethod(Method m) noexcept { method_ = m; }
@@ -544,6 +632,11 @@ private:
     mutable PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{
         BlockMemPool::global()};
     PathParams params_;
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    // Diagnostic ownership marker. Copying or moving a Request never transfers
+    // the slot's marker.
+    std::uint64_t poolOrigin_ = 0;
+#endif
 };
 
 // Two-tier keep-alive reuse pool for bh_http::Request:
@@ -558,64 +651,214 @@ public:
     static constexpr std::size_t kBatchSize = 8;
     static constexpr std::size_t kGlobalMax = 256;
 
-    static Request acquire(Method method = Method::Get, std::string_view target = "/") {
-        // Ensure global BlockMemPool is initialized before thread_local cache so destruction order is safe.
-        (void)BlockMemPool::global();
-        auto& tls = tlsCache();
-        if (tls.empty()) {
-            auto& g = globalPool();
-            std::lock_guard<std::mutex> lock(g.mu);
-            const std::size_t take = std::min(kBatchSize, g.items.size());
-            for (std::size_t i = 0; i < take; ++i) {
-                tls.push_back(std::move(g.items.back()));
-                g.items.pop_back();
-            }
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    struct Statistics {
+        std::uint64_t acquisitions, tlsHits, globalFetches, globalEmpty, created,
+            overflowDestroyed, crossThreadReturns, contendedFetches;
+    };
+    struct Retained {
+        std::size_t localSlots, globalSlots, localBytes, globalBytes;
+    };
+    // Reset only while no requests are using the pool.
+    static void resetStatistics() noexcept {
+        auto& s = stats();
+        s.acquisitions = 0; s.tlsHits = 0; s.globalFetches = 0; s.globalEmpty = 0;
+        s.created = 0; s.overflowDestroyed = 0; s.crossThreadReturns = 0; s.contendedFetches = 0;
+    }
+    static Statistics statistics() noexcept {
+        auto& s = stats();
+        return {s.acquisitions.load(), s.tlsHits.load(), s.globalFetches.load(),
+                s.globalEmpty.load(), s.created.load(), s.overflowDestroyed.load(),
+                s.crossThreadReturns.load(), s.contendedFetches.load()};
+    }
+    // Local values describe the calling thread. Byte counts include the
+    // Request and retained string/body capacity, excluding map/allocator overhead.
+    static Retained retained() {
+        Retained result{};
+        if (!cacheRetired_) {
+            auto& local = handleCache();
+            result.localSlots = local.count;
+            for (std::size_t i = 0; i < local.count; ++i) result.localBytes += slotBytes(*local.items[i]);
         }
-        if (!tls.empty()) {
-            Request req = std::move(tls.back());
-            tls.pop_back();
-            // release() already discarded owners, fields and oversized buffers.
-            req.setMethod(method);
-            if (!target.empty()) req.target_ = target;
-            return req;
+        auto& global = globalHandles();
+        std::lock_guard lock(global.mu);
+        result.globalSlots = global.count;
+        for (std::size_t i = 0; i < global.count; ++i) result.globalBytes += slotBytes(*global.items[i]);
+        return result;
+    }
+    // Benchmark setup only. Call after joining all pool users.
+    static void trimStatisticsCaches() {
+        if (!cacheRetired_) {
+            auto& local = handleCache();
+            while (local.count) destroy_segmented_raw(local.items[--local.count]);
         }
-        return Request(method, target);
+        auto& global = globalHandles();
+        std::lock_guard lock(global.mu);
+        while (global.count) destroy_segmented_raw(global.items[--global.count]);
+        global.available.store(0, std::memory_order_relaxed);
+    }
+#endif
+
+    // Stable, exclusive ownership for the server's HTTP/1 path. Slots come
+    // from the global object pool so a Worker may return them on another thread.
+    struct HandleDeleter {
+        void operator()(Request* request) const noexcept { releaseHandle(request); }
+    };
+    using Handle = std::unique_ptr<Request, HandleDeleter>;
+
+    static Handle acquireHandle(Method method, std::string_view target) {
+        Request* slot = takeSlot();
+        if (!slot) {
+            slot = make_segmented_raw<Request>(method, std::string_view{});
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+            stats().created.fetch_add(1, std::memory_order_relaxed);
+#endif
+        }
+        Handle result(slot);
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        slot->poolOrigin_ = threadId();
+#endif
+        result->setMethod(method);
+        if (!target.empty()) result->target_ = target;
+        return result;
     }
 
-    static void release(Request&& req) {
-        (void)BlockMemPool::global();
-        req.resetForReuse(Method::Get, {});
-        auto& tls = tlsCache();
-        if (tls.size() < kTlsMax) {
-            tls.push_back(std::move(req));
-            return;
-        }
-        auto& g = globalPool();
-        std::lock_guard<std::mutex> lock(g.mu);
-        if (g.items.size() < kGlobalMax) {
-            g.items.push_back(std::move(req));
-            const std::size_t flushCount = std::min(kBatchSize, tls.size());
-            for (std::size_t i = 0; i < flushCount && g.items.size() < kGlobalMax; ++i) {
-                g.items.push_back(std::move(tls.back()));
-                tls.pop_back();
-            }
+    static Request acquire(Method method = Method::Get, std::string_view target = "/") {
+        auto slot = acquireHandle(method, target);
+        Request result(std::move(*slot));
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        result.poolOrigin_ = threadId();
+#endif
+        return result;
+    }
+
+    static void release(Request&& req) noexcept {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        if (req.poolOrigin_ && req.poolOrigin_ != threadId()) stats().crossThreadReturns.fetch_add(1, std::memory_order_relaxed);
+#endif
+        // Returning a value may need a new slot when all caches are empty.
+        // Allocation failure must not escape a request recycler's destructor.
+        try {
+            auto slot = acquireHandle(Method::Get, {});
+            *slot = std::move(req);
+        } catch (...) {
+            // The caller still owns req and will destroy it normally.
         }
     }
 
 private:
-    struct GlobalPool {
-        std::mutex mu;
-        PooledVector<Request> items{BlockMemPool::global()};
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    struct Counters {
+        std::atomic<std::uint64_t> acquisitions{0}, tlsHits{0}, globalFetches{0}, globalEmpty{0},
+            created{0}, overflowDestroyed{0}, crossThreadReturns{0}, contendedFetches{0};
     };
-
-    static GlobalPool& globalPool() {
-        static GlobalPool pool;
-        return pool;
+    static Counters& stats() noexcept { static Counters counters; return counters; }
+    static std::uint64_t threadId() noexcept {
+        static std::atomic<std::uint64_t> next{1};
+        thread_local const auto id = next.fetch_add(1, std::memory_order_relaxed);
+        return id;
     }
-
-    static PooledVector<Request>& tlsCache() {
-        thread_local PooledVector<Request> cache{BlockMemPool::global()};
+    static std::size_t slotBytes(const Request& r) noexcept {
+        std::size_t bytes = sizeof(Request);
+        for (const auto* s : {&r.target_, &r.body_, &r.remoteIp_, &r.headerArena_, &r.queryArena_})
+            if (!s->isInline()) bytes += s->capacity() + 1;
+        if (r.binaryBody_) bytes += r.binaryBody_->capacity();
+        return bytes;
+    }
+#endif
+    // A different thread_local destructor may release a handle after this
+    // thread's cache has been destroyed. Such returns go directly to global.
+    inline static thread_local bool cacheRetired_ = false;
+    struct HandleCache {
+        std::array<Request*, kTlsMax> items{};
+        std::size_t count = 0;
+        ~HandleCache() {
+            cacheRetired_ = true;
+            while (count) destroy_segmented_raw(items[--count]);
+        }
+    };
+    struct GlobalHandles {
+        std::mutex mu;
+        std::array<Request*, kGlobalMax> items{};
+        std::size_t count = 0;
+        std::atomic<std::size_t> available{0};
+    };
+    static HandleCache& handleCache() {
+        thread_local HandleCache cache;
         return cache;
+    }
+    static GlobalHandles& globalHandles() {
+        // Intentionally lives until process exit. Its destructor is never
+        // called, so late TLS and coroutine destructors can still return slots.
+        static auto* pool = new GlobalHandles;
+        return *pool;
+    }
+    static Request* takeSlot() {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        stats().acquisitions.fetch_add(1, std::memory_order_relaxed);
+#endif
+        HandleCache* local = cacheRetired_ ? nullptr : &handleCache();
+        if (local && local->count) {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+            stats().tlsHits.fetch_add(1, std::memory_order_relaxed);
+#endif
+            return local->items[--local->count];
+        }
+        auto& global = globalHandles();
+        // A concurrent return may arrive just after this check. Creating a
+        // slot in that case is safe and avoids locking an empty pool.
+        if (!global.available.load(std::memory_order_relaxed)) {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+            stats().globalEmpty.fetch_add(1, std::memory_order_relaxed);
+#endif
+            return nullptr;
+        }
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        stats().globalFetches.fetch_add(1, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lock(global.mu, std::defer_lock);
+        if (!lock.try_lock()) { stats().contendedFetches.fetch_add(1, std::memory_order_relaxed); lock.lock(); }
+#else
+        std::lock_guard<std::mutex> lock(global.mu);
+#endif
+        if (!global.count) {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+            stats().globalEmpty.fetch_add(1, std::memory_order_relaxed);
+#endif
+            return nullptr;
+        }
+        Request* result = global.items[--global.count];
+        if (local)
+            while (local->count < kBatchSize && global.count)
+                local->items[local->count++] = global.items[--global.count];
+        global.available.store(global.count, std::memory_order_relaxed);
+        return result;
+    }
+    static void releaseHandle(Request* request) noexcept {
+        if (!request) return;
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        if (request->poolOrigin_ && request->poolOrigin_ != threadId()) stats().crossThreadReturns.fetch_add(1, std::memory_order_relaxed);
+#endif
+        request->resetForReuse(Method::Get, {});
+        HandleCache* local = cacheRetired_ ? nullptr : &handleCache();
+        if (local && local->count < kTlsMax) {
+            local->items[local->count++] = request;
+            return;
+        }
+        auto& global = globalHandles();
+        {
+            std::lock_guard<std::mutex> lock(global.mu);
+            if (global.count < kGlobalMax) {
+                global.items[global.count++] = request;
+                for (std::size_t i = 0; local && local->count && i < kBatchSize && global.count < kGlobalMax; ++i)
+                    global.items[global.count++] = local->items[--local->count];
+                global.available.store(global.count, std::memory_order_relaxed);
+                return;
+            }
+        }
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        stats().overflowDestroyed.fetch_add(1, std::memory_order_relaxed);
+#endif
+        destroy_segmented_raw(request);
     }
 };
 

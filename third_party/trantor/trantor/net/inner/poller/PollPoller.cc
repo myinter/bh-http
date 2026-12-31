@@ -51,7 +51,7 @@ PollPoller::~PollPoller()
 {
 }
 
-void PollPoller::poll(int timeoutMs, ChannelList* activeChannels)
+void PollPoller::poll(int timeoutMs, PooledChannelList* activeChannels)
 {
     // XXX pollfds_ shouldn't change
     int numEvents = ::poll(pollfds_.data(), pollfds_.size(), timeoutMs);
@@ -76,7 +76,7 @@ void PollPoller::poll(int timeoutMs, ChannelList* activeChannels)
 }
 
 void PollPoller::fillActiveChannels(int numEvents,
-                                    ChannelList* activeChannels) const
+                                    PooledChannelList* activeChannels) const
 {
     int processedEvents = 0;
     for (auto pfd : pollfds_)
@@ -178,7 +178,7 @@ PollPoller::PollPoller(EventLoop *loop) : Poller(loop)
 PollPoller::~PollPoller()
 {
 }
-void PollPoller::poll(int, ChannelList *)
+void PollPoller::poll(int, PooledChannelList *)
 {
 }
 void PollPoller::updateChannel(Channel *)

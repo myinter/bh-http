@@ -53,6 +53,35 @@ namespace
 std::atomic<std::size_t> globalBackpressureBytes{0};
 thread_local std::size_t loopBackpressureBytes = 0;
 
+// A TLS read can deliver several plaintext messages. Keep one owning
+// reference for that synchronous read instead of locking weak_this for every
+// message. Nested reads restore the previous scope; callbacks outside a read
+// still acquire their own reference.
+class TlsReadDispatch
+{
+  public:
+    explicit TlsReadDispatch(TcpConnectionImpl *owner) noexcept
+        : owner_(owner), previous_(current_) { current_ = this; }
+    ~TlsReadDispatch() { current_ = previous_; }
+    static const TcpConnectionPtr *ownerFor(TcpConnectionImpl *owner)
+    {
+        if (current_ && current_->owner_ == owner)
+        {
+            auto &conn = current_->connection_;
+            if (!conn) conn = owner->shared_from_this();
+            return &conn;
+        }
+        return nullptr;
+    }
+
+  private:
+    TcpConnectionImpl *owner_;
+    TcpConnectionPtr connection_;
+    TlsReadDispatch *previous_;
+    static thread_local TlsReadDispatch *current_;
+};
+thread_local TlsReadDispatch *TlsReadDispatch::current_ = nullptr;
+
 // Successful reads and inline writes can occur inside the same callback.
 // Stamp at callback exit, so a slow handler cannot cause an early idle close.
 class ActivityScope
@@ -312,6 +341,7 @@ void TcpConnectionImpl::readCallback()
             if (disconnected() || tlsProviderPtr_->writeNeedsRead) return;
         }
         const auto before = tlsProviderPtr_->received;
+        TlsReadDispatch dispatch(this);
         tlsProviderPtr_->recvData(nullptr);
         bytesReceived_ = tlsProviderPtr_->received;
         if (bytesReceived_ != before) extendLife();
@@ -320,6 +350,12 @@ void TcpConnectionImpl::readCallback()
         return;
     }
     const size_t kMaxReadBytesPerLoopTurn = loop_->ioByteBudget(fullReadStreak_ >= 3);
+    constexpr size_t bulkPayload = 16 * 1024 - MsgBuffer::kBufferOffset;
+    // A connection that recently filled large reads can reuse the bounded
+    // bulk size at the start of its next burst.
+    if (fullReadStreak_ >= 2 && !readBuffer_.readableBytes() &&
+        readBuffer_.writableBytes() < bulkPayload)
+        readBuffer_.reserveWritableBytes(bulkPayload);
 
     int ret = 0;
     size_t totalRead = 0;
@@ -409,11 +445,10 @@ void TcpConnectionImpl::readCallback()
         // 直接扩到 16 KiB 档位，避免每轮 ioctl(FIONREAD) 或逐级倍增扩容。
         if (fullReadStreak_ < 8)
             ++fullReadStreak_;
-        constexpr size_t bulkPayload = 16 * 1024 - MsgBuffer::kBufferOffset;
         const size_t have = readBuffer_.readableBytes();
         if (totalRead < kMaxReadBytesPerLoopTurn &&
-            fullReadStreak_ >= 3 && have < bulkPayload / 2)
-            readBuffer_.ensureWritableBytes(bulkPayload - have);
+            fullReadStreak_ >= 2 && have >= 1024 && have < bulkPayload / 2)
+            readBuffer_.reserveWritableBytes(bulkPayload - have);
     }
 
     if (totalRead > 0)
@@ -422,6 +457,7 @@ void TcpConnectionImpl::readCallback()
         bytesReceived_ += totalRead;
         if (tlsProviderPtr_)
         {
+            TlsReadDispatch dispatch(this);
             tlsProviderPtr_->recvData(&readBuffer_);
         }
         else if (encryptionPending_)
@@ -674,7 +710,10 @@ void TcpConnectionImpl::resumeTlsRead()
     if (tlsProviderPtr_->direct)
         readCallback();
     else
+    {
+        TlsReadDispatch dispatch(this);
         tlsProviderPtr_->recvData(&readBuffer_);
+    }
 }
 
 void TcpConnectionImpl::writeCallback()
@@ -1677,7 +1716,10 @@ void TcpConnectionImpl::startPendingEncryption()
     tlsProviderPtr_->startEncryption();
 
     if (readBuffer_.readableBytes() != 0)
+    {
+        TlsReadDispatch dispatch(this);
         tlsProviderPtr_->recvData(&readBuffer_);
+    }
 }
 
 void TcpConnectionImpl::finishEncryptionHandshake()
@@ -1715,8 +1757,11 @@ void TcpConnectionImpl::onHandshakeFinished(TcpConnection *self)
 }
 void TcpConnectionImpl::onSslMessage(TcpConnection *self, MsgBuffer *buffer)
 {
-    self->invokeRecvMsgCallback(((TcpConnectionImpl *)self)->shared_from_this(),
-                                buffer);
+    auto *connection = static_cast<TcpConnectionImpl *>(self);
+    if (const auto *owner = TlsReadDispatch::ownerFor(connection))
+        self->invokeRecvMsgCallback(*owner, buffer);
+    else
+        self->invokeRecvMsgCallback(connection->shared_from_this(), buffer);
 }
 ssize_t TcpConnectionImpl::onSslWrite(TcpConnection *self,
                                       const void *data,

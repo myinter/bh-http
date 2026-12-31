@@ -331,6 +331,8 @@ class TRANTOR_EXPORT MsgBuffer
      * @param len
      */
     void ensureWritableBytes(size_t len);
+    // Reserve exactly the requested space when growth is necessary.
+    void reserveWritableBytes(size_t len);
 
     // Leave private space before a fresh large read. Never shift live data.
     void reserveEmptyPrefix(size_t prefix) noexcept

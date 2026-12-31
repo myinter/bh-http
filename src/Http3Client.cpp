@@ -100,7 +100,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
     std::function<void(std::string_view)> onEvict;
 
     SocketFd fd = kInvalidFd;
-    SegmentedUniquePtr<trantor::Channel> channel;
+    std::shared_ptr<trantor::Channel> channel;
     bh_net::UdpPeer localPeer;
     bh_net::UdpPeer remotePeer;
 
@@ -174,7 +174,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         if (channel) {
             channel->disableAll();
             channel->remove();
-            auto ch = std::shared_ptr<trantor::Channel>(std::move(channel));
+            auto ch = std::move(channel);
             if (loop) {
                 loop->queueInLoop([ch]() {});
             }
@@ -646,7 +646,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         SSL_set_app_data(ssl.get(), &connRef);
         ngtcp2_conn_set_tls_native_handle(qconn, osslCtx);
 
-        channel = make_segmented_unique<trantor::Channel>(loop, static_cast<int>(fd));
+        channel = make_segmented_shared<trantor::Channel>(loop, static_cast<int>(fd));
         auto self = shared_from_this();
         channel->setReadCallback([self]() {
             if (self->closed.load(std::memory_order_relaxed) || !self->qconn) return;
@@ -780,7 +780,8 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
             return;
         }
         session->resolver = trantor::Resolver::newResolver(session->loop);
-        session->resolver->resolve(std::string(host.view()), [weak = session->weak_from_this()](const trantor::InetAddress& address) {
+        session->resolver->resolve(host.view(), [weak = session->weak_from_this()](const trantor::Resolver::PooledResults& addresses) {
+            const auto address = addresses.empty() ? trantor::InetAddress{} : addresses[0];
             if (auto owner = weak.lock()) {
                 owner->loop->queueInLoop([owner, address] {
                     if (owner->closed.load()) return;

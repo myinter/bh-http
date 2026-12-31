@@ -22,6 +22,7 @@
 #include <memory>
 #include <map>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #ifdef __linux__
 #include <sys/epoll.h>
 #else
@@ -38,7 +39,7 @@ class EpollPoller : public Poller
   public:
     explicit EpollPoller(EventLoop *loop);
     virtual ~EpollPoller();
-    virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
+    virtual void poll(int timeoutMs, PooledChannelList *activeChannels) override;
     void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;
@@ -63,10 +64,10 @@ class EpollPoller : public Poller
     EventList events_;
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
-    using ChannelMap = std::map<int, Channel *>;
-    ChannelMap channels_;
+    using ChannelMap = PooledHashMap<int, Channel *>;
+    ChannelMap channels_{BlockMemPool::global()};
 #endif
-    void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
+    void fillActiveChannels(int numEvents, PooledChannelList *activeChannels) const;
 #endif
 };
 }  // namespace trantor

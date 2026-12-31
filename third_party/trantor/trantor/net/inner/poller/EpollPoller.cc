@@ -85,7 +85,7 @@ bool EpollPoller::postEvent(uint64_t event)
     return epoll_post_signal(epollfd_, event) != 0;
 }
 #endif
-void EpollPoller::poll(int timeoutMs, ChannelList *activeChannels)
+void EpollPoller::poll(int timeoutMs, PooledChannelList *activeChannels)
 {
     int numEvents = ::epoll_wait(epollfd_,
                                  &*events_.begin(),
@@ -125,7 +125,7 @@ void EpollPoller::poll(int timeoutMs, ChannelList *activeChannels)
     return;
 }
 void EpollPoller::fillActiveChannels(int numEvents,
-                                     ChannelList *activeChannels) const
+                                     PooledChannelList *activeChannels) const
 {
     assert(static_cast<size_t>(numEvents) <= events_.size());
     for (int i = 0; i < numEvents; ++i)
@@ -277,7 +277,7 @@ EpollPoller::EpollPoller(EventLoop *loop) : Poller(loop)
 EpollPoller::~EpollPoller()
 {
 }
-void EpollPoller::poll(int, ChannelList *)
+void EpollPoller::poll(int, PooledChannelList *)
 {
 }
 void EpollPoller::updateChannel(Channel *)

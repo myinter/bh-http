@@ -15,6 +15,8 @@
 #pragma once
 #include <trantor/utils/NonCopyable.h>
 #include <atomic>
+#include <algorithm>
+#include <array>
 #include <type_traits>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <optional>
@@ -90,6 +92,33 @@ class MpscQueue : public NonCopyable
         return true;
     }
 
+    // Single consumer only. Publish the new tail once for the whole batch.
+    // Producers still publish each link independently.
+    size_t dequeueBatch(T *output, size_t limit)
+    {
+        static_assert(std::is_nothrow_move_assignable_v<T>);
+        std::array<BufferNode *, 16> retired{};
+        size_t count = 0;
+        auto *tail = tail_.load(std::memory_order_relaxed);
+        limit = std::min(limit, retired.size());
+        while (count < limit)
+        {
+            auto *next = tail->next_.load(std::memory_order_acquire);
+            if (!next) break;
+            output[count] = std::move(*next->data_);
+            next->data_.reset();
+            retired[count++] = tail;
+            tail = next;
+        }
+        if (count)
+        {
+            tail_.store(tail, std::memory_order_release);
+            for (size_t i = 0; i < count; ++i) releaseNode(retired[i]);
+        }
+        return count;
+    }
+
+    // Only the consumer may inspect the tail.
     bool empty()
     {
         BufferNode *tail = tail_.load(std::memory_order_relaxed);

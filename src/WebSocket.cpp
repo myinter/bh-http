@@ -8,6 +8,7 @@
 #include <array>
 #include <utility>
 #include <cstring>
+#include <limits>
 #include <trantor/net/EventLoop.h>
 
 namespace bh_http
@@ -363,13 +364,19 @@ namespace bh_http
                 offset += 8;
             }
 
-            if (payloadLen > maxMessageBytes_)
+            if (payloadLen > maxMessageBytes_ ||
+                payloadLen > std::numeric_limits<std::size_t>::max() - offset - 4)
             {
                 return false;
             }
             const std::size_t totalLen = offset + 4 + static_cast<std::size_t>(payloadLen);
             if (buffer.readableBytes() < totalLen)
             {
+                // Reserve only after a substantial part of a bounded frame
+                // has arrived. A length declaration alone allocates nothing.
+                if (buffer.readableBytes() >= 1024 &&
+                    totalLen <= 16 * 1024 - trantor::MsgBuffer::kBufferOffset)
+                    buffer.reserveWritableBytes(totalLen - buffer.readableBytes());
                 return true;
             }
 

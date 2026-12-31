@@ -274,7 +274,7 @@ endif(HAVE_SPDLOG)
 
 set(HAVE_C-ARES NO)
 if(BUILD_C-ARES)
-  find_package(c-ares)
+  find_package(c-ares REQUIRED MODULE)
   if(c-ares_FOUND)
     message(STATUS "c-ares found!")
     set(HAVE_C-ARES TRUE)

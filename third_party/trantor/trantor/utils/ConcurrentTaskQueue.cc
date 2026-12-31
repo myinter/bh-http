@@ -33,18 +33,16 @@ ConcurrentTaskQueue::ConcurrentTaskQueue(size_t threadNum,
 }
 void ConcurrentTaskQueue::runTaskInQueue(const std::function<void()> &task)
 {
-    LOG_TRACE << "copy task into queue";
-    SmartLock::Guard lock(taskMutex_);
-    taskQueue_.push(task);
-    wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
-    lock.unlock();
-    wakeEpoch_.notify_one();
+    runPooledTask(PooledFunc(task));
 }
 void ConcurrentTaskQueue::runTaskInQueue(std::function<void()> &&task)
 {
-    LOG_TRACE << "move task into queue";
+    runPooledTask(PooledFunc(std::move(task)));
+}
+void ConcurrentTaskQueue::runPooledTask(PooledFunc task)
+{
     SmartLock::Guard lock(taskMutex_);
-    taskQueue_.push(std::move(task));
+    taskQueue_.push_back(std::move(task));
     wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
     lock.unlock();
     wakeEpoch_.notify_one();
@@ -58,7 +56,7 @@ void ConcurrentTaskQueue::queueFunc(int queueNum)
 #endif
     while (!stop_)
     {
-        std::function<void()> r;
+        PooledFunc r;
         {
             SmartLock::Guard lock(taskMutex_);
             if (stop_)
@@ -72,7 +70,7 @@ void ConcurrentTaskQueue::queueFunc(int queueNum)
             }
             LOG_TRACE << "got a new task!";
             r = std::move(taskQueue_.front());
-            taskQueue_.pop();
+            taskQueue_.pop_front();
         }
         r();
     }

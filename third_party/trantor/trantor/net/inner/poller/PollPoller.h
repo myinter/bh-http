@@ -13,6 +13,7 @@
  */
 #pragma once
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 
 
 #include "../Poller.h"
@@ -30,16 +31,16 @@ class PollPoller : public Poller
     PollPoller(EventLoop* loop);
     ~PollPoller() override;
 
-    void poll(int timeoutMs, ChannelList* activeChannels) override;
+    void poll(int timeoutMs, PooledChannelList* activeChannels) override;
     void updateChannel(Channel* channel) override;
     void removeChannel(Channel* channel) override;
 
   private:
-    void fillActiveChannels(int numEvents, ChannelList* activeChannels) const;
+    void fillActiveChannels(int numEvents, PooledChannelList* activeChannels) const;
 
 #if defined __unix__ || defined __HAIKU__
     PooledVector<struct pollfd> pollfds_{BlockMemPool::global()};
-    std::map<int, Channel*> channels_;
+    PooledHashMap<int, Channel*> channels_{BlockMemPool::global()};
 #endif
 };
 

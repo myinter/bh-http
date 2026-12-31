@@ -160,6 +160,26 @@ void MsgBuffer::ensureWritableBytes(size_t len)
     newbuffer.append(*this);
     swap(newbuffer);
 }
+
+void MsgBuffer::reserveWritableBytes(size_t len)
+{
+    if (writableBytes() >= len) return;
+    if (capacity_ && len <= std::numeric_limits<size_t>::max() - kBufferOffset &&
+        head_ + writableBytes() >= len + kBufferOffset)
+    {
+        ensureWritableBytes(len);  // Compact without growing.
+        return;
+    }
+    const size_t readable = readableBytes();
+    if (len > std::numeric_limits<size_t>::max() - kBufferOffset - readable)
+        throw std::bad_alloc();
+    MsgBuffer fresh(readable + len);
+    fresh.initCap_ = initCap_;
+    if (readable) fresh.append(peek(), readable);
+    TRANTOR_IO_ADD(growths, 1);
+    TRANTOR_IO_ADD(copiedBytes, readable);
+    swap(fresh);
+}
 void MsgBuffer::swap(MsgBuffer &buf) noexcept
 {
     std::swap(storage_, buf.storage_);
@@ -283,6 +303,7 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
             *offeredBytes = 0;
         return 0;
     }
+    [[maybe_unused]] const bool firstRead = capacity_ == 0;
     if (capacity_ == 0)
     {
         // 首次读取先使用 128B 小块（120B 可写）：常规小请求（如 60~100B 的
@@ -310,6 +331,36 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
     // iovec 长度字段在部分平台是 int，这里做上界裁剪，避免超大缓冲区截断。
     const size_t requested =
         std::min(writable, static_cast<size_t>(std::numeric_limits<int>::max()));
+#ifndef _WIN32
+    // A small buffer can receive a larger first packet in one syscall.
+    // The overflow belongs to this thread only until it is copied below.
+    if (firstRead && requested <= kFirstReadCapacity - kBufferOffset &&
+        requested < maxBytes)
+    {
+        static thread_local char overflow[16 * 1024];
+        const size_t extra = std::min(sizeof(overflow), maxBytes - requested);
+        struct iovec vec[2] = {{begin() + tail_, requested}, {overflow, extra}};
+        if (offeredBytes) *offeredBytes = requested + extra;
+        const ssize_t n = ::readv(fd, vec, 2);
+        TRANTOR_IO_READ(n, requested + extra, errno);
+        if (n < 0)
+        {
+            *retErrno = errno;
+            return n;
+        }
+        const size_t count = static_cast<size_t>(n);
+        tail_ += std::min(count, requested);
+        if (count > requested)
+        {
+            const size_t copied = count - requested;
+            ensureWritableBytes(copied);
+            std::memcpy(begin() + tail_, overflow, copied);
+            TRANTOR_IO_ADD(copiedBytes, copied);
+            tail_ += copied;
+        }
+        return n;
+    }
+#endif
     if (offeredBytes != nullptr)
     {
         *offeredBytes = requested;

@@ -21,6 +21,14 @@ struct ParsedRequest {
     bool isWebSocketUpgrade = false;
 };
 
+// The server transfers the slot without moving the Request. The by-value
+// ParsedRequest API remains available to existing parser consumers.
+struct OwnedParsedRequest {
+    RequestPool::Handle request;
+    bool keepAlive = true;
+    bool isWebSocketUpgrade = false;
+};
+
 enum class ParseStatus : std::uint8_t {
     NeedMore,
     // Body consumer declined the current bytes. Retry with the same buffer
@@ -43,7 +51,7 @@ public:
     HttpParser &operator=(HttpParser &&) = delete;
     ~HttpParser()
     {
-        reset_segmented_raw_local(current_);
+        current_.reset();
         reset_segmented_raw_local(bodyConsumer_);
     }
 
@@ -52,6 +60,7 @@ public:
 
     // Parses at most one complete request into `out` without allocating a vector.
     ParseStatus parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out);
+    ParseStatus parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedRequest& out);
 
     void reset();
     void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
@@ -74,7 +83,7 @@ public:
 private:
     void resetState() noexcept;
     const char* findLine(trantor::MsgBuffer& buffer) noexcept;
-    ParseStatus finish(ParsedRequest& out);
+    ParseStatus finish(OwnedParsedRequest& out);
 
     enum class State {
         ExpectRequestLine,
@@ -106,7 +115,7 @@ private:
     bool forceHeaderMap_ = false;
     // 仅在解析中请求时持有 Request，空闲长连接不再常驻 824B 请求对象；
     // 由解析器独占，析构/完成时直接归还对象池。
-    Request *current_ = nullptr;
+    RequestPool::Handle current_;
 };
 
 }  // namespace bh_http

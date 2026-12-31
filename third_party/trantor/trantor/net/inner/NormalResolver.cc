@@ -1,5 +1,4 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
-#include <trantor/utils/SmartSync.h>
 #include "NormalResolver.h"
 #include <trantor/utils/Logger.h>
 #ifdef _WIN32
@@ -8,8 +7,6 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <strings.h>  // memset
 #endif
 
 using namespace trantor;
@@ -19,96 +16,76 @@ std::shared_ptr<Resolver> Resolver::newResolver(trantor::EventLoop *,
 {
     return make_segmented_shared<NormalResolver>(timeout);
 }
+
 bool Resolver::isCAresUsed()
 {
     return false;
 }
-void NormalResolver::resolve(const std::string &hostname,
-                             const Callback &callback)
-{
-    resolve(hostname,
-            [callback](const std::vector<trantor::InetAddress> &addresses) {
-                callback(addresses.empty() ? InetAddress{} : addresses.front());
-            });
-}
 
-void NormalResolver::resolve(const std::string &hostname,
-                             const ResolverResultsCallback &callback)
+void NormalResolver::resolve(std::string_view hostname,
+                                   PooledResultsCallback callback)
 {
+    std::shared_ptr<const PooledResults> cached;
     {
-        SmartLock::Guard guard(globalMutex());
-        auto iter = globalCache().find(hostname);
-        if (iter != globalCache().end())
-        {
-            auto &cachedAddr = iter->second;
-            if (timeout_ == 0 || cachedAddr.second.after(static_cast<double>(
-                                     timeout_)) > trantor::Date::date())
-            {
-                callback(*cachedAddr.first);
-                return;
-            }
-        }
+        SmartLock::Guard lock(globalMutex());
+        auto it = globalCache().find(hostname);
+        if (it != globalCache().end() &&
+            (timeout_ == 0 || it->second.second.after(static_cast<double>(timeout_)) > Date::date()))
+            cached = it->second.first;
+    }
+    if (cached)
+    {
+        callback(*cached);
+        return;
     }
 
-    concurrentTaskQueue().runTaskInQueue([thisPtr = shared_from_this(),
-                                          callback,
-                                          hostname]() {
-        {
-            SmartLock::Guard guard(thisPtr->globalMutex());
-            auto iter = thisPtr->globalCache().find(hostname);
-            if (iter != thisPtr->globalCache().end())
+    concurrentTaskQueue().runPooledTask(
+        [self = shared_from_this(), host = PooledString(hostname),
+         callback = std::move(callback)]() mutable {
+            std::shared_ptr<const PooledResults> cached;
             {
-                auto &cachedAddr = iter->second;
-                if (thisPtr->timeout_ == 0 ||
-                    cachedAddr.second.after(static_cast<double>(
-                        thisPtr->timeout_)) > trantor::Date::date())
-                {
-                    callback(*cachedAddr.first);
-                    return;
-                }
+                SmartLock::Guard lock(globalMutex());
+                auto it = globalCache().find(host.view());
+                if (it != globalCache().end() &&
+                    (self->timeout_ == 0 ||
+                     it->second.second.after(static_cast<double>(self->timeout_)) > Date::date()))
+                    cached = it->second.first;
             }
-        }
-        struct addrinfo hints, *res = nullptr;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = PF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_PASSIVE;
-        auto error = getaddrinfo(hostname.data(), nullptr, &hints, &res);
-        if (error != 0 || res == nullptr)
-        {
-            LOG_SYSERR << "InetAddress::resolve";
-            if (res != nullptr)
+            if (cached)
             {
-                freeaddrinfo(res);
+                callback(*cached);
+                return;
             }
-            callback({});
-            return;
-        }
-        auto addresses = make_segmented_shared<std::vector<InetAddress>>();
-        for (auto *item = res; item != nullptr; item = item->ai_next)
-        {
-            if (item->ai_family == AF_INET)
+
+            struct addrinfo hints{}, *result = nullptr;
+            hints.ai_family = PF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_PASSIVE;
+            const auto error = getaddrinfo(host.c_str(), nullptr, &hints, &result);
+            std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owner(result, &freeaddrinfo);
+            auto addresses = make_segmented_shared<PooledResults>(BlockMemPool::global());
+            if (error != 0 || !result)
             {
-                const auto *address =
-                    reinterpret_cast<const struct sockaddr_in *>(item->ai_addr);
-                addresses->emplace_back(*address);
+                LOG_SYSERR << "InetAddress::resolve";
+                callback(*addresses);
+                return;
             }
-            else if (item->ai_family == AF_INET6)
+            for (auto* item = result; item; item = item->ai_next)
             {
-                const auto *address =
-                    reinterpret_cast<const struct sockaddr_in6 *>(
-                        item->ai_addr);
-                addresses->emplace_back(*address);
+                if (item->ai_family == AF_INET)
+                    addresses->emplace_back(*reinterpret_cast<const sockaddr_in*>(item->ai_addr));
+                else if (item->ai_family == AF_INET6)
+                    addresses->emplace_back(*reinterpret_cast<const sockaddr_in6*>(item->ai_addr));
             }
-        }
-        freeaddrinfo(res);
-        callback(*addresses);
-        {
-            SmartLock::Guard guard(thisPtr->globalMutex());
-            auto &addrItem = thisPtr->globalCache()[hostname];
-            addrItem.first = std::move(addresses);
-            addrItem.second = trantor::Date::date();
-        }
-        return;
-    });
+            owner.reset();
+            {
+                SmartLock::Guard lock(globalMutex());
+                auto& cache = globalCache();
+                auto it = cache.find(host.view());
+                if (it == cache.end()) it = cache.try_emplace(PooledString(host.view())).first;
+                it->second.first = addresses;
+                it->second.second = Date::date();
+            }
+            callback(*addresses);
+        });
 }

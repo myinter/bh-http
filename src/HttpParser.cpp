@@ -191,21 +191,31 @@ const char* HttpParser::findLine(trantor::MsgBuffer& buffer) noexcept {
 
 void HttpParser::reset() {
     resetState();
-    reset_segmented_raw_local(current_);
+    current_.reset();
     reset_segmented_raw_local(bodyConsumer_);
 }
 
-ParseStatus HttpParser::finish(ParsedRequest& out) {
+ParseStatus HttpParser::finish(OwnedParsedRequest& out) {
     out.keepAlive = !connectionClose_ && (http11_ || connectionKeepAlive_);
     out.isWebSocketUpgrade = upgradeWebSocket_;
-    out.request = std::move(*current_);
-    reset_segmented_raw_local(current_);
+    out.request = std::move(current_);
     // ExpectRequestLine acquires a fresh request before reading any fields.
     resetState();
     return ParseStatus::Complete;
 }
 
 ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out) {
+    OwnedParsedRequest owned;
+    const auto status = parseOneOwned(buffer, owned);
+    if (status == ParseStatus::Complete) {
+        out.keepAlive = owned.keepAlive;
+        out.isWebSocketUpgrade = owned.isWebSocketUpgrade;
+        out.request = std::move(*owned.request);
+    }
+    return status;
+}
+
+ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedRequest& out) {
     for (;;) {
         if (state_ == State::ExpectRequestLine) {
             const char* crlf = findLine(buffer);
@@ -234,8 +244,9 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             }
 
             http11_ = (versionStr == "HTTP/1.1");
-            reset_segmented_raw_local(current_);
-            current_ = make_segmented_raw_local<Request>(makeRequest(methodStr, targetStr));
+            current_ = RequestPool::acquireHandle(parseMethod(methodStr), targetStr);
+            if (const auto q = targetStr.find('?'); q != std::string_view::npos)
+                parseQueryString(*current_, targetStr.substr(q + 1));
             if (forceHeaderMap_) {
                 current_->forceHeaderMapMode();
             }
@@ -366,9 +377,9 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
             if (buffer.readableBytes() < contentLength_) {
                 // A fragmented body has already started. Bound speculative
                 // growth to one pool block and avoid reserving on headers alone.
-                if (buffer.readableBytes() >= 1024 &&
+                if (buffer.readableBytes() >= 256 &&
                     contentLength_ <= 16 * 1024 - trantor::MsgBuffer::kBufferOffset)
-                    buffer.ensureWritableBytes(contentLength_ - buffer.readableBytes());
+                    buffer.reserveWritableBytes(contentLength_ - buffer.readableBytes());
                 return ParseStatus::NeedMore;
             }
             // Zero-copy body handoff: move the MsgBuffer storage into a shared
