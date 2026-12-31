@@ -46,6 +46,19 @@ struct TcpCallbacks
     WriteCompleteCallback writeComplete;
 };
 
+// Limits apply to queued transport payload bytes. File and stream nodes are
+// not charged for their entire logical length.
+struct WriteBackpressureLimits
+{
+    bool enabled = false;
+    std::size_t lowWaterBytes = 2 * 1024 * 1024;
+    std::size_t highWaterBytes = 4 * 1024 * 1024;
+    std::size_t maxConnectionBytes = 8 * 1024 * 1024;
+    std::size_t maxLoopBytes = 64 * 1024 * 1024;
+    std::size_t maxGlobalBytes = 512 * 1024 * 1024;
+    double slowTimeoutSeconds = 30;
+};
+
 /**
  * @brief This class represents a TCP connection.
  *
@@ -164,6 +177,25 @@ class TRANTOR_EXPORT TcpConnection
      */
     // Only valid on the owning event loop.
     virtual bool outputPending() const = 0;
+
+    // Owner loop only. TLS may need reads to make write/handshake progress;
+    // implementations may decline to pause such connections.
+    virtual bool setReadPaused(bool) { return false; }
+    // Configure on the owner loop before sending data.
+    virtual bool setWriteBackpressure(const WriteBackpressureLimits &) { return false; }
+
+    // Owner loop only. A plaintext FIN may precede protocol continuations
+    // and worker replies. The last producer releases the hold after sending.
+    void deferPeerClose(bool pending)
+    {
+        peerCloseDeferred_ = pending;
+        if (peerReadClosed_ && !pending && !outputPending())
+            forceClose();
+    }
+  protected:
+    bool peerReadClosed_{false};
+    bool peerCloseDeferred_{false};
+  public:
     // Approximate bytes queued in the transport write buffer; safe to read
     // from other threads (atomic counter, no loop affinity required).
     virtual std::size_t pendingWriteBytes() const { return 0; }

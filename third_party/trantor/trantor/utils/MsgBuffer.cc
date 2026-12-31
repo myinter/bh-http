@@ -13,6 +13,7 @@
  */
 
 #include <trantor/utils/MsgBuffer.h>
+#include <trantor/net/inner/IoDiagnostics.h>
 #include <trantor/utils/Funcs.h>
 #include <string.h>
 #ifndef _WIN32
@@ -58,6 +59,9 @@ void MsgBuffer::allocateStorage(size_t bytes)
     storage_ = BlockMemPool::global().allocate(bytes);
     data_ = reinterpret_cast<char *>(storage_.data());
     capacity_ = bytes;
+    TRANTOR_IO_ADD(allocations, 1);
+    TRANTOR_IO_ADD(allocatedBytes, bytes);
+    TRANTOR_IO_CAPACITY(bytes);
 }
 
 MsgBuffer::MsgBuffer(size_t len)
@@ -81,7 +85,10 @@ MsgBuffer::MsgBuffer(const MsgBuffer &other)
         allocateStorage(other.capacity_);
         if (other.data_ != nullptr)
         {
-            std::memcpy(data_, other.data_, other.capacity_);
+            // Preserve all bytes before the write index, including prepend
+            // headroom and consumed bytes. Unwritten capacity is not data.
+            std::memcpy(data_, other.data_, other.tail_);
+            TRANTOR_IO_ADD(copiedBytes, other.tail_);
         }
     }
 }
@@ -126,12 +133,16 @@ void MsgBuffer::ensureWritableBytes(size_t len)
     if (head_ + writableBytes() >=
         (len + kBufferOffset))  // move readable bytes
     {
+        TRANTOR_IO_ADD(compactions, 1);
+        TRANTOR_IO_ADD(copiedBytes, readableBytes());
         std::memmove(begin() + kBufferOffset, peek(), readableBytes());
         tail_ = kBufferOffset + (tail_ - head_);
         head_ = kBufferOffset;
         return;
     }
     // create new buffer
+    TRANTOR_IO_ADD(growths, 1);
+    TRANTOR_IO_ADD(copiedBytes, readableBytes());
     const size_t readable = readableBytes();
     if (len > std::numeric_limits<size_t>::max() - kBufferOffset - readable)
         throw std::bad_alloc();
@@ -262,7 +273,7 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
-    // 预留容量跟随构造时配置的初始容量（initCap_）：普通请求一次 readv 读完，
+    // 预留容量跟随构造时配置的初始容量（initCap_）：普通请求一次 read 读完，
     // 大请求自动扩容，超过滞回阈值（或小缓冲两倍容量）的缓冲在 retrieveAll 时回收。
     const size_t minReadSize =
         initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset);
@@ -280,8 +291,7 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
         const size_t configuredTotal =
             (initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset)) +
             kBufferOffset;
-        constexpr size_t kFirstReadTotal = 128;
-        const size_t firstTotal = std::min(configuredTotal, kFirstReadTotal);
+        const size_t firstTotal = std::min(configuredTotal, MsgBuffer::kFirstReadCapacity);
         allocateStorage(firstTotal);
         head_ = kBufferOffset;
         tail_ = kBufferOffset;
@@ -304,10 +314,15 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
     {
         *offeredBytes = requested;
     }
-    struct iovec vec[1];
-    vec[0].iov_base = begin() + tail_;
-    vec[0].iov_len = static_cast<int>(requested);
-    ssize_t n = ::readv(fd, vec, 1);
+    char *dst = begin() + tail_;
+#ifdef _WIN32
+    ssize_t n = ::recv(fd, dst, static_cast<int>(requested), 0);
+    if (n == SOCKET_ERROR)
+        errno = ::WSAGetLastError();
+#else
+    ssize_t n = ::read(fd, dst, requested);
+#endif
+    TRANTOR_IO_READ(n, requested, errno);
     if (n < 0)
     {
         *retErrno = errno;

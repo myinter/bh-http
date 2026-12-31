@@ -27,7 +27,6 @@ namespace trantor
 // class Timer;
 class EventLoop;
 class Channel;
-using TimerPtr = std::shared_ptr<Timer>;
 class TimerQueue : NonCopyable
 {
   public:
@@ -39,7 +38,7 @@ class TimerQueue : NonCopyable
     TimerId addTimer(PooledFunc &&cb,
                      const TimePoint &when,
                      const TimeInterval &interval);
-    void addTimerInLoop(const TimerPtr &timer);
+    void addTimerInLoop(Timer *timer);
     void invalidateTimer(TimerId id);
 #ifdef __linux__
     void reset();
@@ -54,18 +53,21 @@ class TimerQueue : NonCopyable
     std::shared_ptr<Channel> timerfdChannelPtr_;
     void handleRead();
 #endif
-    PooledVector<TimerPtr> timers_{BlockMemPool::global()};
-    void place(std::size_t index, TimerPtr value);
-    void siftUp(std::size_t index, TimerPtr value);
-    TimerPtr removeAt(std::size_t index);
+    // Timer 对象由 TimerQueue 独占；使用对象池裸指针 create/recycle，避免每定时器
+    // 一份 shared_ptr 控制块和原子引用计数。
+    PooledVector<Timer*> timers_{BlockMemPool::global()};
+    void place(std::size_t index, Timer *value);
+    void siftUp(std::size_t index, Timer *value);
+    Timer *removeAt(std::size_t index);
+    static void recycleTimer(Timer *timer) noexcept;
 
     bool callingExpiredTimers_;
-    bool insert(const TimerPtr &timePtr);
-    void getExpired(const TimePoint &now, PooledVector<TimerPtr> &expired);
-    void reset(const PooledVector<TimerPtr> &expired, const TimePoint &now);
+    bool insert(Timer *timerPtr);
+    void getExpired(const TimePoint &now, PooledVector<Timer*> &expired);
+    void reset(const PooledVector<Timer*> &expired, const TimePoint &now);
 
   private:
     PooledHashMap<uint64_t, Timer*> byId_{BlockMemPool::global()};
-    PooledVector<TimerPtr> expiredScratch_{BlockMemPool::global()};
+    PooledVector<Timer*> expiredScratch_{BlockMemPool::global()};
 };
 }  // namespace trantor

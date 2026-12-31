@@ -63,11 +63,17 @@
 
     void recvPico(MsgBuffer *buffer) {
         if (processedSslError_ || picoClosed_) { buffer->retrieveAll(); return; }
+        // Bound both record count and wire bytes, including control records.
+        size_t records = 0, wireBytes = 0;
         auto fail = [&] {
             processedSslError_ = true;
             errorCallback_(conn_, picoReady_ ? SSLError::kSSLProtocolError : SSLError::kSSLHandshakeError);
         };
         while (buffer->readableBytes() > helloConsumed_) {
+            if (records >= 32 || wireBytes >= 64 * 1024) {
+                scheduleReadContinuation();
+                return;
+            }
             size_t n = buffer->readableBytes() - helloConsumed_;
             if (!picoReady_) {
                 auto &scratch = picoOutput();
@@ -84,6 +90,8 @@
                     return;
                 }
                 if (!n || (ret && ret != PTLS_ERROR_IN_PROGRESS)) return fail();
+                ++records;
+                wireBytes += n;
                 helloConsumed_ += n;
                 if (out.off || !ret) picoCommitted_ = true;
                 if (picoCommitted_) {
@@ -118,6 +126,8 @@
                 PicoBuffer out(recvBuffer_);
                 int ret = ptls_receive(pico_.get(), &out, buffer->peek(), &n);
                 buffer->retrieve(n);
+                ++records;
+                wireBytes += n;
                 if (ret == PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_CLOSE_NOTIFY)) {
                     if (closeCallback_) closeCallback_(conn_);
                     return;

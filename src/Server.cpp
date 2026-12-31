@@ -13,6 +13,7 @@
 #endif
 #include "bh_http/HttpStream.hpp"
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include "bh_http/Server.hpp"
 #include "bh_http/HttpParser.hpp"
@@ -54,6 +55,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace bh_http
@@ -134,6 +136,52 @@ namespace bh_http
             return false;
         }
 
+        // The first write keeps the direct path. Later synchronous replies
+        // share a bounded buffer within the current receive callback.
+        struct HttpWriteBatch
+        {
+            static constexpr std::size_t capacity = 16 * 1024;
+            static thread_local char buffer[capacity];
+            static thread_local HttpWriteBatch *active;
+            HttpWriteBatch *previous;
+            trantor::TcpConnection *conn;
+            std::size_t used = 0;
+            bool wrote = false;
+
+            HttpWriteBatch(trantor::TcpConnection *c, bool enabled)
+                : previous(active), conn(c)
+            {
+                if (previous) previous->flush();
+                active = enabled ? this : nullptr;
+            }
+            void flush()
+            {
+                if (used) {
+                    const auto n = std::exchange(used, 0);
+                    conn->send(buffer, n);
+                }
+            }
+            void send(const char *data, std::size_t size)
+            {
+                if (!wrote || size > capacity) {
+                    flush();
+                    conn->send(data, size);
+                    wrote = true;
+                    return;
+                }
+                if (size > capacity - used) flush();
+                std::memcpy(buffer + used, data, size);
+                used += size;
+            }
+            ~HttpWriteBatch()
+            {
+                flush();
+                active = previous;
+            }
+        };
+        thread_local char HttpWriteBatch::buffer[HttpWriteBatch::capacity];
+        thread_local HttpWriteBatch *HttpWriteBatch::active = nullptr;
+
         // Inline 快速路径：同步小响应直接序列化到栈缓冲并一次 send，覆盖
         // Content-Type/Cache-Control/Set-Cookie/额外头/CORS 与内联正文；
         // 无文件、非 204/HEAD 且总长不超过 1024 B 时完全避免创建 Http1Stream
@@ -143,13 +191,22 @@ namespace bh_http
                                         bool keepAlive,
                                         std::string_view allowedOrigin,
                                         std::string_view requestOrigin,
-                                        std::string_view altSvc)
+                                        std::string_view altSvc,
+                                        HttpWriteBatch *batch = nullptr)
         {
             if (!conn || !conn->connected())
                 return true;
             if (res.status() == Status::NoContent || res.status() == Status::NotModified || !res.filePath().empty() || res.fileSize() != 0)
                 return false;
             const auto body = res.body();
+            auto send = [&](const char *data, std::size_t size) {
+                if (batch) batch->send(data, size);
+                else conn->send(data, size);
+            };
+            auto shutdown = [&] {
+                if (batch) batch->flush();
+                conn->shutdown();
+            };
             std::array<char, 1024> out; // Only the initialized prefix [0, used) is sent.
             std::size_t used = 0;
             auto append = [&](std::string_view sv) -> bool
@@ -229,14 +286,14 @@ namespace bh_http
                 if (!wire.empty())
                 {
                     BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::ownedPrependHits;)
-                    conn->send(wire.data(), wire.size());
+                    send(wire.data(), wire.size());
 #ifdef BH_HTTP_ENABLE_JSON
                     // The synchronous send consumed the bytes or copied its
                     // unsent tail. Only a private prefixed body reaches here.
                     if (conn->isSSLConnection() && res.contentType() == "application/json; charset=utf-8")
                         bh_net::json::Encoded::recycleHttpStorage(res.takeStorage());
 #endif
-                    if (!keepAlive) conn->shutdown();
+                    if (!keepAlive) shutdown();
                     return true;
                 }
             }
@@ -254,9 +311,9 @@ namespace bh_http
                 }();
                 if (split && conn->isSSLConnection())
                 {
-                    conn->send(out.data(), used);
-                    conn->send(body.data(), body.size());
-                    if (!keepAlive) conn->shutdown();
+                    send(out.data(), used);
+                    send(body.data(), body.size());
+                    if (!keepAlive) shutdown();
                     return true;
                 }
 #endif
@@ -265,8 +322,8 @@ namespace bh_http
                 if (!prefixed.empty())
                 {
                     BH_TLS_TRACE(if (conn->isSSLConnection()) ++trantor::tls_diag::prepend;)
-                    conn->send(prefixed.data(), prefixed.size());
-                    if (!keepAlive) conn->shutdown();
+                    send(prefixed.data(), prefixed.size());
+                    if (!keepAlive) shutdown();
                     return true;
                 }
                 auto recordLease = ThreadScratch<detail::HttpWriteScratch>::acquire();
@@ -274,8 +331,8 @@ namespace bh_http
                 BH_TLS_TRACE(if (conn->isSSLConnection()) { ++trantor::tls_diag::copies; trantor::tls_diag::copyBytes += used + body.size(); })
                 std::memcpy(record.data(), out.data(), used);
                 std::memcpy(record.data() + used, body.data(), body.size());
-                conn->send(record.data(), used + body.size());
-                if (!keepAlive) conn->shutdown();
+                send(record.data(), used + body.size());
+                if (!keepAlive) shutdown();
                 return true;
             }
             if (!body.empty())
@@ -283,9 +340,9 @@ namespace bh_http
                 std::memcpy(out.data() + used, body.data(), body.size());
                 used += body.size();
             }
-            conn->send(out.data(), used);
+            send(out.data(), used);
             if (!keepAlive)
-                conn->shutdown();
+                shutdown();
             return true;
         }
 
@@ -560,6 +617,11 @@ namespace bh_http
         struct ConnectionContext : std::enable_shared_from_this<ConnectionContext>
         {
             HttpParser parser;
+            // Yielded HTTP/1 input must outlive the receive callback. New
+            // socket data is appended here until the continuation catches up.
+            std::shared_ptr<trantor::MsgBuffer> deferredInput;
+            bool httpResumePending = false;
+            bool resumingHttp = false;
 #ifdef BH_HTTP_ENABLE_H2
             std::shared_ptr<Http2Session> h2;
 #endif
@@ -616,6 +678,7 @@ namespace bh_http
                     stream->origin = origin;
                 }
                 pending.push_back(stream);
+                conn->deferPeerClose(true);
                 closing = !keepAlive;
                 return stream;
             }
@@ -669,6 +732,9 @@ namespace bh_http
                         break;
                     }
                 }
+                // An inline response can finish midway through a resumed slice.
+                if (!resumingHttp && !httpResumePending && pendingEmpty())
+                    conn->deferPeerClose(false);
             }
         };
 
@@ -1517,6 +1583,9 @@ namespace bh_http
             {
                 if (conn->connected())
                 {
+                    if (config.tcpWriteBackpressure.enabled &&
+                        !conn->setWriteBackpressure(config.tcpWriteBackpressure))
+                        return conn->forceClose();
                     auto ctx = make_segmented_shared<ConnectionContext>(
                         config, allowedOriginHeader, altSvcHeader);
                     conn->setContext(ctx);
@@ -1559,10 +1628,32 @@ namespace bh_http
                     ctx->flushReady(conn);
                 }
             };
-            auto onRecvMessage = [this, dispatch, &config](const trantor::TcpConnectionPtr &conn,
-                                                           trantor::MsgBuffer *buf)
+            auto processReceived = [this, dispatch, &config](const auto &self,
+                                      const trantor::TcpConnectionPtr &conn,
+                                      trantor::MsgBuffer *buf,
+                                      const std::shared_ptr<ConnectionContext> &ctx) -> void
             {
-                auto ctx = conn->getContext<ConnectionContext>();
+                if (ctx && ctx->deferredInput && buf != &*ctx->deferredInput)
+                {
+                    if (!ctx->httpResumePending && !ctx->deferredInput->readableBytes())
+                        ctx->deferredInput.reset();
+                    else
+                    {
+                        const auto retained = ctx->deferredInput->readableBytes();
+                        const auto incoming = buf->readableBytes();
+                        if (retained > config.maxDeferredHttpInputBytes ||
+                            incoming > config.maxDeferredHttpInputBytes - retained)
+                        {
+                            buf->retrieveAll();
+                            conn->forceClose();
+                            return;
+                        }
+                        ctx->deferredInput->append(*buf);
+                        buf->retrieveAll();
+                        if (ctx->httpResumePending) return;
+                        buf = &*ctx->deferredInput;
+                    }
+                }
 #ifdef BH_HTTP_ENABLE_H2
                 if (ctx && ctx->h2)
                 {
@@ -1582,13 +1673,51 @@ namespace bh_http
                         conn->forceClose();
                     return;
                 }
+                HttpWriteBatch batch(conn.get(), config.batchHttpPipelineWrites);
+                auto *httpBatch = config.batchHttpPipelineWrites ? &batch : nullptr;
                 auto fail = [&](Status code)
                 {
+                    batch.flush();
                     buf->retrieveAll();
                     ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
                 };
+                constexpr size_t maxRequestsPerTurn = 32;
+                constexpr auto requestBudget = std::chrono::microseconds(1000);
+                size_t requests = 0;
+                const auto started = std::chrono::steady_clock::now();
                 while (!ctx->closing && buf->readableBytes() && !stopped)
                 {
+                    if (requests >= maxRequestsPerTurn ||
+                        (requests && requests % 8 == 0 &&
+                         std::chrono::steady_clock::now() - started >= requestBudget))
+                    {
+                        if (buf->readableBytes() > config.maxDeferredHttpInputBytes)
+                        {
+                            buf->retrieveAll();
+                            conn->forceClose();
+                            return;
+                        }
+                        if (!ctx->deferredInput || buf != &*ctx->deferredInput)
+                            ctx->deferredInput = make_segmented_shared<trantor::MsgBuffer>(std::move(*buf));
+                        ctx->httpResumePending = true;
+                        conn->deferPeerClose(true);
+                        // Stop accepting more plaintext while the existing
+                        // pipeline is waiting for its next parsing slice.
+                        conn->setReadPaused(true);
+                        conn->getLoop()->queueInLoop([self, conn, ctx] {
+                            ctx->httpResumePending = false;
+                            if (conn->connected() && !ctx->closing && ctx->deferredInput)
+                            {
+                                ctx->resumingHttp = true;
+                                self(self, conn, &*ctx->deferredInput, ctx);
+                                ctx->resumingHttp = false;
+                            }
+                            if (!ctx->httpResumePending)
+                                conn->setReadPaused(false);
+                            conn->deferPeerClose(ctx->httpResumePending || !ctx->pendingEmpty());
+                        });
+                        return;
+                    }
                     if (ctx->pending.size() >= config.maxPipelineDepth)
                     {
                         fail(Status::ServiceUnavailable);
@@ -1602,6 +1731,7 @@ namespace bh_http
                         return fail(Status::PayloadTooLarge);
                     if (status != ParseStatus::Complete)
                         return;
+                    ++requests;
                     auto attachPeer = [&] {
                         // IPv4 地址命中 PooledString SSO，按需生成可省去每连接常驻 32B 缓存。
                         const auto ip = detail::peerIp(conn->peerAddr(), BlockMemPool::threadLocal());
@@ -1610,6 +1740,7 @@ namespace bh_http
 
                     if (item.isWebSocketUpgrade && item.request.method() == Method::Get)
                     {
+                        batch.flush();
                         const auto wsIt = wsRoutes.find(item.request.path());
                         if (wsIt != wsRoutes.end())
                         {
@@ -1659,7 +1790,7 @@ namespace bh_http
                             if (res.queuedBytes() <= config.maxQueuedResponseBytes &&
                                 tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
                                                            ctx->allowedOriginView(), origin,
-                                                           ctx->altSvcView()))
+                                                           ctx->altSvcView(), httpBatch))
                             {
                                 if (!item.keepAlive)
                                 {
@@ -1668,11 +1799,13 @@ namespace bh_http
                                 }
                                 continue;
                             }
+                            batch.flush();
                             auto stream = ctx->open(conn, item.keepAlive, origin, false);
                             stream->sendResponse(std::move(res));
                             continue;
                         }
                         // Reuse the lookup and captured path parameters on the slow path too.
+                        batch.flush();
                         auto stream = ctx->open(conn, item.keepAlive, origin, false);
                         if (stopped)
                             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
@@ -1682,9 +1815,14 @@ namespace bh_http
                                 config.allowedOrigin, std::move(item.request), std::move(stream), &matched);
                         continue;
                     }
+                    batch.flush();
                     auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
                     dispatch(std::move(item.request), std::move(stream));
                 }
+            };
+            auto onRecvMessage = [processReceived](const trantor::TcpConnectionPtr &conn,
+                                                   trantor::MsgBuffer *buf) {
+                processReceived(processReceived, conn, buf, conn->getContext<ConnectionContext>());
             };
             auto configureTcpServer = [&](trantor::EventLoop *acceptLoop,
                                           const trantor::InetAddress &bindAddr,
@@ -1935,7 +2073,7 @@ namespace bh_http
             throw std::invalid_argument("Invalid TCP bind address");
         auto endpoint = make_segmented_unique<bh_net::TcpEndpoint>(
             impl_->mainLoop, addr, "bh-tcp", std::move(codec), std::move(handlers), ioThreads,
-            readBufferBytes);
+            readBufferBytes, config_.tcpWriteBackpressure);
         auto loops = endpoint->ioLoops();
         for (unsigned i = 0; i < loops.size(); ++i)
             impl_->bindIo(loops[i], ThreadRole::TcpIo, i, static_cast<unsigned>(loops.size()),
@@ -2218,8 +2356,11 @@ namespace bh_http
         {
             auto state = make_segmented_unique<IoCoroutineLoop>(loop);
             auto *ptr = state.get();
-            onLoop(loop, [ptr]
-                   { bh_net::detail::currentCoroutineContext = &ptr->context; });
+            onLoop(loop, [ptr, adaptive = config_.adaptiveIoBudgets, loop]
+                   {
+                       bh_net::detail::currentCoroutineContext = &ptr->context;
+                       if (adaptive) loop->setAdaptiveIoBudgets(true);
+                   });
             impl_->ioCoroutineLoops.push_back(std::move(state));
         }
         PooledVector<unsigned> missing{BlockMemPool::threadLocal()};
@@ -2265,8 +2406,15 @@ namespace bh_http
                                     !config_.maxQuicMemoryBytes || !config_.maxQuicStreamsPerConnection ||
                                     config_.maxQuicStreamsPerConnection > (uint64_t{1} << 60)))
             throw std::invalid_argument("HTTP/3 requires TLS, a fixed port and valid QUIC resource limits");
-        if (!config_.maxPipelineDepth || !config_.maxQueuedResponseBytes)
+        if (!config_.maxPipelineDepth || !config_.maxQueuedResponseBytes ||
+            !config_.maxDeferredHttpInputBytes)
             throw std::invalid_argument("HTTP queue limits must be positive");
+        const auto &bp = config_.tcpWriteBackpressure;
+        if (bp.enabled && (bp.lowWaterBytes >= bp.highWaterBytes ||
+            bp.highWaterBytes > bp.maxConnectionBytes || !bp.maxLoopBytes ||
+            !bp.maxGlobalBytes || !std::isfinite(bp.slowTimeoutSeconds) ||
+            bp.slowTimeoutSeconds <= 0))
+            throw std::invalid_argument("Invalid TCP write backpressure limits");
 #ifndef __APPLE__
         if (config_.fileReadNoCache)
             throw std::invalid_argument("fileReadNoCache requires macOS F_NOCACHE");

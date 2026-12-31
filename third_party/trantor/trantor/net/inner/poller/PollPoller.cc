@@ -18,6 +18,7 @@
 #include "trantor/net/Channel.h"
 
 #include <assert.h>
+#include <algorithm>
 
 using namespace trantor;
 
@@ -160,7 +161,7 @@ void PollPoller::removeChannel(Channel* channel)
     else
     {
         int channelAtEnd = pollfds_.back().fd;
-        iter_swap(pollfds_.begin() + idx, pollfds_.end() - 1);
+        std::iter_swap(pollfds_.begin() + idx, pollfds_.end() - 1);
         if (channelAtEnd < 0)
         {
             channelAtEnd = -channelAtEnd - 1;

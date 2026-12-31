@@ -65,4 +65,8 @@ BufferNodePtr BufferNode::newStreamBufferNode(StreamCallback &&callback)
 {
     return make_segmented_shared<StreamBufferNode>(std::move(callback));
 }
+RawBufferNode BufferNode::newStreamBufferNodeRaw(StreamCallback &&callback)
+{
+    return makeRawBufferNode<StreamBufferNode>(std::move(callback));
+}
 }  // namespace trantor

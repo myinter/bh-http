@@ -24,6 +24,7 @@ class MemBufferNode : public BufferNode
             return 0;
         return static_cast<long long>(buffer_.readableBytes());
     }
+    bool isContiguousMemory() const override { return true; }
     bool canAppend() const override { return true; }
     void append(const char *data, size_t len) override
     {
@@ -33,6 +34,37 @@ class MemBufferNode : public BufferNode
   private:
     trantor::MsgBuffer buffer_;
 };
+// A partially sent buffer retains its original storage until its last byte
+// has been written. Unlike MemBufferNode it cannot accept appended data.
+class OwnedBufferNode : public BufferNode
+{
+  public:
+    explicit OwnedBufferNode(MsgBuffer &&buffer) : buffer_(std::move(buffer)) {}
+    bool isContiguousMemory() const override { return true; }
+    void getData(const char *&data, size_t &len) override
+    {
+        data = buffer_.peek();
+        len = buffer_.readableBytes();
+    }
+    void retrieve(size_t len) override { buffer_.retrieve(len); }
+    long long remainingBytes() const override
+    {
+        return static_cast<long long>(buffer_.readableBytes());
+    }
+
+  private:
+    MsgBuffer buffer_;
+};
+
+BufferNodePtr BufferNode::newOwnedBufferNode(MsgBuffer &&buffer)
+{
+    return make_segmented_shared<OwnedBufferNode>(std::move(buffer));
+}
+RawBufferNode BufferNode::newOwnedBufferNodeRaw(MsgBuffer &&buffer)
+{
+    return makeRawBufferNode<OwnedBufferNode>(std::move(buffer));
+}
+
 class SharedBufferNode : public BufferNode
 {
   public:
@@ -80,6 +112,13 @@ BufferNodePtr BufferNode::newSharedBufferNode(std::shared_ptr<MsgBuffer> header,
                                              std::string_view body)
 {
     return make_segmented_shared<SharedBufferNode>(
+        std::move(header), std::move(bodyOwner), body);
+}
+RawBufferNode BufferNode::newSharedBufferNodeRaw(std::shared_ptr<MsgBuffer> header,
+                                                 std::shared_ptr<const void> bodyOwner,
+                                                 std::string_view body)
+{
+    return makeRawBufferNode<SharedBufferNode>(
         std::move(header), std::move(bodyOwner), body);
 }
 
@@ -138,9 +177,19 @@ BufferNodePtr BufferNode::newInlineBufferNode(std::shared_ptr<MsgBuffer> header,
     return make_segmented_shared<InlineBufferNode>(
         std::move(header), body);
 }
+RawBufferNode BufferNode::newInlineBufferNodeRaw(std::shared_ptr<MsgBuffer> header,
+                                                 std::string_view body)
+{
+    if (body.size() > kInlineBodyCapacity) return {};
+    return makeRawBufferNode<InlineBufferNode>(std::move(header), body);
+}
 
 BufferNodePtr BufferNode::newMemBufferNode()
 {
     return make_segmented_shared<MemBufferNode>();
+}
+RawBufferNode BufferNode::newMemBufferNodeRaw()
+{
+    return makeRawBufferNode<MemBufferNode>();
 }
 }  // namespace trantor

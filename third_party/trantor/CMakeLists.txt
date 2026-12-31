@@ -6,6 +6,7 @@ else()
 endif()
 
 option(BUILD_DOC "Build Doxygen documentation" OFF)
+option(BH_TRANTOR_IO_DIAGNOSTICS "Count I/O activity on each loop thread" OFF)
 option(BUILD_C-ARES "Build C-ARES" OFF)
 option(BUILD_TESTING "Build tests" OFF)
 option(BUILD_SHARED_LIBS "Build trantor as a shared lib" OFF)
@@ -55,6 +56,9 @@ if(BH_HTTP_EMBEDDED_TRANTOR)
   add_library(${PROJECT_NAME} OBJECT)
 else()
   add_library(${PROJECT_NAME})
+endif()
+if(BH_TRANTOR_IO_DIAGNOSTICS)
+  target_compile_definitions(${PROJECT_NAME} PRIVATE BH_TRANTOR_IO_DIAGNOSTICS=1)
 endif()
 if(BUILD_SHARED_LIBS)
   list(
@@ -136,6 +140,7 @@ set(TRANTOR_SOURCES
     trantor/utils/SerialTaskQueue.cc
     trantor/utils/TimingWheel.cc
     trantor/utils/Utilities.cc
+    trantor/net/IoDiagnostics.cc
     trantor/net/EventLoop.cc
     trantor/net/EventLoopThread.cc
     trantor/net/EventLoopThreadPool.cc
@@ -328,6 +333,7 @@ if(BUILD_TESTING)
 endif()
 
 set(public_net_headers
+    trantor/net/IoDiagnostics.h
     trantor/net/EventLoop.h
     trantor/net/EventLoopThread.h
     trantor/net/EventLoopThreadPool.h

@@ -45,6 +45,8 @@ class TRANTOR_EXPORT MsgBuffer
     // 连接接收缓冲默认初始容量（含 kBufferOffset）与最小可配置容量。
     static constexpr size_t kDefaultInitialReadBufferBytes = 1024;
     static constexpr size_t kMinInitialReadBufferBytes = 64;
+    // 首次读取使用的线程本地小块容量（含 kBufferOffset），小请求单次读完且无需常驻大块。
+    static constexpr size_t kFirstReadCapacity = 128;
 
     /**
      * @brief Construct a new message buffer instance.

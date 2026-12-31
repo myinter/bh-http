@@ -51,6 +51,9 @@ class TcpConnectionImpl : public TcpConnection,
                       bool tcpNoDelay = true,
                       bool tcpKeepAlive = true);
     ~TcpConnectionImpl() override;
+    // Resume TLS work already buffered in user space, without requiring a new
+    // socket readiness notification. Called only on the owning loop.
+    void resumeTlsRead();
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
     void send(const std::string &msg) override;
@@ -81,6 +84,8 @@ class TcpConnectionImpl : public TcpConnection,
     }
 
     bool outputPending() const override;
+    bool setReadPaused(bool paused) override;
+    bool setWriteBackpressure(const WriteBackpressureLimits &limits) override;
     std::size_t pendingWriteBytes() const override {
         return pendingWriteBytes_.load(std::memory_order_relaxed);
     }
@@ -195,7 +200,36 @@ class TcpConnectionImpl : public TcpConnection,
     std::chrono::steady_clock::time_point lastActiveTime_;
     void extendLife();
     void onKickoffExpired() override;
-    void sendOwnedNode(BufferNodePtr node);
+    // 连接写队列节点：单线程（I/O 线程）内部节点用对象池裸指针 RawBufferNode，
+    // 跨线程创建/外部 API 传入的节点保留 BufferNodePtr 共享所有权。
+    struct PendingNode
+    {
+        RawBufferNode raw;
+        BufferNodePtr shared;
+        PendingNode() = default;
+        explicit PendingNode(BufferNodePtr node) : shared(std::move(node)) {}
+        explicit PendingNode(RawBufferNode node) : raw(std::move(node)) {}
+        PendingNode(PendingNode &&) noexcept = default;
+        PendingNode &operator=(PendingNode &&) noexcept = default;
+        PendingNode(const PendingNode &) = delete;
+        PendingNode &operator=(const PendingNode &) = delete;
+        BufferNode *get() const noexcept { return raw ? raw.get() : shared.get(); }
+        BufferNode *operator->() const noexcept { return get(); }
+        explicit operator bool() const noexcept { return get() != nullptr; }
+    };
+    void sendOwnedNode(BufferNodePtr node, bool tryDirect = true);
+    void sendRawNode(RawBufferNode node, bool tryDirect = true);
+    void sendPendingNode(PendingNode node, bool tryDirect);
+    bool reserveQueuedBytes(size_t bytes);
+    void releaseQueuedBytes(size_t bytes);
+    void clearWriteBackpressure();
+    struct BackpressureState
+    {
+        WriteBackpressureLimits limits;
+        TimerId timer = InvalidTimerId;
+        bool paused = false;
+    };
+    BackpressureState *backpressure_ = nullptr;
 
   protected:
     enum class ConnStatus
@@ -214,7 +248,7 @@ class TcpConnectionImpl : public TcpConnection,
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
     MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset,
                           MsgBuffer::LazyInit{}};
-    using WriteQueue = std::list<BufferNodePtr, bh_pool_detail::SharedAllocator<BufferNodePtr>>;
+    using WriteQueue = std::list<PendingNode, bh_pool_detail::SharedAllocator<PendingNode>>;
     WriteQueue writeBufferList_;
     // TLS 升级/握手期间的暂存状态：普通 HTTP 连接不分配，避免每连接常驻约 100B。
     struct TlsPendingState
@@ -238,8 +272,13 @@ class TcpConnectionImpl : public TcpConnection,
     {
         return tlsPending_ && !tlsPending_->pendingTlsWriteBufferList.empty();
     }
+
     void readCallback();
     void writeCallback();
+#ifndef _WIN32
+    // 0 means no batch, 1 means progress, -1 means wait or close.
+    int flushQueuedMemory(size_t &bytesLeft);
+#endif
     void startPendingEncryption();
     void finishEncryptionHandshake();
     // 本地地址延迟到首次访问时解析，避免每个新连接都执行一次 getsockname。
@@ -260,7 +299,7 @@ class TcpConnectionImpl : public TcpConnection,
                              const char *data,
                              size_t len);
     // -1: error, 0: EAGAIN, >0: bytes sent
-    ssize_t sendNodeInLoop(const BufferNodePtr &node, size_t budgetLimit);
+    ssize_t sendNodeInLoop(BufferNode *node, size_t budgetLimit);
 #ifndef _WIN32
     void sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
@@ -273,6 +312,8 @@ class TcpConnectionImpl : public TcpConnection,
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
     size_t highWaterMarkLen_{0};
+    // 历史读满次数（0~8）：读满累加、短读衰减，用于无 ioctl 的自适应读缓冲扩容。
+    std::uint8_t fullReadStreak_{0};
     std::atomic<std::size_t> pendingWriteBytes_{0};
 
     size_t bytesSent_{0};
@@ -287,6 +328,7 @@ class TcpConnectionImpl : public TcpConnection,
 
     bool closeOnEmpty_{false};
     bool peerTlsClosed_{false};
+    bool applicationReadPaused_{false};
 
     static void onSslError(TcpConnection *self, SSLError err);
     static void onHandshakeFinished(TcpConnection *self);

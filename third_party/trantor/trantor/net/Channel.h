@@ -184,6 +184,8 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void disableAll()
     {
+        if (events_ == kNoneEvent)
+            return;
         events_ = kNoneEvent;
         update();
     }
@@ -210,7 +212,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void enableReading()
     {
-        events_ |= kReadEvent;
+        const int next = events_ | kReadEvent;
+        if (next == events_)
+            return;
+        events_ = next;
         update();
     }
 
@@ -220,7 +225,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void disableReading()
     {
-        events_ &= ~kReadEvent;
+        const int next = events_ & ~kReadEvent;
+        if (next == events_)
+            return;
+        events_ = next;
         update();
     }
 
@@ -230,7 +238,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void enableWriting()
     {
-        events_ |= kWriteEvent;
+        const int next = events_ | kWriteEvent;
+        if (next == events_)
+            return;
+        events_ = next;
         update();
     }
 
@@ -240,7 +251,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void disableWriting()
     {
-        events_ &= ~kWriteEvent;
+        const int next = events_ & ~kWriteEvent;
+        if (next == events_)
+            return;
+        events_ = next;
         update();
     }
 
@@ -273,6 +287,8 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void updateEvents(int events)
     {
+        if (events == events_)
+            return;
         events_ = events;
         update();
     }
@@ -318,6 +334,14 @@ class TRANTOR_EXPORT Channel : NonCopyable
     {
         index_ = index;
     };
+    int registeredEvents() const
+    {
+        return registeredEvents_;
+    }
+    void setRegisteredEvents(int events)
+    {
+        registeredEvents_ = events;
+    };
     struct GenericCallbacks
     {
         EventCallback read;
@@ -339,6 +363,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
     int events_;
     int revents_;
     int index_;
+    int registeredEvents_{-1};
     bool addedToLoop_{false};
     void *rawOwner_ = nullptr;
     RawCallback rawRead_ = nullptr;

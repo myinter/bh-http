@@ -90,7 +90,7 @@ void TimerQueue::handleRead()
     callingExpiredTimers_ = true;
     // cancelingTimers_.clear();
     // safe to callback outside critical section
-    for (auto const &timerPtr : expiredScratch_)
+    for (Timer *timerPtr : expiredScratch_)
     {
         if (byId_.find(timerPtr->id()) != byId_.end())
         {
@@ -129,7 +129,7 @@ void TimerQueue::processTimers()
     callingExpiredTimers_ = true;
     // cancelingTimers_.clear();
     // safe to callback outside critical section
-    for (auto const &timerPtr : expiredScratch_)
+    for (Timer *timerPtr : expiredScratch_)
     {
         if (byId_.find(timerPtr->id()) != byId_.end())
         {
@@ -180,8 +180,22 @@ void TimerQueue::reset()
     });
 }
 #endif
+void TimerQueue::recycleTimer(Timer *timer) noexcept
+{
+    destroy_segmented_raw(timer);
+}
+
 TimerQueue::~TimerQueue()
 {
+    // Timer 由 TimerQueue 独占，销毁队列时归还剩余对象。正常路径下所有
+    // 活跃 Timer 都在 timers_ 堆中，expiredScratch_ 在回调结束后已清空。
+    for (Timer *timer : timers_)
+        recycleTimer(timer);
+    timers_.clear();
+    for (Timer *timer : expiredScratch_)
+        recycleTimer(timer);
+    expiredScratch_.clear();
+    byId_.clear();
 #ifdef __linux__
     auto chlPtr = timerfdChannelPtr_;
     auto fd = timerfd_;
@@ -197,8 +211,7 @@ TimerId TimerQueue::addTimer(const PooledFunc &cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
-    std::shared_ptr<Timer> timerPtr =
-        make_segmented_shared<Timer>(cb, when, interval);
+    Timer *timerPtr = make_segmented_raw<Timer>(cb, when, interval);
 
     loop_->runInLoop([this, timerPtr]() { addTimerInLoop(timerPtr); });
     return timerPtr->id();
@@ -207,19 +220,22 @@ TimerId TimerQueue::addTimer(PooledFunc &&cb,
                              const TimePoint &when,
                              const TimeInterval &interval)
 {
-    std::shared_ptr<Timer> timerPtr =
-        make_segmented_shared<Timer>(std::move(cb), when, interval);
+    Timer *timerPtr = make_segmented_raw<Timer>(std::move(cb), when, interval);
 
     loop_->runInLoop([this, timerPtr]() { addTimerInLoop(timerPtr); });
     return timerPtr->id();
 }
-void TimerQueue::addTimerInLoop(const TimerPtr &timer)
+void TimerQueue::addTimerInLoop(Timer *timer)
 {
     loop_->assertInLoopThread();
-    byId_.try_emplace(timer->id(), timer.get());
+    byId_.try_emplace(timer->id(), timer);
     bool earliest;
     try { earliest = insert(timer); }
-    catch (...) { byId_.erase(timer->id()); throw; }
+    catch (...) {
+        byId_.erase(timer->id());
+        recycleTimer(timer);
+        throw;
+    }
     if (earliest)
     {
 // the earliest timer changed
@@ -238,53 +254,59 @@ void TimerQueue::invalidateTimer(TimerId id)
         byId_.erase(it);
         // Destroy captured objects only after restoring both indexes.
         // An already armed timerfd may wake early, reset() rearms it.
-        if (index != Timer::detached) removeAt(index);
+        if (index != Timer::detached)
+        {
+            if (Timer *removed = removeAt(index))
+                recycleTimer(removed);
+        }
+        // index == detached 表示该 Timer 正在 expiredScratch_ 中等待回调/
+        // reset()，由 reset() 在确认 byId_ 不存在后统一回收。
     });
 }
 
-void TimerQueue::place(std::size_t index, TimerPtr value)
+void TimerQueue::place(std::size_t index, Timer *value)
 {
     value->heapIndex_ = index;
-    timers_[index] = std::move(value);
+    timers_[index] = value;
 }
 
-void TimerQueue::siftUp(std::size_t index, TimerPtr value)
+void TimerQueue::siftUp(std::size_t index, Timer *value)
 {
     while (index) {
         const auto parent = (index - 1) / 2;
         if (!(*value < *timers_[parent])) break;
-        place(index, std::move(timers_[parent]));
+        place(index, timers_[parent]);
         index = parent;
     }
-    place(index, std::move(value));
+    place(index, value);
 }
 
-TimerPtr TimerQueue::removeAt(std::size_t index)
+Timer *TimerQueue::removeAt(std::size_t index)
 {
-    auto removed = std::move(timers_[index]);
+    Timer *removed = timers_[index];
     removed->heapIndex_ = Timer::detached;
-    auto last = std::move(timers_.back());
+    Timer *last = timers_.back();
     timers_.pop_back();
     if (index == timers_.size()) return removed;
     if (index && *last < *timers_[(index - 1) / 2]) {
-        siftUp(index, std::move(last));
+        siftUp(index, last);
         return removed;
     }
     while (index < timers_.size() / 2) {
         auto child = 2 * index + 1;
         if (child + 1 < timers_.size() && *timers_[child + 1] < *timers_[child]) ++child;
         if (!(*timers_[child] < *last)) break;
-        place(index, std::move(timers_[child]));
+        place(index, timers_[child]);
         index = child;
     }
-    place(index, std::move(last));
+    place(index, last);
     return removed;
 }
 
-bool TimerQueue::insert(const TimerPtr &timerPtr)
+bool TimerQueue::insert(Timer *timerPtr)
 {
     loop_->assertInLoopThread();
-    timers_.emplace_back();
+    timers_.emplace_back(nullptr);
     siftUp(timers_.size() - 1, timerPtr);
     return timerPtr->heapIndex_ == 0;
 }
@@ -304,7 +326,7 @@ int64_t TimerQueue::getTimeout() const
 #endif
 
 void TimerQueue::getExpired(const TimePoint &now,
-                            PooledVector<TimerPtr> &expired)
+                            PooledVector<Timer*> &expired)
 {
     while (!timers_.empty())
     {
@@ -317,11 +339,11 @@ void TimerQueue::getExpired(const TimePoint &now,
             break;
     }
 }
-void TimerQueue::reset(const PooledVector<TimerPtr> &expired,
+void TimerQueue::reset(const PooledVector<Timer*> &expired,
                        const TimePoint &now)
 {
     loop_->assertInLoopThread();
-    for (auto const &timerPtr : expired)
+    for (Timer *timerPtr : expired)
     {
         auto iter = byId_.find(timerPtr->id());
         if (iter != byId_.end())
@@ -330,12 +352,12 @@ void TimerQueue::reset(const PooledVector<TimerPtr> &expired,
             {
                 timerPtr->restart(now);
                 insert(timerPtr);
+                continue;
             }
-            else
-            {
-                byId_.erase(iter);
-            }
+            byId_.erase(iter);
         }
+        // 一次性到期、或在回调内被取消的 Timer 在此统一归还对象池。
+        recycleTimer(timerPtr);
     }
 #ifdef __linux__
     if (!timers_.empty())

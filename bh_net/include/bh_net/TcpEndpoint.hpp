@@ -8,6 +8,7 @@
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/InetAddress.h>
 #include <trantor/net/TcpServer.h>
+#include <trantor/net/TcpConnection.h>
 #include <trantor/utils/MsgBuffer.h>
 
 #include <cstddef>
@@ -142,7 +143,8 @@ public:
                 std::shared_ptr<ICodec> codec,
                 TcpHandlers handlers,
                 std::size_t ioThreads = 1,
-                std::size_t initialReadBufferBytes = 0);
+                std::size_t initialReadBufferBytes = 0,
+                trantor::WriteBackpressureLimits backpressure = {});
     ~TcpEndpoint();
 
     std::vector<trantor::EventLoop*> ioLoops() const;

@@ -1,4 +1,5 @@
 #include <trantor/net/inner/TlsDiagnostics.h>
+#include <trantor/net/inner/IoDiagnostics.h>
 // Copyright 2010, Shuo Chen.  All rights reserved.
 // http://code.google.com/p/muduo/
 //
@@ -176,7 +177,22 @@ void EventLoop::removeChannel(Channel *channel)
 {
     assert(channel->ownerLoop() == this);
     assertInLoopThread();
+    // A queued task may destroy a channel between two ready callbacks.
+    // Remember its address without dereferencing it until this batch ends.
+    if (eventHandling_)
+        removedDuringDispatch_.insert(channel);
     poller_->removeChannel(channel);
+}
+
+bool EventLoop::setSchedulingOptions(const SchedulingOptions &options)
+{
+    if (!isInLoopThread() || looping_.load(std::memory_order_acquire) ||
+        options.readyBatchLimit == 0 || options.readyBatchLimit > 1024 ||
+        options.eventBudget.count() <= 0 || options.taskBudget.count() <= 0)
+        return false;
+    scheduling_ = options;
+    poller_->setReadyBatchLimit(options.readyBatchLimit);
+    return true;
 }
 void EventLoop::quit()
 {
@@ -186,6 +202,25 @@ void EventLoop::quit()
     {
         wakeup();
     }
+}
+
+io_diagnostics::Counters EventLoop::ioDiagnostics() const noexcept
+{
+    auto counters = io_diagnostics::snapshot();
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    counters.wakeups = diagnosticWakeups_.load(std::memory_order_relaxed);
+    counters.wakeWrites = diagnosticWakeWrites_.load(std::memory_order_relaxed);
+#endif
+    return counters;
+}
+
+void EventLoop::resetIoDiagnostics() noexcept
+{
+    io_diagnostics::reset();
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    diagnosticWakeups_.store(0, std::memory_order_relaxed);
+    diagnosticWakeWrites_.store(0, std::memory_order_relaxed);
+#endif
 }
 
 // The event loop needs a scope exit, so here's the simplest most limited
@@ -229,32 +264,50 @@ void EventLoop::loop()
 
         auto loopFlagCleaner = makeScopeExit(
             [this]() { looping_.store(false, std::memory_order_release); });
+        bool pendingFunctions = false;
         while (!quit_.load(std::memory_order_acquire))
         {
             activeChannels_.clear();
 #ifdef __linux__
-            poller_->poll(kPollTimeMs, &activeChannels_);
+            poller_->poll(pendingFunctions ? 0 : kPollTimeMs, &activeChannels_);
 #else
-            poller_->poll(static_cast<int>(std::min<int64_t>(timerQueue_->getTimeout(), kPollTimeMs)),
+            poller_->poll(pendingFunctions ? 0 :
+                              static_cast<int>(std::min<int64_t>(timerQueue_->getTimeout(), kPollTimeMs)),
                           &activeChannels_);
+#endif
+            if (scheduling_.adaptiveIoBudgets)
+            {
+                ioReadyCount_ = activeChannels_.size();
+                ioTaskPressure_ = !localFuncs_.empty() || !funcs_.empty();
+            }
+            // Timers can remove channels returned by this poll as well.
+            eventHandling_ = true;
+            dispatchStart_ = std::chrono::steady_clock::now();
+            dispatchedSinceYield_ = 0;
+            auto dispatchCleanup = makeScopeExit([this] {
+                currentActiveChannel_ = nullptr;
+                eventHandling_ = false;
+                removedDuringDispatch_.clear();
+            });
+#ifndef __linux__
             timerQueue_->processTimers();
 #endif
-            // TODO sort channel by priority
-            // std::cout<<"after ->poll()"<<std::endl;
             BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
-            eventHandling_ = true;
-            for (auto it = activeChannels_.begin(); it != activeChannels_.end();
-                 ++it)
             {
-                currentActiveChannel_ = *it;
-                currentActiveChannel_->handleEvent();
+            for (auto *channel : activeChannels_)
+            {
+                if (quit_.load(std::memory_order_relaxed)) break;
+                if (!dispatchChannel(channel)) break;
             }
-            currentActiveChannel_ = nullptr;
+            }
             BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
             eventHandling_ = false;
+            removedDuringDispatch_.clear();
             // std::cout << "looping" << endl;
-            doRunInLoopFuncs();
+            pendingFunctions = doRunInLoopFuncs();
         }
+        // Finish work already accepted before processing quit callbacks.
+        doRunInLoopFuncs(true);
         // loopFlagCleaner clears the loop flag here
     }
     catch (std::exception &e)
@@ -281,6 +334,33 @@ void EventLoop::loop()
         std::rethrow_exception(loopException);
     }
 }
+bool EventLoop::dispatchChannel(Channel *channel)
+{
+    if (quit_.load(std::memory_order_relaxed)) return false;
+    if (!removedDuringDispatch_.empty() &&
+        removedDuringDispatch_.find(channel) != removedDuringDispatch_.end())
+        return true;
+    currentActiveChannel_ = channel;
+    channel->handleEvent();
+    currentActiveChannel_ = nullptr;
+    // Sample the clock and queue only every 32 callbacks on the hot path.
+    if (++dispatchedSinceYield_ < 32) return true;
+    const auto now = std::chrono::steady_clock::now();
+    if (!localFuncs_.empty() || !funcs_.empty() || now - dispatchStart_ >= scheduling_.eventBudget)
+    {
+        // Keep consuming this poll result. Returning to poll here can
+        // repeatedly favor the same ready descriptors and starve the tail.
+        // Removals remain tracked for the whole batch, including tasks run
+        // between slices.
+        doRunInLoopFuncs();
+#ifndef __linux__
+        timerQueue_->processTimers();
+#endif
+        dispatchStart_ = std::chrono::steady_clock::now();
+    }
+    dispatchedSinceYield_ = 0;
+    return true;
+}
 void EventLoop::abortNotInLoopThread()
 {
     LOG_FATAL << "It is forbidden to run loop on threads other than event-loop "
@@ -289,7 +369,13 @@ void EventLoop::abortNotInLoopThread()
 }
 void EventLoop::queueInLoop(const Func &cb)
 {
-    funcs_.enqueue(cb);
+    QueuedTask task{cb, {}};
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    task.enqueued = std::chrono::steady_clock::now();
+    diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    if (isInLoopThread()) localFuncs_.push_back(std::move(task));
+    else funcs_.enqueue(std::move(task));
     if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
     {
         wakeup();
@@ -297,7 +383,13 @@ void EventLoop::queueInLoop(const Func &cb)
 }
 void EventLoop::queueInLoop(Func &&cb)
 {
-    funcs_.enqueue(std::move(cb));
+    QueuedTask task{std::move(cb), {}};
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    task.enqueued = std::chrono::steady_clock::now();
+    diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    if (isInLoopThread()) localFuncs_.push_back(std::move(task));
+    else funcs_.enqueue(std::move(task));
     if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
     {
         wakeup();
@@ -326,11 +418,15 @@ TimerId EventLoop::runAt(const Date &time, Func &&cb)
 }
 TimerId EventLoop::runAfter(double delay, const Func &cb)
 {
-    return runAt(Date::date().after(delay), cb);
+    const auto duration = std::chrono::microseconds(
+        static_cast<std::chrono::microseconds::rep>(delay * 1000000));
+    return runAtSteady(std::chrono::steady_clock::now() + duration, cb);
 }
 TimerId EventLoop::runAfter(double delay, Func &&cb)
 {
-    return runAt(Date::date().after(delay), std::move(cb));
+    const auto duration = std::chrono::microseconds(
+        static_cast<std::chrono::microseconds::rep>(delay * 1000000));
+    return runAtSteady(std::chrono::steady_clock::now() + duration, std::move(cb));
 }
 TimerId EventLoop::runAtSteady(const std::chrono::steady_clock::time_point &when,
                                const Func &cb)
@@ -362,37 +458,93 @@ void EventLoop::invalidateTimer(TimerId id)
     if (isRunning() && timerQueue_)
         timerQueue_->invalidateTimer(id);
 }
-void EventLoop::doRunInLoopFuncs()
+bool EventLoop::doRunInLoopFuncs(bool drainAll)
 {
+    if (localFuncs_.empty() && funcs_.empty()) return false;
+    // Bound a busy producer's impact on I/O and timers. A nonblocking poll
+    // follows a full batch even if the queue becomes empty at the boundary.
+    static constexpr size_t kMaxTasksPerTurn = 1024;
+    size_t processed = 0;
+    const auto start = std::chrono::steady_clock::now();
     callingFuncs_ = true;
     {
         // Assure the flag is cleared even if func throws
         auto callingFlagCleaner =
             makeScopeExit([this]() { callingFuncs_ = false; });
-        // the destructor for the Func may itself insert a new entry into the
-        // queue
-        // TODO: The following is exception-unsafe. If one  of the funcs throws,
-        // the remaining ones will not get run. The simplest fix is to catch any
-        // exceptions and rethrow them later, but somehow that seems fishy...
-        while (!funcs_.empty())
+        // A callback may enqueue more local work. Only consume the local
+        // snapshot taken at entry; continuations run after another poll.
+        size_t localRemaining = localFuncs_.size();
+        bool preferLocal = true;
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+        std::uint64_t batch = 0;
+#endif
+        while (true)
         {
-            Func func;
-            while (funcs_.dequeue(func))
+            QueuedTask task;
+            bool haveTask = false;
+            if (localRemaining && preferLocal) {
+                task = std::move(localFuncs_.front());
+                localFuncs_.pop_front();
+                --localRemaining;
+                haveTask = true;
+                preferLocal = false;
+            } else if (funcs_.dequeue(task)) {
+                haveTask = true;
+                preferLocal = true;
+            } else if (localRemaining) {
+                task = std::move(localFuncs_.front());
+                localFuncs_.pop_front();
+                --localRemaining;
+                haveTask = true;
+                preferLocal = false;
+            }
+            if (!haveTask) {
+                if (drainAll && !localFuncs_.empty()) {
+                    localRemaining = localFuncs_.size();
+                    continue;
+                }
+                break;
+            }
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+            const auto depth = diagnosticTaskDepth_.fetch_sub(1, std::memory_order_relaxed);
+            TRANTOR_IO_MAX(maxTaskDepth, depth);
+            const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - task.enqueued).count();
+            TRANTOR_IO_MAX(maxTaskWaitUs, static_cast<std::uint64_t>(wait));
+#endif
+            task.function();
+            ++processed;
+            TRANTOR_IO_ADD(tasks, 1);
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+            ++batch;
+#endif
+            if (!drainAll && (processed == kMaxTasksPerTurn ||
+                ((processed == 1 || processed % 16 == 0) &&
+                 std::chrono::steady_clock::now() - start >= scheduling_.taskBudget)))
             {
-                func();
+                TRANTOR_IO_MAX(maxTaskBatch, batch);
+                return true;
             }
         }
+        TRANTOR_IO_MAX(maxTaskBatch, batch);
     }
+    return !localFuncs_.empty();
 }
 void EventLoop::wakeup()
 {
     // 已经把事件循环从 poll 中唤醒、但通知尚未被消费时，后续生产者直接复用这次唤醒。
     // 必须先把任务放入 MpscQueue，再登记唤醒标记，保证消费者清空标记后总能看到任务。
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    diagnosticWakeups_.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (wakeupPending_.exchange(true, std::memory_order_acq_rel))
     {
         return;
     }
 #ifdef __APPLE__
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    diagnosticWakeWrites_.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (poller_->postWakeup())
         return;
 #endif
@@ -400,6 +552,9 @@ void EventLoop::wakeup()
     for (int attempt = 0; attempt < 3; ++attempt)
     {
 #ifdef _WIN32
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+        diagnosticWakeWrites_.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (poller_->postEvent(1))
             return;
 #else
@@ -413,6 +568,9 @@ void EventLoop::wakeup()
         do
         {
             ret = write(fd, &tmp, sizeof(tmp));
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+            diagnosticWakeWrites_.fetch_add(1, std::memory_order_relaxed);
+#endif
         } while (ret < 0 && errno == EINTR);
         if (ret == sizeof(tmp) ||
             (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))

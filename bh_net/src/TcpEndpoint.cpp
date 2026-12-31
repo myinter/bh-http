@@ -230,6 +230,7 @@ struct TcpEndpoint::Impl {
     bool stopped = false;
     std::shared_ptr<ICodec> codec;
     TcpHandlers handlers;
+    trantor::WriteBackpressureLimits backpressure;
 
     Impl(trantor::EventLoop* loop,
          const trantor::InetAddress& addr,
@@ -237,11 +238,12 @@ struct TcpEndpoint::Impl {
          std::shared_ptr<ICodec> c,
          TcpHandlers h,
          std::size_t ioThreads,
-         std::size_t initialReadBufferBytes)
+         std::size_t initialReadBufferBytes,
+         trantor::WriteBackpressureLimits limits)
         : acceptLoop(loop),
           server(loop, addr, name, /*reUseAddr=*/true, /*reUsePort=*/true),
           codec(c ? std::move(c) : make_segmented_shared<RawStreamCodec>()),
-          handlers(std::move(h)) {
+          handlers(std::move(h)), backpressure(limits) {
 #ifdef BH_HTTP_ENABLE_JSON
         if (handlers.onJson && dynamic_cast<RawStreamCodec*>(codec.get()))
             throw std::invalid_argument("JSON over TCP needs a message framing codec");
@@ -253,6 +255,8 @@ struct TcpEndpoint::Impl {
         server.setIoLoopThreadPool(ioPool);
         server.setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
             if (conn->connected()) {
+                if (backpressure.enabled && !conn->setWriteBackpressure(backpressure))
+                    return conn->forceClose();
                 auto ch = make_segmented_shared<TcpChannel>(
                     nextTcpChannelId.fetch_add(1, std::memory_order_relaxed), conn, codec);
                 conn->setContext(ch);
@@ -286,9 +290,10 @@ TcpEndpoint::TcpEndpoint(trantor::EventLoop* loop,
                          std::shared_ptr<ICodec> codec,
                          TcpHandlers handlers,
                          std::size_t ioThreads,
-                         std::size_t initialReadBufferBytes)
+                         std::size_t initialReadBufferBytes,
+                         trantor::WriteBackpressureLimits backpressure)
     : impl_(make_segmented_unique<Impl>(loop, listenAddr, std::move(name), std::move(codec),
-                                   std::move(handlers), ioThreads, initialReadBufferBytes)) {}
+                                   std::move(handlers), ioThreads, initialReadBufferBytes, backpressure)) {}
 
 TcpEndpoint::~TcpEndpoint() { stop(); }
 

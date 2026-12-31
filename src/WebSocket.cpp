@@ -104,12 +104,14 @@ namespace bh_http
         // the socket currently being read on this thread. No extra timer.
         struct WriteBatch
         {
+            // One TLS record at most, scoped to this read (no per-connection
+            // allocation and no waiting for a subsequent read). 线程本地共享
+            // 16 KiB 暂存区，避免每次回调在栈上分配并触发栈探测。
+            static constexpr std::size_t kCapacity = 16 * 1024;
             static thread_local WriteBatch *active;
+            static thread_local char buffer[kCapacity];
             WriteBatch *previous;
             trantor::TcpConnection *socket;
-            // One TLS record at most, scoped to this read (no per-connection
-            // allocation and no waiting for a subsequent read).
-            char data[16 * 1024];
             std::size_t used = 0;
             explicit WriteBatch(trantor::TcpConnection *s) : previous(active), socket(s)
             {
@@ -124,7 +126,7 @@ namespace bh_http
                 {
                     const auto n = std::exchange(used, 0);
                     active = nullptr;
-                    socket->send(data, n);
+                    socket->send(buffer, n);
                     active = this;
                 }
             }
@@ -137,6 +139,7 @@ namespace bh_http
         };
 
         thread_local WriteBatch *WriteBatch::active = nullptr;
+        thread_local char WriteBatch::buffer[WriteBatch::kCapacity];
 
     } // namespace
 
@@ -238,9 +241,9 @@ namespace bh_http
             buffer.retrieveAll();
             return false;
         }
-        // A single complete small message needs neither the general frame
-        // loop nor a 16 KiB batch. Copy the decoded bytes to the stack before
-        // consuming the buffer: retrieveAll may release oversized storage.
+        // A single complete small message can skip the general frame loop.
+        // Copy the decoded bytes to the stack before consuming the buffer:
+        // retrieveAll may release oversized storage.
         const auto n = buffer.readableBytes();
         if (n >= 6 && n <= 131 && !fragmented_ && !WriteBatch::active)
         {
@@ -539,7 +542,7 @@ namespace bh_http
             conn_->send(frame, 2 + len);
             return;
         }
-        if (batch && (opcode >= 8 || headerLen + len > sizeof(batch->data) - batch->used))
+        if (batch && headerLen + len > WriteBatch::kCapacity - batch->used)
             batch->flush();
 
         if (maxPendingWriteBytes_)
@@ -561,8 +564,8 @@ namespace bh_http
 
         // Encode directly in the batch to avoid a second header copy per frame.
         char scratch[10];
-        const bool buffered = batch && opcode < 8 && headerLen + len <= sizeof(batch->data);
-        char *header = buffered ? batch->data + batch->used : scratch;
+        const bool buffered = batch && headerLen + len <= WriteBatch::kCapacity;
+        char *header = buffered ? WriteBatch::buffer + batch->used : scratch;
         encodeHeader(header, opcode, len, headerLen);
         if (buffered)
         {
@@ -586,12 +589,19 @@ namespace bh_http
 
     void WebSocketConnection::sendShared(const std::shared_ptr<const PooledString> &payload, bool binary)
     {
-        // For small synchronous replies, preserve ordering inside the active
-        // batch. Larger broadcasts retain their shared, zero-copy payload.
-        if (payload && payload->size() <= 125 && conn_ && conn_->getLoop()->isInLoopThread())
-            return sendFrame(binary ? 0x2 : 0x1, payload->view());
         if (!payload || !conn_ || !conn_->connected())
             return;
+        // For small synchronous replies, preserve ordering inside the active
+        // batch. Larger broadcasts retain their shared, zero-copy payload.
+        if (conn_->getLoop()->isInLoopThread())
+        {
+            auto *activeBatch = WriteBatch::active;
+            const bool sameBatch = activeBatch && activeBatch->socket == conn_.get();
+            constexpr std::size_t kMaxBatchedSharedPayload = 1024;
+            if (payload->size() <= 125 ||
+                (sameBatch && payload->size() <= kMaxBatchedSharedPayload))
+                return sendFrame(binary ? 0x2 : 0x1, payload->view());
+        }
         // Non-global payloads must be consumed before the caller's pool expires.
         if (&payload->memoryPool() != &BlockMemPool::global())
             return sendFrame(binary ? 0x2 : 0x1, payload->view());

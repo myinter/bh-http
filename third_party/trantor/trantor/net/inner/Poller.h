@@ -37,6 +37,7 @@ class Poller : NonCopyable
         ownerLoop_->assertInLoopThread();
     }
     virtual void poll(int timeoutMs, ChannelList *activeChannels) = 0;
+    virtual void setReadyBatchLimit(size_t) {}
     virtual void updateChannel(Channel *channel) = 0;
     virtual void removeChannel(Channel *channel) = 0;
 #ifdef _WIN32

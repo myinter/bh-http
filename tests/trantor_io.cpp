@@ -2,6 +2,8 @@
 #include <bh_net/TlsCapabilities.hpp>
 #include <trantor/net/inner/TcpConnectionImpl.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/IoDiagnostics.h>
+#include <functional>
 #include <trantor/net/Channel.h>
 #include <trantor/net/EventLoopThread.h>
 #include <atomic>
@@ -19,6 +21,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <new>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 namespace {
@@ -80,6 +84,52 @@ void testDuplexReadiness() {
     close(pair[1]);
     require(calls == 1 && (ready & channel.kReadEvent) && (ready & channel.kWriteEvent),
             "simultaneous read/write readiness must dispatch once with both bits");
+}
+
+void testRawChannelReadiness() {
+    for (bool duplex : {false, true}) {
+        trantor::EventLoop loop;
+        int pair[2];
+        require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "raw socket pair");
+        struct State { trantor::EventLoop* loop; std::string calls; } state{&loop, {}};
+        trantor::Channel channel(&loop, pair[0]);
+        channel.setRawCallbacks(&state,
+            [](void* p) { auto& s = *static_cast<State*>(p); s.calls += 'R'; s.loop->quit(); },
+            [](void* p) { static_cast<State*>(p)->calls += 'W'; },
+            [](void* p) { static_cast<State*>(p)->calls += 'C'; },
+            [](void* p) { static_cast<State*>(p)->calls += 'E'; });
+        channel.enableReading();
+        if (duplex) channel.enableWriting();
+        require(write(pair[1], "x", 1) == 1, "raw readiness prime");
+        loop.runAfter(1.0, [&] { loop.quit(); });
+        loop.loop();
+        channel.disableAll();
+        channel.remove();
+        close(pair[0]);
+        close(pair[1]);
+        require(state.calls == (duplex ? "RW" : "R"), "raw event dispatch or ordering");
+    }
+    {
+        trantor::EventLoop loop;
+        int pair[2];
+        require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "tied raw socket pair");
+        bool called = false;
+        trantor::Channel channel(&loop, pair[0]);
+        channel.setRawCallbacks(&called, [](void* p) { *static_cast<bool*>(p) = true; },
+                                nullptr, nullptr, nullptr);
+        auto owner = std::make_shared<int>(1);
+        channel.tie(owner);
+        channel.enableReading();
+        owner.reset();
+        require(write(pair[1], "x", 1) == 1, "tied raw prime");
+        loop.runAfter(0.01, [&] { loop.quit(); });
+        loop.loop();
+        channel.disableAll();
+        channel.remove();
+        close(pair[0]);
+        close(pair[1]);
+        require(!called, "expired tie dispatched raw callback");
+    }
 }
 
 void testConcurrentQuit() {
@@ -156,6 +206,7 @@ void testIdleRenewal() {
 
 void testLoopWakeups() {
     trantor::EventLoop loop;
+    loop.resetIoDiagnostics();
     constexpr unsigned producers = 4, bursts = 32, perBurst = 16;
     std::array<unsigned, producers> next{};
     std::array<std::thread, producers> threads;
@@ -182,6 +233,369 @@ void testLoopWakeups() {
     loop.loop();
     for (auto& thread : threads) thread.join();
     require(timerFired && received == producers * bursts * perBurst, "lost timer or queued work");
+    if (trantor::io_diagnostics::enabled()) {
+        const auto stats = loop.ioDiagnostics();
+        require(stats.tasks == received && stats.wakeups > 0 &&
+                    stats.wakeWrites > 0 && stats.wakeWrites <= stats.wakeups,
+                "loop wakeup counters missed producer activity");
+    }
+}
+
+void testLoopTaskFairness() {
+    trantor::EventLoop loop;
+    constexpr unsigned total = 5000;
+    unsigned done = 0, whenTimerFired = total;
+    std::function<void()> task;
+    task = [&] {
+        std::this_thread::sleep_for(std::chrono::microseconds(30));
+        if (++done < total) loop.queueInLoop(task);
+        else loop.quit();
+    };
+    loop.runAfter(0.001, [&] { whenTimerFired = done; });
+    loop.queueInLoop(task);
+    loop.loop();
+    require(done == total && whenTimerFired < total, "queued tasks starved timers");
+}
+
+void testTaskWaitDiagnostics() {
+    trantor::EventLoop loop;
+    loop.queueInLoop([] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); });
+    loop.queueInLoop([&] { loop.quit(); });
+    loop.loop();
+    if (trantor::io_diagnostics::enabled()) {
+        const auto stats = loop.ioDiagnostics();
+        require(stats.maxTaskDepth >= 2 && stats.maxTaskWaitUs >= 1000,
+                "queued task depth or wait was not recorded");
+    }
+}
+
+void testReadyBatchRemovalAndReuse() {
+    trantor::EventLoop loop;
+    int fds[2][2];
+    alignas(trantor::Channel) unsigned char storage[2][sizeof(trantor::Channel)];
+    trantor::Channel* channels[2]{};
+    int calls[2]{};
+    int replacementPeer = -1;
+    int replacementCalls = 0;
+    bool replaced = false;
+    for (int i = 0; i < 2; ++i) {
+        require(socketpair(AF_UNIX, SOCK_STREAM, 0, fds[i]) == 0, "batch reuse socketpair");
+        channels[i] = new (storage[i]) trantor::Channel(&loop, fds[i][0]);
+        channels[i]->setReadCallback([&, i] {
+            ++calls[i];
+            char byte;
+            require(read(fds[i][0], &byte, 1) == 1, "batch reuse read");
+            if (replaced) return;
+            replaced = true;
+            const int other = 1 - i;
+            const int oldFd = fds[other][0];
+            channels[other]->disableAll();
+            channels[other]->remove();
+            channels[other]->~Channel();
+            close(oldFd);
+            close(fds[other][1]);
+            int fresh[2];
+            require(socketpair(AF_UNIX, SOCK_STREAM, 0, fresh) == 0, "replacement socketpair");
+            if (fresh[0] != oldFd) {
+                require(dup2(fresh[0], oldFd) == oldFd, "replacement fd reuse");
+                close(fresh[0]);
+            }
+            fds[other][0] = oldFd;
+            replacementPeer = fresh[1];
+            channels[other] = new (storage[other]) trantor::Channel(&loop, oldFd);
+            channels[other]->setReadCallback([&, oldFd] {
+                char c;
+                require(read(oldFd, &c, 1) == 1, "replacement read");
+                ++replacementCalls;
+                loop.quit();
+            });
+            channels[other]->enableReading();
+            require(write(replacementPeer, "n", 1) == 1, "prime replacement");
+        });
+        channels[i]->enableReading();
+        require(write(fds[i][1], "o", 1) == 1, "prime old channel");
+    }
+    loop.runAfter(1.0, [&] { loop.quit(); });
+    loop.loop();
+    for (auto* channel : channels) {
+        channel->disableAll();
+        channel->remove();
+        channel->~Channel();
+    }
+    for (int i = 0; i < 2; ++i) close(fds[i][0]);
+    // One original peer was closed during replacement.
+    if (calls[0]) close(fds[0][1]); else close(fds[1][1]);
+    if (replacementPeer >= 0) close(replacementPeer);
+    require(calls[0] + calls[1] == 1 && replacementCalls == 1,
+            "stale event dispatched to replacement channel");
+}
+
+void testReadyBatchExceptionCleanup() {
+    trantor::EventLoop loop;
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "exception socketpair");
+    trantor::Channel channel(&loop, pair[0]);
+    bool cleaned = false, caught = false;
+    channel.setReadCallback([] { throw std::runtime_error("ready callback failure"); });
+    channel.enableReading();
+    loop.runOnQuit([&] {
+        channel.disableAll();
+        channel.remove();
+        cleaned = true;
+    });
+    require(write(pair[1], "x", 1) == 1, "prime exception channel");
+    try { loop.loop(); } catch (const std::runtime_error&) { caught = true; }
+    close(pair[0]);
+    close(pair[1]);
+    require(cleaned && caught, "event exception cleanup");
+}
+
+void testReadyBatchFairness() {
+    {
+        trantor::EventLoop loop;
+        constexpr size_t count = 96;
+        std::array<std::array<int, 2>, count> fds{};
+        std::vector<std::unique_ptr<trantor::Channel>> channels;
+        std::array<unsigned, count> hits{};
+        unsigned total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            require(socketpair(AF_UNIX, SOCK_STREAM, 0, fds[i].data()) == 0, "hot socketpair");
+            channels.emplace_back(new trantor::Channel(&loop, fds[i][0]));
+            channels.back()->setReadCallback([&, i] {
+                ++hits[i]; // Leave the socket readable throughout the test.
+                if (total % 32 == 0) loop.queueInLoop([] {});
+                if (++total == 4096) loop.quit();
+            });
+            channels.back()->enableReading();
+            require(write(fds[i][1], "x", 1) == 1, "hot prime");
+        }
+        loop.loop();
+        for (size_t i = 0; i < count; ++i) {
+            channels[i]->disableAll();
+            channels[i]->remove();
+            close(fds[i][0]);
+            close(fds[i][1]);
+        }
+        require(*std::min_element(hits.begin(), hits.end()) > 0, "hot fd starved");
+    }
+    for (size_t limit : {128u, 256u, 512u, 1024u}) {
+        trantor::EventLoop loop;
+        trantor::EventLoop::SchedulingOptions options;
+        options.readyBatchLimit = limit;
+        options.eventBudget = std::chrono::microseconds(100);
+        options.taskBudget = std::chrono::microseconds(100);
+        require(loop.setSchedulingOptions(options), "valid scheduling options rejected");
+        auto invalid = options;
+        invalid.readyBatchLimit = 0;
+        require(!loop.setSchedulingOptions(invalid), "zero batch accepted");
+        invalid.readyBatchLimit = 1025;
+        require(!loop.setSchedulingOptions(invalid), "unbounded batch accepted");
+        constexpr size_t count = 80;
+        std::array<std::array<int, 2>, count> fds{};
+        std::vector<std::unique_ptr<trantor::Channel>> channels(count);
+        size_t handled = 0, atTask = count;
+        bool posted = false, timerFired = false;
+        for (size_t i = 0; i < count; ++i) {
+            require(socketpair(AF_UNIX, SOCK_STREAM, 0, fds[i].data()) == 0, "batch socketpair");
+            channels[i] = std::make_unique<trantor::Channel>(&loop, fds[i][0]);
+            channels[i]->setReadCallback([&, i] {
+                char byte;
+                require(read(fds[i][0], &byte, 1) == 1, "batch read");
+                ++handled;
+                if (!posted) {
+                    posted = true;
+                    loop.queueInLoop([&] {
+                        atTask = handled;
+                        // Some of these channels can still be in the ready
+                        // array. Removing them must not leave dangling pointers.
+                        for (size_t j = count / 2; j < count; ++j) {
+                            channels[j]->disableAll();
+                            channels[j]->remove();
+                            channels[j].reset();
+                        }
+                    });
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            });
+            channels[i]->enableReading();
+            require(write(fds[i][1], "x", 1) == 1, "batch prime");
+        }
+        loop.runAfter(0.02, [&] { timerFired = true; loop.quit(); });
+        loop.loop();
+        for (size_t i = 0; i < count; ++i) {
+            if (channels[i]) {
+                channels[i]->disableAll();
+                channels[i]->remove();
+                channels[i].reset();
+            }
+            close(fds[i][0]);
+            close(fds[i][1]);
+        }
+        require(atTask < count && timerFired && handled >= count / 2,
+                "ready batch starved queued work or timers");
+    }
+}
+
+void testLoopQuitDrain() {
+    trantor::EventLoop loop;
+    unsigned done = 0;
+    for (unsigned i = 0; i < 3000; ++i)
+        loop.queueInLoop([&, i] { ++done; if (!i) loop.quit(); });
+    loop.loop();
+    require(done == 3000, "quit lost accepted tasks");
+}
+
+void testIdleAfterSlowCallback() {
+    using Clock = std::chrono::steady_clock;
+    trantor::EventLoop loop;
+    auto wheel = make_segmented_shared<trantor::TimingWheel>(&loop, 1, 0.05f, 24);
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "slow idle socket pair");
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+        &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+    Clock::time_point sent, closed;
+    conn->setRecvMsgCallback([&](const auto& c, auto* buf) {
+        buf->retrieveAll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        sent = Clock::now();
+        c->send("x", 1);
+    });
+    conn->setCloseCallback([&](const auto&) { closed = Clock::now(); loop.quit(); });
+    conn->enableKickingOff(1, wheel);
+    conn->connectEstablished();
+    loop.runAfter(0.1, [&] { require(write(pair[1], "a", 1) == 1, "slow idle write"); });
+    loop.runAfter(5.0, [&] { loop.quit(); });
+    loop.loop();
+    require(sent != Clock::time_point{} && closed >= sent + std::chrono::seconds(1),
+            "slow callback caused early idle close");
+    conn->connectDestroyed();
+    close(pair[1]);
+}
+
+void testOwnedPartialAndHalfClose() {
+    trantor::EventLoop loop;
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "owned socket pair");
+    int size = 4096;
+    require(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0,
+            "small send buffer");
+    require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "owned nonblocking");
+    timeval timeout{}; timeout.tv_sec = 4;
+    setsockopt(pair[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+        &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+    unsigned closes = 0;
+    conn->setCloseCallback([&](const auto&) { ++closes; loop.quit(); });
+    conn->connectEstablished();
+    std::string expected;
+    for (int i = 0; i < 4; ++i) {
+        std::string payload(128 * 1024 + i * 17, static_cast<char>('a' + i));
+        expected += payload;
+        trantor::MsgBuffer buf(payload.size());
+        buf.append(payload);
+        conn->send(std::move(buf));
+        require(buf.readableBytes() == 0, "owned buffer was not transferred");
+    }
+    require(conn->pendingWriteBytes() > 0, "partial send was not exercised");
+    require(shutdown(pair[1], SHUT_WR) == 0, "peer half close");
+    std::string received;
+    std::thread reader([&] {
+        char chunk[2048];
+        while (received.size() < expected.size()) {
+            auto n = read(pair[1], chunk, sizeof(chunk));
+            if (n <= 0) break;
+            received.append(chunk, n);
+        }
+    });
+    loop.runAfter(6.0, [&] { loop.quit(); });
+    loop.loop();
+    reader.join();
+    require(closes == 1 && received == expected && conn->pendingWriteBytes() == 0,
+            "partial write or half close lost ordered data");
+    conn->connectDestroyed();
+    close(pair[1]);
+}
+
+void testWriteBackpressure() {
+    auto makePair = [] (int (&pair)[2]) {
+        require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "backpressure socket pair");
+        int size = 4096;
+        require(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0 &&
+                fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "backpressure socket options");
+        timeval timeout{}; timeout.tv_sec = 2;
+        setsockopt(pair[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    };
+    trantor::WriteBackpressureLimits limits;
+    limits.enabled = true;
+    limits.lowWaterBytes = 1024;
+    limits.highWaterBytes = 4096;
+    limits.maxConnectionBytes = 256 * 1024;
+    limits.maxLoopBytes = limits.maxGlobalBytes = 512 * 1024;
+    limits.slowTimeoutSeconds = .03;
+    std::string payload(128 * 1024, 'x');
+    for (int mode = 0; mode < 3; ++mode) {
+        trantor::EventLoop loop;
+        int pair[2]; makePair(pair);
+        auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+            &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+        int closes = 0, reads = 0;
+        conn->setCloseCallback([&](const auto&) { ++closes; loop.quit(); });
+        conn->setRecvMsgCallback([&](const auto&, auto* buf) {
+            ++reads; buf->retrieveAll(); loop.quit();
+        });
+        conn->connectEstablished();
+        auto config = limits;
+        if (mode == 0) config.maxConnectionBytes = config.highWaterBytes;
+        if (mode == 2) config.slowTimeoutSeconds = 1;
+        require(conn->setWriteBackpressure(config), "backpressure configuration");
+        conn->send(payload);
+        if (mode == 0) {
+            require(closes == 1, "connection limit did not close");
+        } else {
+            require(conn->pendingWriteBytes() >= config.highWaterBytes, "high water not reached");
+            std::thread reader;
+            if (mode == 2) reader = std::thread([&] {
+                size_t received = 0;
+                char data[4096];
+                while (received < payload.size()) {
+                    auto n = read(pair[1], data, sizeof(data));
+                    if (n <= 0) return;
+                    received += static_cast<size_t>(n);
+                }
+                (void)write(pair[1], "r", 1);
+            });
+            loop.runAfter(2.0, [&] { loop.quit(); });
+            loop.loop();
+            if (reader.joinable()) reader.join();
+            if (mode == 1) require(closes == 1, "slow connection timeout");
+            else require(reads == 1 && !conn->pendingWriteBytes(), "low water did not resume reads");
+        }
+        conn->connectDestroyed();
+        close(pair[1]);
+    }
+    for (bool global : {false, true}) {
+        trantor::EventLoop loop;
+        int a[2], b[2]; makePair(a); makePair(b);
+        auto first = make_segmented_shared<trantor::TcpConnectionImpl>(
+            &loop, a[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+        auto second = make_segmented_shared<trantor::TcpConnectionImpl>(
+            &loop, b[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+        first->connectEstablished(); second->connectEstablished();
+        auto config = limits;
+        config.slowTimeoutSeconds = 2;
+        if (global) config.maxGlobalBytes = 80 * 1024;
+        else config.maxLoopBytes = 80 * 1024;
+        require(first->setWriteBackpressure(config) && second->setWriteBackpressure(config),
+                "shared backpressure configuration");
+        const std::string data(64 * 1024, 'b');
+        first->send(data);
+        require(first->pendingWriteBytes() > 40 * 1024, "shared budget setup");
+        second->send(data);
+        require(!second->connected(), "shared backpressure budget exceeded");
+        first->forceClose();
+        first->connectDestroyed(); second->connectDestroyed();
+        close(a[1]); close(b[1]);
+    }
 }
 
 void testMsgBufferPooledStorage() {
@@ -207,6 +621,14 @@ void testMsgBufferPooledStorage() {
     copy.retrieveAll();
     require(copy.readableBytes() == 0 && buffer.readableBytes() == 117,
             "MsgBuffer copy shares storage unexpectedly");
+
+    trantor::MsgBuffer prefixed(4096);
+    prefixed.append("body", 4);
+    prefixed.addInFront("head", 4);
+    trantor::MsgBuffer prefixCopy(prefixed);
+    require(std::string(prefixCopy.peek(), prefixCopy.readableBytes()) == "headbody" &&
+                prefixCopy.writableBytes() == prefixed.writableBytes(),
+            "copy lost prepend data or capacity");
 
     // Move must preserve the pointer (pooled block ownership is transferred).
     const char *peek = buffer.peek();
@@ -302,6 +724,7 @@ void testReadFdNonBlocking() {
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "readFd socket pair");
     require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "nonblocking readFd");
     trantor::MsgBuffer buffer(32);
+    trantor::io_diagnostics::reset();
     int error = 0;
     size_t offered = 0;
     require(buffer.readFd(pair[0], &error, &offered, 8) == -1 &&
@@ -317,6 +740,12 @@ void testReadFdNonBlocking() {
     close(pair[1]);
     require(buffer.readFd(pair[0], &error, &offered, 8) == 0 &&
                 buffer.read(6) == "abcdef", "EOF discarded readable data");
+    if (trantor::io_diagnostics::enabled()) {
+        const auto stats = trantor::io_diagnostics::snapshot();
+        require(stats.reads == 4 && stats.readBytes == 6 && stats.readFull == 1 &&
+                    stats.readShort == 1 && stats.readAgain == 1 && stats.readEof == 1,
+                "per-loop read counters mismatch");
+    }
     close(pair[0]);
 }
 
@@ -404,10 +833,20 @@ int main() {
     }
     testKtlsMissCache();
     testDuplexReadiness();
+    testRawChannelReadiness();
     testConcurrentQuit();
     testIdleWheelBursts();
     testIdleRenewal();
     testLoopWakeups();
+    testLoopTaskFairness();
+    testTaskWaitDiagnostics();
+    testReadyBatchFairness();
+    testReadyBatchRemovalAndReuse();
+    testReadyBatchExceptionCleanup();
+    testLoopQuitDrain();
+    testIdleAfterSlowCallback();
+    testOwnedPartialAndHalfClose();
+    testWriteBackpressure();
     testMsgBufferPooledStorage();
     testReadBufferRetention();
     testReadFdNonBlocking();

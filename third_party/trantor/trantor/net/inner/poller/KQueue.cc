@@ -81,7 +81,7 @@ void KQueue::poll(int timeoutMs, ChannelList *activeChannels)
                            NULL,
                            0,
                            events_.data(),
-                           static_cast<int>(events_.size()),
+                           static_cast<int>(std::min(events_.size(), readyBatchLimit_)),
                            &timeout);
     int savedErrno = errno;
     // Timestamp now(Timestamp::now());
@@ -89,9 +89,10 @@ void KQueue::poll(int timeoutMs, ChannelList *activeChannels)
     {
         // LOG_TRACE << numEvents << " events happened";
         fillActiveChannels(numEvents, activeChannels);
-        if (static_cast<size_t>(numEvents) == events_.size())
+        if (static_cast<size_t>(numEvents) == events_.size() &&
+            events_.size() < readyBatchLimit_)
         {
-            events_.resize(events_.size() * 2);
+            events_.resize(std::min(events_.size() * 2, readyBatchLimit_));
         }
     }
     else if (numEvents == 0)

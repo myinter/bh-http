@@ -119,7 +119,7 @@ class TRANTOR_EXPORT TimingWheel
     ~TimingWheel();
 
   private:
-    std::shared_ptr<IdleRing> idleRing_;
+    IdleRing *idleRing_ = nullptr;
     PooledVector<PooledVector<EntryBucket>> wheels_{BlockMemPool::global()};
     PooledVector<size_t> wheelHeads_{BlockMemPool::global()};
     EntryBucket &bucket(size_t wheel, size_t index) {

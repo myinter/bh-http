@@ -12,6 +12,7 @@ extern "C" void bh_probe_handshake(bool, bool, bool, const char *);
 #include <trantor/net/EventLoop.h>
 #include <chrono>
 #include <trantor/net/inner/TLSProvider.h>
+#include <trantor/net/inner/TcpConnectionImpl.h>
 
 #include <bh_net/TlsCapabilities.hpp>
 #ifdef BH_NET_PICOTLS
@@ -855,6 +856,23 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     {
     }
 
+    // SSL and picotls may retain complete records after the socket has been
+    // drained. Resume on the owning loop even when no new fd event arrives.
+    void scheduleReadContinuation()
+    {
+        if (readResumePending_) return;
+        readResumePending_ = true;
+        auto self = std::static_pointer_cast<OpenSSLProvider>(shared_from_this());
+        // The TLS factory is used by TcpConnectionImpl. Hold the connection
+        // through the callback because the provider stores a non-owning pointer.
+        auto connection = static_cast<TcpConnectionImpl *>(conn_)->shared_from_this();
+        loop_->queueInLoop([self, connection] {
+            self->readResumePending_ = false;
+            if (!connection->disconnected() && !self->processedSslError_)
+                connection->resumeTlsRead();
+        });
+    }
+
     void initializeOpenSSL()
     {
         ssl_ = SSL_new(contextPtr_->ctx());
@@ -1143,7 +1161,11 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
         LOG_TRACE << "Received " << buffer->readableBytes()
                   << " bytes from lower layer";
         if (buffer->readableBytes() == 0)
+        {
+            processApplicationData();
+            dispatchEvents();
             return;
+        }
         noteActivity();
         while (buffer->readableBytes() > 0)
         {
@@ -1589,9 +1611,16 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     void processApplicationData()
     {
         constexpr size_t maxSingleRead = 128 * 1024;
+        constexpr size_t maxBytesPerTurn = 64 * 1024;
         constexpr size_t maxWritibleBytes = (std::numeric_limits<int>::max)();
+        size_t readBytes = 0;
         while (true)
         {
+            if (readBytes >= maxBytesPerTurn)
+            {
+                scheduleReadContinuation();
+                return;
+            }
             // After a full record, the next SSL_read normally returns
             // WANT_READ. Reuse its remaining space instead of doubling a
             // full-sized plaintext block just to probe for more data.
@@ -1612,7 +1641,8 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             }
             // clamp to int, because that's what SSL_read accepts
             const size_t wrtibleSize =
-                (std::min)(maxWritibleBytes, recvBuffer_.writableBytes());
+                (std::min)({maxWritibleBytes, recvBuffer_.writableBytes(),
+                            maxBytesPerTurn - readBytes});
             ERR_clear_error();
             int n = SSL_read(ssl_, recvBuffer_.beginWrite(), (int)wrtibleSize);
             const int error = n <= 0 ? SSL_get_error(ssl_, n) : SSL_ERROR_NONE;
@@ -1625,6 +1655,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
             else if (n > 0)
             {
                 recvBuffer_.hasWritten(n);
+                readBytes += static_cast<size_t>(n);
                 LOG_TRACE << "Received " << n << " bytes from SSL";
                 plaintextPending_ = true;
                 // Level-triggered epoll will report more socket input. Always
@@ -1798,6 +1829,7 @@ struct OpenSSLProvider : public TLSProvider, public NonCopyable
     bool plaintextPending_{false};
     bool closePending_{false};
     bool dispatchingEvents_{false};
+    bool readResumePending_{false};
 };
 
 std::shared_ptr<TLSProvider> trantor::newTLSProvider(TcpConnection *conn,

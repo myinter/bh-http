@@ -13,6 +13,8 @@
  */
 
 #include <trantor/utils/Logger.h>
+#include <algorithm>
+#include <trantor/net/inner/IoDiagnostics.h>
 #include "Channel.h"
 #include "EpollPoller.h"
 #ifdef __linux__
@@ -87,17 +89,24 @@ void EpollPoller::poll(int timeoutMs, ChannelList *activeChannels)
 {
     int numEvents = ::epoll_wait(epollfd_,
                                  &*events_.begin(),
-                                 static_cast<int>(events_.size()),
+                                 static_cast<int>(std::min(events_.size(), readyBatchLimit_)),
                                  timeoutMs);
     int savedErrno = errno;
+    TRANTOR_IO_ADD(polls, 1);
+    if (numEvents > 0)
+    {
+        TRANTOR_IO_ADD(ready, numEvents);
+        TRANTOR_IO_MAX(maxReady, numEvents);
+    }
     // Timestamp now(Timestamp::now());
     if (numEvents > 0)
     {
         // LOG_TRACE << numEvents << " events happened";
         fillActiveChannels(numEvents, activeChannels);
-        if (static_cast<size_t>(numEvents) == events_.size())
+        if (static_cast<size_t>(numEvents) == events_.size() &&
+            events_.size() < readyBatchLimit_)
         {
-            events_.resize(events_.size() * 2);
+            events_.resize(std::min(events_.size() * 2, readyBatchLimit_));
         }
     }
     else if (numEvents == 0)
@@ -192,6 +201,9 @@ void EpollPoller::updateChannel(Channel *channel)
         }
         else
         {
+            // interest 未变化时无需再次 epoll_ctl(MOD)。
+            if (channel->registeredEvents() == channel->events())
+                return;
             update(EPOLL_CTL_MOD, channel);
         }
     }
@@ -215,6 +227,7 @@ void EpollPoller::removeChannel(Channel *channel)
         update(EPOLL_CTL_DEL, channel);
     }
     channel->setIndex(kNew);
+    channel->setRegisteredEvents(-1);
 }
 void EpollPoller::update(int operation, Channel *channel)
 {
@@ -228,10 +241,22 @@ void EpollPoller::update(int operation, Channel *channel)
         event.events |= EPOLLRDHUP;
     }
 #endif
+    if (operation == EPOLL_CTL_MOD &&
+        channel->registeredEvents() == channel->events())
+        return;
     event.data.ptr = channel;
     int fd = channel->fd();
-    if (::epoll_ctl(epollfd_, operation, fd, &event) < 0)
+    if (operation == EPOLL_CTL_ADD) TRANTOR_IO_ADD(epollAdd, 1);
+    else if (operation == EPOLL_CTL_MOD) TRANTOR_IO_ADD(epollMod, 1);
+    else if (operation == EPOLL_CTL_DEL) TRANTOR_IO_ADD(epollDel, 1);
+    if (::epoll_ctl(epollfd_, operation, fd, &event) == 0)
     {
+        channel->setRegisteredEvents(operation == EPOLL_CTL_DEL ? -1
+                                                               : channel->events());
+    }
+    else
+    {
+        TRANTOR_IO_ADD(epollErrors, 1);
         if (operation == EPOLL_CTL_DEL)
         {
             // LOG_SYSERR << "epoll_ctl op =" << operationToString(operation) <<

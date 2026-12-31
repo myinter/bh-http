@@ -175,4 +175,10 @@ BufferNodePtr BufferNode::newFileBufferNode(const wchar_t *fileName,
 {
     return make_segmented_shared<FileBufferNode>(fileName, offset, length);
 }
+RawBufferNode BufferNode::newFileBufferNodeRaw(const wchar_t *fileName,
+                                               long long offset,
+                                               long long length)
+{
+    return makeRawBufferNode<FileBufferNode>(fileName, offset, length);
+}
 }  // namespace trantor

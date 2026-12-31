@@ -16,6 +16,7 @@
 // Author: Tao An
 
 #pragma once
+#include <trantor/net/IoDiagnostics.h>
 #include <trantor/utils/NonCopyable.h>
 #include <trantor/utils/Date.h>
 #include <trantor/utils/LockFreeQueue.h>
@@ -25,10 +26,12 @@
 #include <memory>
 #include <vector>
 #include <queue>
+#include <deque>
 #include <functional>
 #include <chrono>
 #include <limits>
 #include <atomic>
+#include <unordered_set>
 
 namespace trantor
 {
@@ -55,8 +58,35 @@ enum
 class TRANTOR_EXPORT EventLoop : NonCopyable
 {
   public:
+    struct SchedulingOptions
+    {
+        size_t readyBatchLimit = 256;
+        std::chrono::microseconds eventBudget{1000};
+        std::chrono::microseconds taskBudget{1000};
+        // Opt in after measuring the workload on the target host.
+        bool adaptiveIoBudgets = false;
+    };
     EventLoop();
     ~EventLoop();
+
+    // Configure on the owner thread before loop() starts. A callback is never
+    // interrupted; time limits are checked between callbacks.
+    bool setSchedulingOptions(const SchedulingOptions &options);
+    // May be changed on the owner loop after startup.
+    void setAdaptiveIoBudgets(bool enabled)
+    {
+        assertInLoopThread();
+        scheduling_.adaptiveIoBudgets = enabled;
+    }
+
+    // Owner thread only. Bulk work can use more of an otherwise quiet loop.
+    size_t ioByteBudget(bool bulk) const noexcept
+    {
+        if (!scheduling_.adaptiveIoBudgets) return 64 * 1024;
+        if (ioTaskPressure_ || ioReadyCount_ >= 64) return 16 * 1024;
+        if (ioReadyCount_ >= 16) return 32 * 1024;
+        return bulk && ioReadyCount_ <= 8 ? 256 * 1024 : 64 * 1024;
+    }
 
     /**
      * @brief Run the event loop. This method will be blocked until the event
@@ -70,6 +100,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
      *
      */
     void quit();
+
+    // Read on the owner thread. Wakeup counts include producer threads.
+    io_diagnostics::Counters ioDiagnostics() const noexcept;
+    void resetIoDiagnostics() noexcept;
 
     /**
      * @brief Assertion that the current thread is the thread to which the event
@@ -94,6 +128,12 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
      *
      */
     void resetAfterFork();
+
+    /** Return the current monotonic time. This remains accurate during long callbacks. */
+    std::chrono::steady_clock::time_point steadyNow() const noexcept
+    {
+        return std::chrono::steady_clock::now();
+    }
 
     /**
      * @brief Return true if the current thread is the thread to which the event
@@ -304,6 +344,7 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     void runOnQuit(const Func &cb);
 
   private:
+    bool dispatchChannel(Channel *channel);
     void abortNotInLoopThread();
     void wakeup();
     void wakeupRead();
@@ -314,15 +355,32 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
 
     ChannelList activeChannels_;
     Channel *currentActiveChannel_;
+    SchedulingOptions scheduling_;
+    size_t ioReadyCount_ = 0;
+    bool ioTaskPressure_ = false;
+    std::unordered_set<Channel *> removedDuringDispatch_;
+    std::chrono::steady_clock::time_point dispatchStart_;
+    size_t dispatchedSinceYield_ = 0;
 
     bool eventHandling_;
-    MpscQueue<Func> funcs_;
+    struct QueuedTask
+    {
+        Func function;
+        std::chrono::steady_clock::time_point enqueued;
+    };
+    MpscQueue<QueuedTask> funcs_;
+    // Only the owner thread accesses this queue. Tasks posted while consuming
+    // a batch are left for the next loop turn.
+    std::deque<QueuedTask> localFuncs_;
+    std::atomic<std::uint64_t> diagnosticTaskDepth_{0};
     std::unique_ptr<TimerQueue> timerQueue_;
     MpscQueue<Func> funcsOnQuit_;
     bool callingFuncs_{false};
     // 记录是否已经向唤醒 fd 写入过一次通知。
     // 多个生产者在事件循环尚未读取该通知时共享同一次唤醒，避免每次 queueInLoop 都触发一次 write 系统调用。
     std::atomic<bool> wakeupPending_{false};
+    std::atomic<std::uint64_t> diagnosticWakeups_{0};
+    std::atomic<std::uint64_t> diagnosticWakeWrites_{0};
 #ifdef __linux__
     int wakeupFd_;
     std::unique_ptr<Channel> wakeupChannelPtr_;
@@ -332,7 +390,7 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::unique_ptr<Channel> wakeupChannelPtr_;
 #endif
 
-    void doRunInLoopFuncs();
+    bool doRunInLoopFuncs(bool drainAll = false);
 #ifdef _WIN32
     size_t index_{size_t(-1)};
 #else

@@ -1,0 +1,27 @@
+#pragma once
+
+#include <trantor/exports.h>
+#include <array>
+#include <cstdint>
+
+namespace trantor::io_diagnostics
+{
+// Counters belong to the calling I/O thread. Take snapshots on that thread.
+// A disabled build returns zero counters and never updates them.
+struct Counters
+{
+    std::uint64_t polls{}, ready{}, maxReady{};
+    std::uint64_t epollAdd{}, epollMod{}, epollDel{}, epollErrors{};
+    std::uint64_t reads{}, readBytes{}, readFull{}, readShort{}, readAgain{}, readEof{}, readErrors{};
+    std::uint64_t writes{}, writeBytes{}, writePartial{}, writeAgain{}, writeErrors{}, writevCalls{};
+    std::uint64_t allocations{}, allocatedBytes{}, growths{}, compactions{}, copiedBytes{};
+    // Capacity buckets are floor(log2(bytes)), capped at 31.
+    std::array<std::uint64_t, 32> capacities{};
+    std::uint64_t wakeups{}, wakeWrites{}, tasks{}, maxTaskBatch{};
+    std::uint64_t maxTaskDepth{}, maxTaskWaitUs{};
+};
+
+TRANTOR_EXPORT bool enabled() noexcept;
+TRANTOR_EXPORT Counters snapshot() noexcept;
+TRANTOR_EXPORT void reset() noexcept;
+}  // namespace trantor::io_diagnostics

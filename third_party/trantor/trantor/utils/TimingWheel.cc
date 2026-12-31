@@ -22,7 +22,7 @@ using namespace trantor;
 
 // TCP timeouts have one link per connection. Generic EntryPtr users retain
 // their existing ownership and deduplication semantics.
-struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
+struct TimingWheel::IdleRing
 {
     EventLoop *loop;
     // The sentinels live inside the single globally pooled ring allocation.
@@ -31,8 +31,19 @@ struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
     IdleNode ready;
     size_t index = 0;
     bool deferred = false;
+    TimerId drainTimerId = InvalidTimerId;
+    // 单线程手动引用计数（非原子）：TimingWheel 持有一份，advance/drain 回调期间
+    // 额外持有，保证回调中销毁 TimingWheel 时 IdleRing 在返回前有效。
+    std::uint32_t refs = 1;
 
     explicit IdleRing(EventLoop *owner) : loop(owner) {}
+
+    void retain() noexcept { ++refs; }
+    void release() noexcept
+    {
+        if (--refs == 0)
+            destroy_segmented_raw(this);
+    }
 
     static void clear(IdleNode &root)
     {
@@ -41,6 +52,12 @@ struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
 
     void stop()
     {
+        if (drainTimerId != InvalidTimerId)
+        {
+            loop->invalidateTimer(drainTimerId);
+            drainTimerId = InvalidTimerId;
+        }
+        deferred = false;
         clear(ready);
         for (size_t i = 0; i < size; ++i) clear(slots[i]);
     }
@@ -57,6 +74,11 @@ struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
 
     void advance()
     {
+        retain();
+        struct Guard {
+            IdleRing *ring;
+            ~Guard() { ring->release(); }
+        } guard{this};
         index = (index + 1) % size;
         auto &root = slots[index];
         if (root.next_ == &root) return;
@@ -72,6 +94,11 @@ struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
 
     void drain()
     {
+        retain();
+        struct Guard {
+            IdleRing *ring;
+            ~Guard() { ring->release(); }
+        } guard{this};
         deferred = false;
         for (size_t n = 0; n < 512 && ready.next_ != &ready; ++n)
         {
@@ -82,8 +109,9 @@ struct TimingWheel::IdleRing : std::enable_shared_from_this<IdleRing>
         if (ready.next_ != &ready)
         {
             deferred = true;
-            loop->runAfter(0.001, [weak = weak_from_this()] {
-                if (auto ring = weak.lock()) ring->drain();
+            drainTimerId = loop->runAfter(0.001, [this] {
+                drainTimerId = InvalidTimerId;
+                drain();
             });
         }
     }
@@ -111,7 +139,7 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
     assert(maxTimeout > 0);
     assert(ticksInterval > 0);
     assert(bucketsNumPerWheel_ > 1);
-    idleRing_ = make_segmented_shared<IdleRing>(loop_);
+    idleRing_ = make_segmented_raw<IdleRing>(loop_);
     size_t maxTickNum = static_cast<size_t>(maxTimeout / ticksInterval);
     auto ticksNum = bucketsNumPerWheel;
     wheelsNum_ = 1;
@@ -144,8 +172,8 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
             }
             pow = pow * bucketsNumPerWheel_;
         }
-        auto ring = idleRing_; // callbacks may stop the server
-        ring->advance();
+        if (auto *ring = idleRing_) // callbacks may stop the server
+            ring->advance();
     });
 }
 
@@ -153,7 +181,12 @@ TimingWheel::~TimingWheel()
 {
     loop_->assertInLoopThread();
     loop_->invalidateTimer(timerId_);
-    idleRing_->stop();
+    if (idleRing_)
+    {
+        idleRing_->stop();
+        idleRing_->release();
+        idleRing_ = nullptr;
+    }
     for (size_t i = wheels_.size(); i > 0; --i)
         wheels_[i - 1].clear();
     LOG_TRACE << "TimingWheel destruct!";

@@ -1,5 +1,6 @@
 #pragma once
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <trantor/net/TcpConnection.h>
 
 #include "HttpTypes.hpp"
 #include "bh_net/TlsCapabilities.hpp"
@@ -99,6 +100,14 @@ namespace bh_http
         bh_net::TlsBackend tlsBackend = bh_net::TlsBackend::Auto;
         bool tlsEnableSessionTickets = true; // Stateless server session tickets (static certificate path)
         std::size_t maxPipelineDepth = 32;
+        // Bound unread pipeline bytes retained while parsing yields to the loop.
+        std::size_t maxDeferredHttpInputBytes = 256 * 1024;
+        // Coalesce synchronous small HTTP replies within one receive callback.
+        bool batchHttpPipelineWrites = true;
+        bool adaptiveIoBudgets = false;
+        // Optional transport limits shared across this process's opted-in
+        // connections. HTTP response reservations remain separately bounded.
+        trantor::WriteBackpressureLimits tcpWriteBackpressure;
         std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;
         std::size_t maxBlockingQueuedJobs = 1024;
         std::size_t maxBlockingQueuedBytes = 16 * 1024 * 1024;

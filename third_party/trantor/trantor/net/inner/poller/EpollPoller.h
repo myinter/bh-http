@@ -39,6 +39,7 @@ class EpollPoller : public Poller
     explicit EpollPoller(EventLoop *loop);
     virtual ~EpollPoller();
     virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;
 #ifdef _WIN32
@@ -50,6 +51,7 @@ class EpollPoller : public Poller
 #endif
 
   private:
+    size_t readyBatchLimit_ = 256;
 #if defined __linux__ || defined _WIN32
     static const int kInitEventListSize = 256;
 #ifdef _WIN32

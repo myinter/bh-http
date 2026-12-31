@@ -38,6 +38,7 @@ class KQueue : public Poller
     explicit KQueue(EventLoop *loop);
     virtual ~KQueue();
     virtual void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;
     virtual void resetAfterFork() override;
@@ -53,6 +54,7 @@ class KQueue : public Poller
     bool userEventReady_ = false;
     void registerWakeup() noexcept;
 #endif
+    size_t readyBatchLimit_ = 256;
 #ifdef USE_KQUEUE
     static const int kInitEventListSize = 16;
     int kqfd_;

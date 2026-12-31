@@ -14,15 +14,16 @@
 
 #ifndef _WIN32
 #include <sys/uio.h>
-#include <sys/ioctl.h>
 #endif
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "TcpConnectionImpl.h"
 #include "TlsDiagnostics.h"
+#include <trantor/net/inner/IoDiagnostics.h>
 #include "Socket.h"
 #include "Channel.h"
 #include <trantor/utils/Utilities.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -41,10 +42,62 @@
 
 using namespace trantor;
 
-// 每轮事件循环中流式/文件节点最多发送的字节数，超过后把事件循环让给同一循环上的其它连接。
-// 原先该上限写在 sendNodeInLoop 内部，每个节点都会重新获得 64 KiB 预算；
-// 现在改为由调用方传入，在 writeCallback 中按回调累计，保证排队多个节点时总预算仍然有界。
+// 排队发送按回调共享预算。首次直写允许较大的一次突发。
 static constexpr size_t kMaxStreamBytesPerLoopTurn = 64 * 1024;
+static constexpr size_t kMaxDirectMemoryBytes = 256 * 1024;
+
+namespace
+{
+// There is at most one EventLoop per thread. Only opted-in connections
+// participate in these logical queued-payload budgets.
+std::atomic<std::size_t> globalBackpressureBytes{0};
+thread_local std::size_t loopBackpressureBytes = 0;
+
+// Successful reads and inline writes can occur inside the same callback.
+// Stamp at callback exit, so a slow handler cannot cause an early idle close.
+class ActivityScope
+{
+  public:
+    ActivityScope(const void *owner,
+                  std::chrono::steady_clock::time_point &stamp,
+                  bool enabled) noexcept
+        : stamp_(stamp), enabled_(enabled)
+    {
+        if (enabled_)
+        {
+            previousOwner_ = currentOwner_;
+            previousActive_ = currentActive_;
+            currentOwner_ = owner;
+            currentActive_ = false;
+        }
+    }
+    ~ActivityScope()
+    {
+        if (!enabled_) return;
+        if (currentActive_) stamp_ = std::chrono::steady_clock::now();
+        currentOwner_ = previousOwner_;
+        currentActive_ = previousActive_;
+    }
+    static void mark(const void *owner,
+                     std::chrono::steady_clock::time_point &stamp) noexcept
+    {
+        if (currentOwner_ == owner)
+            currentActive_ = true;
+        else
+            stamp = std::chrono::steady_clock::now();
+    }
+
+  private:
+    std::chrono::steady_clock::time_point &stamp_;
+    bool enabled_;
+    const void *previousOwner_ = nullptr;
+    bool previousActive_ = false;
+    static thread_local const void *currentOwner_;
+    static thread_local bool currentActive_;
+};
+thread_local const void *ActivityScope::currentOwner_ = nullptr;
+thread_local bool ActivityScope::currentActive_ = false;
+}  // namespace
 
 #ifdef _WIN32
 // Winsock does not set errno, and WSAGetLastError() has different values than
@@ -82,10 +135,66 @@ static inline bool isEAGAIN()
     }
 }
 
-static bool isTrackedPendingNode(const BufferNodePtr &node) noexcept
+static bool isTrackedPendingNode(const BufferNode *node) noexcept
 {
     return node && !node->isFile() && !node->isStream() && !node->isAsync();
 }
+
+// 跨线程 send(const char*, len) 的复制缓冲：单所有权可移动句柄，避免 shared_ptr
+// 原子引用计数；仅在极少数确实发生 lambda 拷贝时复制数据，正常队列移动不复制。
+template <class T>
+class PooledOwner
+{
+  public:
+    PooledOwner() = default;
+    explicit PooledOwner(T *ptr) : ptr_(ptr) {}
+    template <class... Args>
+    static PooledOwner create(Args &&...args)
+    {
+        return PooledOwner(make_segmented_raw<T>(std::forward<Args>(args)...));
+    }
+    PooledOwner(const PooledOwner &other)
+        : ptr_(other.ptr_ ? make_segmented_raw<T>(*other.ptr_) : nullptr)
+    {
+    }
+    PooledOwner(PooledOwner &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    PooledOwner &operator=(const PooledOwner &other)
+    {
+        if (this != &other)
+        {
+            reset();
+            if (other.ptr_)
+                ptr_ = make_segmented_raw<T>(*other.ptr_);
+        }
+        return *this;
+    }
+    PooledOwner &operator=(PooledOwner &&other) noexcept
+    {
+        if (this != &other)
+        {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+    ~PooledOwner() { reset(); }
+    void reset() noexcept
+    {
+        if (ptr_)
+        {
+            T *old = ptr_;
+            ptr_ = nullptr;
+            destroy_segmented_raw(old);
+        }
+    }
+    T *get() const noexcept { return ptr_; }
+    T *operator->() const noexcept { return ptr_; }
+    T &operator*() const noexcept { return *ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+  private:
+    T *ptr_ = nullptr;
+};
 
 TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      int socketfd,
@@ -184,6 +293,12 @@ void TcpConnectionImpl::readCallback()
 {
     // LOG_TRACE<<"read Callback";
     loop_->assertInLoopThread();
+    // A readiness event may have been returned before reading was paused.
+    if (applicationReadPaused_ ||
+        (backpressure_ && backpressure_->paused && !tlsProviderPtr_ &&
+         !encryptionPending_ && !tlsHandshakePending_))
+        return;
+    ActivityScope activity(this, lastActiveTime_, idleTimeout_.load(std::memory_order_relaxed) != 0);
     // 单次事件循环最多读取 64 KiB，与发送侧的每轮预算保持一致，
     // 防止持续有数据的连接独占事件循环，让同一循环上的其它连接有机会被处理。
     if (tlsProviderPtr_ && tlsProviderPtr_->direct)
@@ -204,7 +319,7 @@ void TcpConnectionImpl::readCallback()
             ioChannel_.enableWriting();
         return;
     }
-    static constexpr size_t kMaxReadBytesPerLoopTurn = 64 * 1024;
+    const size_t kMaxReadBytesPerLoopTurn = loop_->ioByteBudget(fullReadStreak_ >= 3);
 
     int ret = 0;
     size_t totalRead = 0;
@@ -224,6 +339,7 @@ void TcpConnectionImpl::readCallback()
         {
             offered = std::min(readBuffer_.writableBytes(), kMaxReadBytesPerLoopTurn - totalRead);
             n = ::read(socket_.fd(), readBuffer_.beginWrite(), offered);
+            TRANTOR_IO_READ(n, offered, errno);
             if (n > 0) readBuffer_.hasWritten(static_cast<size_t>(n));
             else if (n < 0) ret = errno;
         }
@@ -242,17 +358,17 @@ void TcpConnectionImpl::readCallback()
         }
         if (n < 0)
         {
-            if (errno == EINTR)
+            if (ret == EINTR)
             {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            if (ret == EAGAIN || ret == EWOULDBLOCK)
             {
                 LOG_TRACE << "EAGAIN, errno=" << errno
                           << " fd=" << socket_.fd();
                 break;
             }
-            if (errno == EPIPE || errno == ECONNRESET)
+            if (ret == EPIPE || ret == ECONNRESET)
             {
 #ifdef _WIN32
                 LOG_TRACE << "WSAENOTCONN or WSAECONNRESET, errno=" << errno
@@ -266,7 +382,7 @@ void TcpConnectionImpl::readCallback()
                 break;
             }
 #ifdef _WIN32
-            if (errno == WSAECONNABORTED)
+            if (ret == WSAECONNABORTED)
             {
                 LOG_TRACE << "WSAECONNABORTED, errno=" << errno;
             }
@@ -284,21 +400,20 @@ void TcpConnectionImpl::readCallback()
         // 若之后还有数据到达，水平触发的 kqueue/epoll 会再次唤醒本连接。
         if (static_cast<size_t>(n) < offered)
         {
+            // 短读表示当前请求/记录小于缓冲，逐步减弱历史读满信号。
+            if (fullReadStreak_ > 0)
+                --fullReadStreak_;
             break;
         }
-#ifndef _WIN32
-        // The parser only runs after this drain. If a small first read filled
-        // the buffer, size the second read from queued bytes, never from an
-        // untrusted Content-Length. No extra syscall on a short first read.
-        constexpr size_t bulkSize = 16 * 1024 - MsgBuffer::kBufferOffset;
+        // 读满：累计历史读满次数；连续多次读满说明该连接确实需要大缓冲，
+        // 直接扩到 16 KiB 档位，避免每轮 ioctl(FIONREAD) 或逐级倍增扩容。
+        if (fullReadStreak_ < 8)
+            ++fullReadStreak_;
+        constexpr size_t bulkPayload = 16 * 1024 - MsgBuffer::kBufferOffset;
         const size_t have = readBuffer_.readableBytes();
-        if (totalRead == offered && have < bulkSize / 2)
-        {
-            int waiting = 0;
-            if (::ioctl(socket_.fd(), FIONREAD, &waiting) == 0 && waiting >= 4096)
-                readBuffer_.ensureWritableBytes(bulkSize - have);
-        }
-#endif
+        if (totalRead < kMaxReadBytesPerLoopTurn &&
+            fullReadStreak_ >= 3 && have < bulkPayload / 2)
+            readBuffer_.ensureWritableBytes(bulkPayload - have);
     }
 
     if (totalRead > 0)
@@ -324,7 +439,20 @@ void TcpConnectionImpl::readCallback()
     // 关闭路径放在数据派发之后，并检查当前状态，避免上层回调已经主动关闭连接时重复触发关闭回调。
     if ((peerClosed || closeOnError) && status_ != ConnStatus::Disconnected)
     {
-        handleClose();
+        // A TCP FIN closes only the peer's write direction. Flush already
+        // accepted plaintext replies before releasing the connection.
+        if (peerClosed && !closeOnError && !tlsProviderPtr_ &&
+            !encryptionPending_ && (peerCloseDeferred_ || !writeBufferList_.empty()))
+        {
+            peerReadClosed_ = true;
+            ioChannel_.disableReading();
+            if (!writeBufferList_.empty() && !ioChannel_.isWriting())
+                ioChannel_.enableWriting();
+        }
+        else
+        {
+            handleClose();
+        }
     }
 }
 void TcpConnectionImpl::enableKickingOff(size_t timeout,
@@ -341,7 +469,7 @@ void TcpConnectionImpl::enableKickingOff(size_t timeout,
     if (status_ == ConnStatus::Disconnected) return;
     timingWheelWeakPtr_ = wheel;
     idleTimeout_ = timeout;
-    lastActiveTime_ = std::chrono::steady_clock::now();
+    lastActiveTime_ = loop_->steadyNow();
     wheel->scheduleIdle(*this, std::chrono::seconds(timeout));
 }
 
@@ -360,7 +488,7 @@ void TcpConnectionImpl::keepAlive()
 void TcpConnectionImpl::extendLife()
 {
     if (idleTimeout_.load(std::memory_order_relaxed))
-        lastActiveTime_ = std::chrono::steady_clock::now();
+        ActivityScope::mark(this, lastActiveTime_);
 }
 
 void TcpConnectionImpl::onKickoffExpired()
@@ -368,7 +496,7 @@ void TcpConnectionImpl::onKickoffExpired()
     const auto timeout = idleTimeout_.load(std::memory_order_relaxed);
     if (!timeout || status_ == ConnStatus::Disconnected) return;
     const auto remaining = lastActiveTime_ + std::chrono::seconds(timeout) -
-                           std::chrono::steady_clock::now();
+                           loop_->steadyNow();
     if (remaining > std::chrono::steady_clock::duration::zero())
     {
         if (auto wheel = timingWheelWeakPtr_.lock())
@@ -390,9 +518,169 @@ bool TcpConnectionImpl::outputPending() const
                                tlsProviderPtr_->getBufferedData().readableBytes()));
 }
 
+bool TcpConnectionImpl::setReadPaused(bool paused)
+{
+    loop_->assertInLoopThread();
+    if (tlsProviderPtr_ || encryptionPending_ || tlsHandshakePending_ ||
+        peerReadClosed_ || status_ != ConnStatus::Connected)
+        return false;
+    if (applicationReadPaused_ == paused) return true;
+    applicationReadPaused_ = paused;
+    if (paused) ioChannel_.disableReading();
+    else if (!backpressure_ || !backpressure_->paused) ioChannel_.enableReading();
+    return true;
+}
+
+bool TcpConnectionImpl::setWriteBackpressure(const WriteBackpressureLimits &limits)
+{
+    loop_->assertInLoopThread();
+    if (pendingWriteBytes_.load(std::memory_order_relaxed) || backpressure_) return false;
+    if (!limits.enabled) return true;
+    if (limits.lowWaterBytes >= limits.highWaterBytes ||
+        limits.highWaterBytes > limits.maxConnectionBytes ||
+        !limits.maxLoopBytes || !limits.maxGlobalBytes ||
+        !std::isfinite(limits.slowTimeoutSeconds) || limits.slowTimeoutSeconds <= 0)
+        return false;
+    backpressure_ = make_segmented_raw_local<BackpressureState>();
+    backpressure_->limits = limits;
+    return true;
+}
+
+bool TcpConnectionImpl::reserveQueuedBytes(size_t bytes)
+{
+    if (!bytes) return true;
+    if (!backpressure_) {
+        pendingWriteBytes_.fetch_add(bytes, std::memory_order_relaxed);
+        return true;
+    }
+    const auto &limits = backpressure_->limits;
+    const auto pending = pendingWriteBytes_.load(std::memory_order_relaxed);
+    auto global = globalBackpressureBytes.load(std::memory_order_relaxed);
+    if (pending > limits.maxConnectionBytes || bytes > limits.maxConnectionBytes - pending ||
+        loopBackpressureBytes > limits.maxLoopBytes || bytes > limits.maxLoopBytes - loopBackpressureBytes)
+    {
+        forceClose();
+        return false;
+    }
+    do {
+        if (global > limits.maxGlobalBytes || bytes > limits.maxGlobalBytes - global) {
+            forceClose();
+            return false;
+        }
+    } while (!globalBackpressureBytes.compare_exchange_weak(
+        global, global + bytes, std::memory_order_relaxed));
+    loopBackpressureBytes += bytes;
+    pendingWriteBytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (!backpressure_->paused && pending + bytes >= limits.highWaterBytes) {
+        backpressure_->paused = true;
+        if (!tlsProviderPtr_ && !encryptionPending_ && !tlsHandshakePending_)
+            ioChannel_.disableReading();
+        std::weak_ptr<TcpConnectionImpl> weak = shared_from_this();
+        backpressure_->timer = loop_->runAfter(limits.slowTimeoutSeconds, [weak] {
+            if (auto conn = weak.lock(); conn && conn->backpressure_ && conn->backpressure_->paused)
+                conn->forceClose();
+        });
+    }
+    return true;
+}
+
+void TcpConnectionImpl::releaseQueuedBytes(size_t bytes)
+{
+    auto pending = pendingWriteBytes_.load(std::memory_order_relaxed);
+    const auto released = std::min(bytes, pending);
+    pendingWriteBytes_.store(pending - released, std::memory_order_relaxed);
+    if (!backpressure_ || !released) return;
+    loopBackpressureBytes -= released;
+    globalBackpressureBytes.fetch_sub(released, std::memory_order_relaxed);
+    if (backpressure_->paused && pending - released <= backpressure_->limits.lowWaterBytes) {
+        backpressure_->paused = false;
+        loop_->invalidateTimer(backpressure_->timer);
+        backpressure_->timer = InvalidTimerId;
+        if (!applicationReadPaused_ && !peerReadClosed_ && !tlsProviderPtr_ &&
+            !encryptionPending_ && !tlsHandshakePending_ && status_ == ConnStatus::Connected)
+            ioChannel_.enableReading();
+    }
+}
+
+void TcpConnectionImpl::clearWriteBackpressure()
+{
+    if (!backpressure_) return;
+    if (backpressure_->timer != InvalidTimerId) loop_->invalidateTimer(backpressure_->timer);
+    writeBufferList_.clear();
+    if (tlsPending_) tlsPending_->pendingTlsWriteBufferList.clear();
+    const auto pending = pendingWriteBytes_.exchange(0, std::memory_order_relaxed);
+    loopBackpressureBytes -= pending;
+    globalBackpressureBytes.fetch_sub(pending, std::memory_order_relaxed);
+    reset_segmented_raw_local(backpressure_);
+}
+
+#ifndef _WIN32
+int TcpConnectionImpl::flushQueuedMemory(size_t &bytesLeft)
+{
+    // Only gather owned, contiguous plaintext nodes. Files, streams, TLS and
+    // multi-segment nodes retain their existing send paths and ordering.
+    if (tlsProviderPtr_ || encryptionPending_ || writeBufferList_.size() < 2)
+        return 0;
+    std::array<iovec, 16> parts{};
+    size_t count = 0, offered = 0;
+    for (const auto &node : writeBufferList_)
+    {
+        if (!node->isContiguousMemory() || !node->remainingBytes() ||
+            count == parts.size() || offered == bytesLeft)
+            break;
+        const char *data = nullptr;
+        size_t len = 0;
+        node->getData(data, len);
+        if (!data || !len) break;
+        len = std::min(len, bytesLeft - offered);
+        parts[count++] = {const_cast<char *>(data), len};
+        offered += len;
+    }
+    if (count < 2) return 0;
+    ssize_t n;
+    do
+    {
+        n = ::writev(socket_.fd(), parts.data(), static_cast<int>(count));
+        TRANTOR_IO_ADD(writevCalls, 1);
+        TRANTOR_IO_WRITE(n, offered, errno);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+    {
+        if (!isEAGAIN()) forceClose();
+        return -1;
+    }
+    if (n == 0) return -1;
+    bytesLeft -= static_cast<size_t>(n);
+    bytesSent_ += static_cast<size_t>(n);
+    extendLife();
+    size_t left = static_cast<size_t>(n);
+    while (left)
+    {
+        auto &node = writeBufferList_.front();
+        const size_t take = std::min(left, static_cast<size_t>(node->remainingBytes()));
+        node->retrieve(take);
+        left -= take;
+        if (!node->remainingBytes()) writeBufferList_.pop_front();
+    }
+    releaseQueuedBytes(static_cast<size_t>(n));
+    return static_cast<size_t>(n) < offered ? -1 : 1;
+}
+#endif
+
+void TcpConnectionImpl::resumeTlsRead()
+{
+    loop_->assertInLoopThread();
+    if (disconnected() || !tlsProviderPtr_) return;
+    if (tlsProviderPtr_->direct)
+        readCallback();
+    else
+        tlsProviderPtr_->recvData(&readBuffer_);
+}
+
 void TcpConnectionImpl::writeCallback()
 {
     loop_->assertInLoopThread();
+    ActivityScope activity(this, lastActiveTime_, idleTimeout_.load(std::memory_order_relaxed) != 0);
     if (ioChannel_.isWriting())
     {
         if (tlsProviderPtr_)
@@ -410,14 +698,17 @@ void TcpConnectionImpl::writeCallback()
                 return;
             }
         }
-        // 每轮事件循环为流式/文件节点共享 64 KiB 发送预算：
-        // 预算按整个回调累计，而不是在每次 sendNodeInLoop 调用里重新开始，
-        // 避免队列里多个节点叠加后绕过单连接限流。
-        // 内存响应节点的数据已经全部就绪，直接写入内核缓冲区即可，不受此预算限制，
-        // 这样大体积已编码响应不会被拆成多次事件循环往返。
-        size_t streamBytesLeft = kMaxStreamBytesPerLoopTurn;
+        // 文件、流、内存和 writev 共用本轮预算。保持写事件开启，让其他
+        // 连接和排队任务先获得执行机会。首次直接发送仍走原来的快速路径。
+        size_t bytesLeft = loop_->ioByteBudget(true);
         while (!writeBufferList_.empty())
         {
+            if (!bytesLeft) return;
+#ifndef _WIN32
+            const int batch = flushQueuedMemory(bytesLeft);
+            if (batch < 0) return;
+            if (batch > 0) continue;
+#endif
             auto &nodePtr = writeBufferList_.front();
             if (nodePtr->remainingBytes() == 0)
             {
@@ -435,33 +726,19 @@ void TcpConnectionImpl::writeCallback()
             }
             else
             {
-                const bool limited = nodePtr->isStream() || nodePtr->isFile();
-                if (limited && streamBytesLeft == 0)
-                {
-                    // 本轮预算已用完：保持可写事件，下一轮事件循环再继续。
-                    if (!ioChannel_.isWriting())
-                        ioChannel_.enableWriting();
-                    return;
-                }
-                const size_t nodeBudget =
-                    limited ? streamBytesLeft : std::numeric_limits<size_t>::max();
                 const long long beforeBytes = nodePtr->remainingBytes();
                 // continue sending
-                auto n = sendNodeInLoop(nodePtr, nodeBudget);
+                auto n = sendNodeInLoop(nodePtr.get(), bytesLeft);
+                if (disconnected()) return;
                 const long long afterBytes = nodePtr->remainingBytes();
-                if (isTrackedPendingNode(nodePtr) && beforeBytes > afterBytes) {
+                if (isTrackedPendingNode(nodePtr.get()) && beforeBytes > afterBytes) {
                     const auto consumed = static_cast<std::size_t>(beforeBytes - afterBytes);
-                    std::size_t cur = pendingWriteBytes_.load(std::memory_order_relaxed);
-                    while (cur != 0 &&
-                           !pendingWriteBytes_.compare_exchange_weak(
-                               cur, cur > consumed ? cur - consumed : 0,
-                               std::memory_order_relaxed)) {}
+                    releaseQueuedBytes(consumed);
                 }
-                if (limited && n > 0)
+                if (n > 0)
                 {
                     const auto sent = static_cast<size_t>(n);
-                    streamBytesLeft =
-                        sent >= streamBytesLeft ? 0 : streamBytesLeft - sent;
+                    bytesLeft = sent >= bytesLeft ? 0 : bytesLeft - sent;
                 }
                 if (nodePtr->remainingBytes() > 0 || n < 0)
                     return;
@@ -478,7 +755,11 @@ void TcpConnectionImpl::writeCallback()
             tlsProviderPtr_->getBufferedData().readableBytes() == 0)
         {
             ioChannel_.disableWriting();
-            if (status_ == ConnStatus::Disconnecting)
+            if (peerReadClosed_ && !peerCloseDeferred_)
+            {
+                handleClose();
+            }
+            else if (status_ == ConnStatus::Disconnecting)
             {
                 socket_.closeWrite();
                 if (peerTlsClosed_) handleClose();
@@ -589,6 +870,7 @@ void TcpConnectionImpl::connectDestroyed()
 
         invokeConnectionCallback(shared_from_this());
     }
+    clearWriteBackpressure();
     ioChannel_.remove();
 }
 void TcpConnectionImpl::shutdown()
@@ -660,13 +942,13 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     }
     if (encryptionPending_ || tlsHandshakePending_)
     {
+        if (!reserveQueuedBytes(length)) return;
         auto &pending = ensureTlsPendingState().pendingTlsWriteBufferList;
         if (pending.empty() || !pending.back()->canAppend())
         {
-            pending.push_back(BufferNode::newMemBufferNode());
+            pending.push_back(PendingNode(BufferNode::newMemBufferNodeRaw()));
         }
         pending.back()->append(static_cast<const char *>(buffer), length);
-        pendingWriteBytes_.fetch_add(length, std::memory_order_relaxed);
         if (hasHighWaterMarkCallback() &&
             pending.back()->remainingBytes() >
                 static_cast<long long>(highWaterMarkLen_))
@@ -680,7 +962,7 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     if (!ioChannel_.isWriting() && writeBufferList_.empty())
     {
         // send directly
-        sendLen = writeInLoop(buffer, length);
+        sendLen = writeInLoop(buffer, std::min(length, kMaxDirectMemoryBytes));
         if (sendLen < 0)
         {
             LOG_TRACE << "write error";
@@ -690,15 +972,18 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
     }
     if (length > 0 && status_ == ConnStatus::Connected)
     {
+        if (!reserveQueuedBytes(length)) return;
+        // A budget-limited direct write can finish its offered prefix in
+        // full. The remaining bytes still need a writable notification.
+        if (!ioChannel_.isWriting()) ioChannel_.enableWriting();
         BH_TLS_TRACE(if (tlsProviderPtr_) tls_diag::queuedBytes += length;)
         if (writeBufferList_.empty() || !writeBufferList_.back()->canAppend())
         {
-            writeBufferList_.push_back(BufferNode::newMemBufferNode());
+            writeBufferList_.push_back(PendingNode(BufferNode::newMemBufferNodeRaw()));
         }
         writeBufferList_.back()->append(static_cast<const char *>(buffer) +
                                             sendLen,
                                         length);
-        pendingWriteBytes_.fetch_add(length, std::memory_order_relaxed);
         if (hasHighWaterMarkCallback() &&
             writeBufferList_.back()->remainingBytes() >
                 static_cast<long long>(highWaterMarkLen_))
@@ -752,7 +1037,7 @@ void TcpConnectionImpl::send(const char *msg, size_t len)
     }
     else
     {
-        auto buffer = make_segmented_shared<std::string>(msg, len);
+        auto buffer = PooledOwner<std::string>::create(msg, len);
         loop_->queueInLoop(
             [thisPtr = shared_from_this(), buffer = std::move(buffer)]() {
                 thisPtr->sendInLoop(buffer->data(), buffer->length());
@@ -772,7 +1057,7 @@ void TcpConnectionImpl::send(const void *msg, size_t len)
     else
     {
         auto buffer =
-            make_segmented_shared<std::string>(static_cast<const char *>(msg), len);
+            PooledOwner<std::string>::create(static_cast<const char *>(msg), len);
         loop_->queueInLoop(
             [thisPtr = shared_from_this(), buffer = std::move(buffer)]() {
                 thisPtr->sendInLoop(buffer->data(), buffer->length());
@@ -787,9 +1072,11 @@ void TcpConnectionImpl::send(const std::string &msg)
     }
     else
     {
-        loop_->queueInLoop([thisPtr = shared_from_this(), msg]() {
-            thisPtr->sendInLoop(msg.data(), msg.length());
-        });
+        auto buffer = PooledOwner<std::string>::create(msg);
+        loop_->queueInLoop(
+            [thisPtr = shared_from_this(), buffer = std::move(buffer)]() {
+                thisPtr->sendInLoop(buffer->data(), buffer->length());
+            });
     }
 }
 void TcpConnectionImpl::send(std::string &&msg)
@@ -800,9 +1087,10 @@ void TcpConnectionImpl::send(std::string &&msg)
     }
     else
     {
+        auto buffer = PooledOwner<std::string>::create(std::move(msg));
         loop_->queueInLoop(
-            [thisPtr = shared_from_this(), msg = std::move(msg)]() {
-                thisPtr->sendInLoop(msg.data(), msg.length());
+            [thisPtr = shared_from_this(), buffer = std::move(buffer)]() {
+                thisPtr->sendInLoop(buffer->data(), buffer->length());
             });
     }
 }
@@ -823,18 +1111,32 @@ void TcpConnectionImpl::send(const MsgBuffer &buffer)
 
 void TcpConnectionImpl::send(MsgBuffer &&buffer)
 {
-    if (loop_->isInLoopThread())
+    if (!loop_->isInLoopThread())
+    {
+        loop_->queueInLoop([thisPtr = shared_from_this(), buffer = std::move(buffer)]() mutable {
+            thisPtr->send(std::move(buffer));
+        });
+        return;
+    }
+    if (status_ != ConnStatus::Connected || !buffer.readableBytes()) return;
+    if (tlsProviderPtr_ || encryptionPending_ || tlsHandshakePending_)
     {
         sendInLoop(buffer.peek(), buffer.readableBytes());
+        return;
     }
-    else
+    // Keep the allocation-free direct write for small responses. If it
+    // blocks, transfer the remaining storage instead of copying it.
+    if (!ioChannel_.isWriting() && writeBufferList_.empty())
     {
-        loop_->queueInLoop(
-            [thisPtr = shared_from_this(), buffer = std::move(buffer)]() {
-                thisPtr->sendInLoop(buffer.peek(), buffer.readableBytes());
-            });
+        const auto n = writeRaw(buffer.peek(),
+                                std::min(buffer.readableBytes(), kMaxDirectMemoryBytes));
+        if (n < 0) return;
+        if (static_cast<size_t>(n) == buffer.readableBytes()) return;
+        buffer.retrieve(static_cast<size_t>(n));
     }
+    sendRawNode(BufferNode::newOwnedBufferNodeRaw(std::move(buffer)), false);
 }
+
 void TcpConnectionImpl::sendFile(const char *fileName,
                                  long long offset,
                                  long long length)
@@ -843,6 +1145,17 @@ void TcpConnectionImpl::sendFile(const char *fileName,
 #ifdef _WIN32
     sendFile(utils::toWidePath(fileName).c_str(), offset, length);
 #else   // _WIN32
+    if (loop_->isInLoopThread())
+    {
+        auto fileNode = BufferNode::newFileBufferNodeRaw(fileName, offset, length);
+        if (!fileNode->available())
+        {
+            LOG_SYSERR << fileName << " open error";
+            return;
+        }
+        sendRawNode(std::move(fileNode));
+        return;
+    }
     auto fileNode = BufferNode::newFileBufferNode(fileName, offset, length);
 
     if (!fileNode->available())
@@ -877,6 +1190,12 @@ void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
                                     std::shared_ptr<const void> bodyOwner,
                                     std::string_view body)
 {
+    if (loop_->isInLoopThread())
+    {
+        sendRawNode(BufferNode::newSharedBufferNodeRaw(
+            std::move(header), std::move(bodyOwner), body));
+        return;
+    }
     sendOwnedNode(BufferNode::newSharedBufferNode(
         std::move(header), std::move(bodyOwner), body));
 }
@@ -884,6 +1203,17 @@ void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
 void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
                                     std::string_view inlineBody)
 {
+    if (loop_->isInLoopThread())
+    {
+        auto node = BufferNode::newInlineBufferNodeRaw(header, inlineBody);
+        if (!node) {
+            send(header);
+            send(inlineBody.data(), inlineBody.size());
+            return;
+        }
+        sendRawNode(std::move(node));
+        return;
+    }
     auto node = BufferNode::newInlineBufferNode(header, inlineBody);
     if (!node) {
         send(header);
@@ -893,39 +1223,49 @@ void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
     sendOwnedNode(std::move(node));
 }
 
-void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
+void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node, bool tryDirect)
 {
     if (!loop_->isInLoopThread())
     {
-        loop_->queueInLoop([self = shared_from_this(), node = std::move(node)]() mutable {
-            self->sendOwnedNode(std::move(node));
+        loop_->queueInLoop([self = shared_from_this(), node = std::move(node), tryDirect]() mutable {
+            self->sendOwnedNode(std::move(node), tryDirect);
         });
         return;
     }
+    sendPendingNode(PendingNode(std::move(node)), tryDirect);
+}
+
+void TcpConnectionImpl::sendRawNode(RawBufferNode node, bool tryDirect)
+{
+    assert(loop_->isInLoopThread());
+    sendPendingNode(PendingNode(std::move(node)), tryDirect);
+}
+
+void TcpConnectionImpl::sendPendingNode(PendingNode node, bool tryDirect)
+{
     if (status_ != ConnStatus::Connected || node->remainingBytes() == 0)
         return;
     if (encryptionPending_ || tlsHandshakePending_)
     {
-        if (isTrackedPendingNode(node))
-            pendingWriteBytes_.fetch_add(static_cast<std::size_t>(node->remainingBytes()),
-                                         std::memory_order_relaxed);
+        if (isTrackedPendingNode(node.get()) &&
+            !reserveQueuedBytes(static_cast<std::size_t>(node->remainingBytes()))) return;
         ensureTlsPendingState().pendingTlsWriteBufferList.push_back(std::move(node));
         return;
     }
     const bool limitedNode = node->isStream() || node->isFile();
     const size_t directBudget =
-        limitedNode ? kMaxStreamBytesPerLoopTurn : std::numeric_limits<size_t>::max();
-    if (writeBufferList_.empty() && sendNodeInLoop(node, directBudget) < 0)
+        limitedNode ? kMaxStreamBytesPerLoopTurn : kMaxDirectMemoryBytes;
+    if (tryDirect && writeBufferList_.empty() && sendNodeInLoop(node.get(), directBudget) < 0)
         return;
+    if (status_ != ConnStatus::Connected) return;
     if (node->remainingBytes() > 0)
     {
         if (!ioChannel_.isWriting())
             ioChannel_.enableWriting();
         const auto remaining = node->remainingBytes();
         BH_TLS_TRACE(if (tlsProviderPtr_) tls_diag::queuedBytes += static_cast<size_t>(remaining);)
-        if (isTrackedPendingNode(node))
-            pendingWriteBytes_.fetch_add(static_cast<std::size_t>(remaining),
-                                         std::memory_order_relaxed);
+        if (isTrackedPendingNode(node.get()) &&
+            !reserveQueuedBytes(static_cast<std::size_t>(remaining))) return;
         writeBufferList_.push_back(std::move(node));
         if (hasHighWaterMarkCallback() && remaining > static_cast<long long>(highWaterMarkLen_))
             notifyHighWaterMark(shared_from_this(), remaining);
@@ -935,51 +1275,52 @@ void TcpConnectionImpl::sendOwnedNode(BufferNodePtr node)
 void TcpConnectionImpl::sendStream(
     std::function<std::size_t(char *, std::size_t)> callback)
 {
-    auto node = BufferNode::newStreamBufferNode(std::move(callback));
     if (loop_->isInLoopThread())
     {
+        auto node = BufferNode::newStreamBufferNodeRaw(std::move(callback));
         if (encryptionPending_ || tlsHandshakePending_)
         {
-            ensureTlsPendingState().pendingTlsWriteBufferList.push_back(std::move(node));
+            ensureTlsPendingState().pendingTlsWriteBufferList.push_back(PendingNode(std::move(node)));
             return;
         }
         if (writeBufferList_.empty())
         {
-            auto n = sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
+            auto n = sendNodeInLoop(node.get(), kMaxStreamBytesPerLoopTurn);
             if (node->remainingBytes() > 0 && n >= 0)
-                writeBufferList_.push_back(std::move(node));
+                writeBufferList_.push_back(PendingNode(std::move(node)));
             return;
         }
         else
         {
-            writeBufferList_.push_back(std::move(node));
+            writeBufferList_.push_back(PendingNode(std::move(node)));
         }
     }
     else
     {
+        auto node = BufferNode::newStreamBufferNode(std::move(callback));
         loop_->queueInLoop([thisPtr = shared_from_this(),
                             node = std::move(node)]() mutable {
             LOG_TRACE << "Push send stream to list";
             if (thisPtr->encryptionPending_ || thisPtr->tlsHandshakePending_)
             {
-                thisPtr->ensureTlsPendingState().pendingTlsWriteBufferList.push_back(std::move(node));
+                thisPtr->ensureTlsPendingState().pendingTlsWriteBufferList.push_back(PendingNode(std::move(node)));
                 return;
             }
             if (thisPtr->writeBufferList_.empty())
             {
-                auto n = thisPtr->sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
+                auto n = thisPtr->sendNodeInLoop(node.get(), kMaxStreamBytesPerLoopTurn);
                 if (node->remainingBytes() > 0 && n >= 0)
-                    thisPtr->writeBufferList_.push_back(std::move(node));
+                    thisPtr->writeBufferList_.push_back(PendingNode(std::move(node)));
             }
             else
             {
-                thisPtr->writeBufferList_.push_back(std::move(node));
+                thisPtr->writeBufferList_.push_back(PendingNode(std::move(node)));
             }
         });
     }
 }
 
-ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
+ssize_t TcpConnectionImpl::sendNodeInLoop(BufferNode *nodePtr,
                                           size_t budgetLimit)
 {
     loop_->assertInLoopThread();
@@ -1095,7 +1436,7 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
         // 对端消费速度与生产者一样快时 write() 不会返回 EAGAIN，短写是唯一的其它退出条件。
         // 因此由调用方传入本轮预算：流式节点达到预算后立即让出事件循环，
         // 通道是水平触发的，下一轮 poll 会在处理完其它就绪连接后继续发送本节点。
-        // 内存响应节点传入 size_t 最大值，表示不设人为上限，交由内核发送缓冲区决定。
+        // 内存响应的首次直写和排队续写也由调用方分别传入预算。
         const size_t sentSoFar = static_cast<size_t>(hasSent);
         if (sentSoFar >= budgetLimit)
         {
@@ -1129,6 +1470,8 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
             do
             {
                 nWritten = ::writev(socket_.fd(), parts, 2);
+                TRANTOR_IO_ADD(writevCalls, 1);
+                TRANTOR_IO_WRITE(nWritten, len, errno);
             } while (nWritten < 0 && errno == EINTR);
             if (nWritten < 0 && isEAGAIN())
                 nWritten = 0;
@@ -1196,6 +1539,7 @@ ssize_t TcpConnectionImpl::writeRaw(const char *buffer, size_t length)
     do
     {
         nWritten = ::write(socket_.fd(), buffer, length);
+        TRANTOR_IO_WRITE(nWritten, length, errno);
     } while (nWritten < 0 && errno == EINTR);
 #else
     const int toSend = static_cast<int>(
@@ -1482,9 +1826,9 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
         }
 
         if (encryptionPending_ || tlsHandshakePending_)
-            ensureTlsPendingState().pendingTlsWriteBufferList.push_back(asyncStreamNode);
+            ensureTlsPendingState().pendingTlsWriteBufferList.push_back(PendingNode(asyncStreamNode));
         else
-            writeBufferList_.push_back(asyncStreamNode);
+            writeBufferList_.push_back(PendingNode(asyncStreamNode));
     }
     else
     {
@@ -1501,18 +1845,18 @@ AsyncStreamPtr TcpConnectionImpl::sendAsyncStream(bool disableKickoff)
 
             if (thisPtr->encryptionPending_ || thisPtr->tlsHandshakePending_)
             {
-                thisPtr->ensureTlsPendingState().pendingTlsWriteBufferList.push_back(std::move(node));
+                thisPtr->ensureTlsPendingState().pendingTlsWriteBufferList.push_back(PendingNode(std::move(node)));
             }
             else if (thisPtr->writeBufferList_.empty() &&
                      node->remainingBytes() > 0)
             {
-                auto n = thisPtr->sendNodeInLoop(node, kMaxStreamBytesPerLoopTurn);
+                auto n = thisPtr->sendNodeInLoop(node.get(), kMaxStreamBytesPerLoopTurn);
                 if (n >= 0 && (node->remainingBytes() > 0 || node->available()))
-                    thisPtr->writeBufferList_.push_back(std::move(node));
+                    thisPtr->writeBufferList_.push_back(PendingNode(std::move(node)));
             }
             else
             {
-                thisPtr->writeBufferList_.push_back(std::move(node));
+                thisPtr->writeBufferList_.push_back(PendingNode(std::move(node)));
             }
         });
     }
@@ -1525,15 +1869,18 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
     loop_->assertInLoopThread();
     const bool isPendingTlsNode =
         tlsPending_ &&
-        std::find(tlsPending_->pendingTlsWriteBufferList.begin(),
-                  tlsPending_->pendingTlsWriteBufferList.end(),
-                  node) != tlsPending_->pendingTlsWriteBufferList.end();
+        std::find_if(tlsPending_->pendingTlsWriteBufferList.begin(),
+                     tlsPending_->pendingTlsWriteBufferList.end(),
+                     [&](const PendingNode &entry) {
+                         return entry.get() == node.get();
+                     }) != tlsPending_->pendingTlsWriteBufferList.end();
     if (data)
     {
         if (len > 0)
         {
             if (!isPendingTlsNode && !writeBufferList_.empty() &&
-                node == writeBufferList_.front() && node->remainingBytes() == 0)
+                node.get() == writeBufferList_.front().get() &&
+                node->remainingBytes() == 0)
             {
                 auto nWritten = writeInLoop(data, len);
                 if (nWritten < 0)
@@ -1557,7 +1904,8 @@ void TcpConnectionImpl::sendAsyncDataInLoop(const BufferNodePtr &node,
         // stream is closed
         node->done();
         if (!isPendingTlsNode && !writeBufferList_.empty() &&
-            node == writeBufferList_.front() && !ioChannel_.isWriting())
+            node.get() == writeBufferList_.front().get() &&
+            !ioChannel_.isWriting())
             ioChannel_.enableWriting();
 
         if (idleTimeoutBackup_ > 0)
