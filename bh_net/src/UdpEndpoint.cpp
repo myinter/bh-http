@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include "bh_net/UdpEndpoint.hpp"
 
 #include <trantor/net/Channel.h>
@@ -117,7 +118,7 @@ struct UdpEndpoint::Impl {
     std::uint16_t requestedPort = 0;
     std::uint16_t boundPort = 0;
     UdpHandlers handlers;
-    std::vector<char> recvBuf;
+    PooledVector<char> recvBuf{BlockMemPool::global()};
     SocketFd fd = kInvalidFd;
     std::shared_ptr<trantor::Channel> channel;
     bool started = false;

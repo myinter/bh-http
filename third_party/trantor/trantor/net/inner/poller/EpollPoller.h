@@ -21,7 +21,13 @@
 #if defined __linux__ || defined _WIN32
 #include <memory>
 #include <map>
-using EventList = std::vector<struct epoll_event>;
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
+#include "Wepoll.h"
+#endif
+using EventList = PooledVector<struct epoll_event>;
 #endif
 namespace trantor
 {

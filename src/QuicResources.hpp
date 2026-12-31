@@ -1,5 +1,6 @@
 #pragma once
 #include "bh_http/Server.hpp"
+#include "ProtocolMemory.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
 #include <atomic>
@@ -18,7 +19,7 @@ struct QuicResources {
     std::atomic<size_t> active{}, pending{}, bytes{};
     std::atomic<uint64_t> accepted{}, completed{}, timedOut{}, randomFailures{};
     std::atomic<uint64_t> connectionRejects{}, pendingRejects{}, ipRejects{}, memoryRejects{}, streamRejects{};
-    PooledHashMap<std::string, size_t, PooledStringHash, PooledStringEqual> byIp{BlockMemPool::global()};
+    PooledHashMap<PooledString, size_t, PooledStringHash, PooledStringEqual> byIp{BlockMemPool::global()};
 
     QuicStats snapshot() const noexcept {
         return {active.load(), pending.load(), bytes.load(), accepted.load(), completed.load(),
@@ -37,7 +38,7 @@ struct QuicResources {
             ++it->second;
             return true;
         }
-        byIp.try_emplace(ip, size_t{1});
+        byIp.try_emplace(PooledString(ip, BlockMemPool::global()), size_t{1});
         return true;
     }
     void dropIp(const std::string& ip) {
@@ -94,7 +95,7 @@ struct QuicResources {
     static void* allocate(size_t n, void* ctx) noexcept {
         auto& r = *static_cast<QuicResources*>(ctx);
         if (n > SIZE_MAX - sizeof(Prefix) || !r.reserve(n + sizeof(Prefix))) return nullptr;
-        auto* p = static_cast<Prefix*>(std::malloc(n + sizeof(Prefix)));
+        auto* p = static_cast<Prefix*>(protocolAllocate(n + sizeof(Prefix), nullptr));
         if (!p) {
             r.release(n + sizeof(Prefix));
             return nullptr;
@@ -106,7 +107,7 @@ struct QuicResources {
         if (!ptr) return;
         auto* p = static_cast<Prefix*>(ptr) - 1;
         const auto n = p->size;
-        std::free(p);
+        protocolFree(p, nullptr);
         static_cast<QuicResources*>(ctx)->release(n + sizeof(Prefix));
     }
     static void* zeroed(size_t count, size_t n, void* ctx) noexcept {
@@ -125,7 +126,7 @@ struct QuicResources {
         auto* p = static_cast<Prefix*>(ptr) - 1;
         const auto old = p->size;
         if (n > SIZE_MAX - sizeof(Prefix) || (n > old && !r.reserve(n - old))) return nullptr;
-        auto* next = static_cast<Prefix*>(std::realloc(p, n + sizeof(Prefix)));
+        auto* next = static_cast<Prefix*>(protocolResize(p, n + sizeof(Prefix), nullptr));
         if (!next) {
             if (n > old) r.release(n - old);
             return nullptr;

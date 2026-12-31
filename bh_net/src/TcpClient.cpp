@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "bh_net/TcpClient.hpp"
 
 #include <trantor/net/TcpClient.h>
@@ -24,12 +25,12 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
 
     std::mutex mu;
     std::function<void(PooledString&&)> onMessageCb;
-    std::deque<std::shared_ptr<ClientOpState<void>>> connectWaiters;
+    PooledDeque<std::shared_ptr<ClientOpState<void>>> connectWaiters;
     struct Pending {
         std::shared_ptr<ClientOpState<PooledString>> state;
         std::size_t bytes;
     };
-    std::deque<Pending> requestWaiters;
+    PooledDeque<Pending> requestWaiters;
     std::size_t pendingCount = 0, pendingBytes = 0;
 
     Impl(trantor::EventLoop* l, TcpClientConfig cfg, std::shared_ptr<ICodec> c)
@@ -77,7 +78,7 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
             if (!self) return;
             if (c->connected()) {
                 self->conn = c;
-                std::deque<std::shared_ptr<ClientOpState<void>>> waiters;
+                PooledDeque<std::shared_ptr<ClientOpState<void>>> waiters;
                 {
                     std::lock_guard<std::mutex> lock(self->mu);
                     if (self->closed.load(std::memory_order_acquire)) return;
@@ -132,8 +133,8 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void failAllWaiters(ClientError err) {
-        std::deque<std::shared_ptr<ClientOpState<void>>> cWaiters;
-        std::deque<Pending> rWaiters;
+        PooledDeque<std::shared_ptr<ClientOpState<void>>> cWaiters;
+        PooledDeque<Pending> rWaiters;
         {
             std::lock_guard<std::mutex> lock(mu);
             cWaiters.swap(connectWaiters);
@@ -188,7 +189,7 @@ ClientAwaitable<void> TcpClient::connect() {
                     if (!owner || !state) return;
                     {
                         std::lock_guard<std::mutex> lock(owner->mu);
-                        if (!std::erase(owner->connectWaiters, state)) return;
+                        if (!owner->connectWaiters.eraseValue(state)) return;
                     }
                     state->tryComplete(ClientResult<void>::fail(ClientError::Timeout));
                 });

@@ -447,7 +447,7 @@ namespace bh_http
             std::array<std::shared_ptr<Http1Stream>, kInlineCapacity> inline_{};
             std::size_t inlineCount_ = 0;
             std::size_t head_ = 0;
-            std::vector<std::shared_ptr<Http1Stream>> overflow_;
+            PooledVector<std::shared_ptr<Http1Stream>> overflow_{BlockMemPool::global()};
 
             bool empty() const noexcept { return size() == 0; }
             std::size_t size() const noexcept
@@ -487,15 +487,17 @@ namespace bh_http
                     {
                         overflow_.clear();
                         if (overflow_.capacity() > 8)
-                            std::vector<std::shared_ptr<Http1Stream>>().swap(overflow_);
+                            overflow_.shrink_to_fit();
                     }
                     inlineCount_ = 0;
                     head_ = 0;
                 }
                 else if (!overflow_.empty() && head_ >= 32 && head_ * 2 >= overflow_.size())
                 {
-                    overflow_.erase(overflow_.begin(),
-                                    overflow_.begin() + static_cast<std::ptrdiff_t>(head_));
+                    const auto remaining = overflow_.size() - head_;
+                    for (std::size_t i = 0; i < remaining; ++i)
+                        overflow_[i] = std::move(overflow_[i + head_]);
+                    while (overflow_.size() > remaining) overflow_.pop_back();
                     head_ = 0;
                 }
             }
@@ -923,7 +925,7 @@ namespace bh_http
 
         trantor::EventLoop *loop = nullptr;
         bh_net::detail::CoroutineContext context{};
-        std::vector<TimerNode> timers;
+        PooledVector<TimerNode> timers{BlockMemPool::global()};
         bh_net::Task::Handle activeHead{};
         trantor::TimerId wakeupTimer = trantor::InvalidTimerId;
         std::chrono::steady_clock::time_point wakeupDeadline{};

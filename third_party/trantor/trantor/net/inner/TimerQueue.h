@@ -54,7 +54,7 @@ class TimerQueue : NonCopyable
     std::shared_ptr<Channel> timerfdChannelPtr_;
     void handleRead();
 #endif
-    std::vector<TimerPtr> timers_;
+    PooledVector<TimerPtr> timers_{BlockMemPool::global()};
     void place(std::size_t index, TimerPtr value);
     void siftUp(std::size_t index, TimerPtr value);
     TimerPtr removeAt(std::size_t index);

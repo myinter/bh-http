@@ -120,7 +120,11 @@ class TRANTOR_EXPORT TimingWheel
 
   private:
     std::shared_ptr<IdleRing> idleRing_;
-    std::vector<BucketQueue> wheels_;
+    PooledVector<PooledVector<EntryBucket>> wheels_{BlockMemPool::global()};
+    PooledVector<size_t> wheelHeads_{BlockMemPool::global()};
+    EntryBucket &bucket(size_t wheel, size_t index) {
+        return wheels_[wheel][(wheelHeads_[wheel] + index) % bucketsNumPerWheel_];
+    }
 
     std::atomic<size_t> ticksCounter_{0};
 

@@ -68,7 +68,7 @@ struct Listener final : Http3Server {
     bh_net::UdpPeer local;
     // Listener 与所有 Session 均创建/销毁在主事件循环线程，路由表与流表使用无锁线程私有池。
     PooledHashMap<PooledString, std::weak_ptr<Session>, PooledStringHash, PooledStringEqual> routes{BlockMemPool::threadLocal()};
-    std::unordered_set<std::shared_ptr<Session>> connections;
+    PooledHashMap<std::shared_ptr<Session>, bool> connections{BlockMemPool::threadLocal()};
     bool draining = false;
     bh_net::UdpEndpoint socket;
 
@@ -120,9 +120,9 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
 struct Session : std::enable_shared_from_this<Session> {
     Listener& server;
     std::shared_ptr<Budget> budget;
-    std::unordered_set<std::string> ids;
+    PooledHashMap<PooledString, bool, PooledStringHash, PooledStringEqual> ids{BlockMemPool::threadLocal()};
     // Remember partial early HEADERS even if QPACK completes after the handshake.
-    std::unordered_set<int64_t> earlyStreams;
+    PooledHashMap<int64_t, bool> earlyStreams{BlockMemPool::threadLocal()};
     PooledHashMap<int64_t, std::shared_ptr<Stream>> streams{BlockMemPool::threadLocal()};
     std::string ip;
     ngtcp2_crypto_conn_ref ref{};
@@ -159,7 +159,7 @@ struct Session : std::enable_shared_from_this<Session> {
         auto key = keyOf(cid);
         if (!server.routes.try_emplace(PooledString(key, BlockMemPool::threadLocal()), weak_from_this()).second)
             return false;
-        ids.insert(std::move(key));
+        ids.try_emplace(PooledString(key, BlockMemPool::threadLocal()), true);
         return true;
     }
 
@@ -169,7 +169,7 @@ struct Session : std::enable_shared_from_this<Session> {
         server.resources->retire(ip, handshaking);
         if (timer) server.loop->invalidateTimer(timer);
         for (auto& [id, stream] : streams) stream->cancel();
-        for (const auto& key : ids) server.routes.erase(std::string_view(key));
+        for (const auto& [key, unused] : ids) server.routes.erase(key.view());
         server.connections.erase(shared_from_this());
     }
 
@@ -324,7 +324,7 @@ struct Session : std::enable_shared_from_this<Session> {
         cb.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* p) {
             auto& s = get(p);
             auto key = keyOf(*cid);
-            if (s.ids.erase(key)) s.server.routes.erase(key);
+            if (s.ids.erase(std::string_view(key))) s.server.routes.erase(std::string_view(key));
             return 0;
         };
         cb.path_validation = [](ngtcp2_conn*, uint32_t, const ngtcp2_path* path,
@@ -346,7 +346,7 @@ struct Session : std::enable_shared_from_this<Session> {
             auto& s = get(p);
             if (!s.http) return failure;
             if ((id & 3) == 0 && (flags & NGTCP2_STREAM_DATA_FLAG_0RTT))
-                s.earlyStreams.insert(id);
+                s.earlyStreams.try_emplace(id, true);
             auto n = nghttp3_conn_read_stream2(s.http, id, data, len, flags & NGTCP2_STREAM_DATA_FLAG_FIN,
                                                 ngtcp2_conn_get_timestamp(c));
             if (n < 0) return failure;
@@ -741,7 +741,7 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
         session = make_segmented_shared<Session>(*this);
         session->ip = std::move(ip);
         if (!session->init(hd, path)) return session->retire();
-        connections.insert(session);
+        connections.try_emplace(session, true);
     }
     ngtcp2_pkt_info pi{};
     int rc = ngtcp2_conn_read_pkt(session->quic, &path, &pi, bytes, packet.size(), now());
@@ -753,7 +753,7 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
 void Listener::drain() {
     draining = true;
     auto active = connections;
-    for (auto& s : active) {
+    for (auto& [s, unused] : active) {
         if (!s->http) continue;
         nghttp3_conn_shutdown(s->http);
         s->flush();
@@ -761,13 +761,13 @@ void Listener::drain() {
 }
 
 bool Listener::busy() const {
-    for (const auto& s : connections) if (!s->streams.empty()) return true;
+    for (const auto& [s, unused] : connections) if (!s->streams.empty()) return true;
     return false;
 }
 
 Listener::~Listener() {
     while (!connections.empty()) {
-        auto session = *connections.begin();
+        auto session = connections.begin()->first;
         session->close();
     }
     socket.stop();

@@ -1,3 +1,5 @@
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
+#include "ProtocolMemory.hpp"
 #include "bh_http/HttpClient.hpp"
 #include "SimdScan.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
@@ -357,7 +359,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
 
     std::mutex poolMu;
-    PooledHashMap<std::string, std::deque<std::shared_ptr<PooledConn>>, PooledStringHash, PooledStringEqual> idlePools{BlockMemPool::global()};
+    PooledHashMap<PooledString, PooledDeque<std::shared_ptr<PooledConn>>, PooledStringHash, PooledStringEqual> idlePools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
     PooledHashMap<std::string, std::shared_ptr<PooledConn>, PooledStringHash, PooledStringEqual> h2Sessions{BlockMemPool::global()};
 #endif
@@ -400,7 +402,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                               const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(v.data())),
                               n.size(), v.size(), NGHTTP2_NV_FLAG_NONE};
         };
-        std::vector<nghttp2_nv> nva;
+        PooledVector<nghttp2_nv> nva{BlockMemPool::global()};
         nva.push_back(makeNv(":method", reqMethod));
         nva.push_back(makeNv(":scheme", url.https ? "https" : "http"));
         nva.push_back(makeNv(":authority", authority));
@@ -481,7 +483,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         std::lock_guard<std::mutex> lock(poolMu);
         auto it = idlePools.find(pc->key);
         if (it == idlePools.end()) {
-            it = idlePools.try_emplace(pc->key, std::deque<std::shared_ptr<PooledConn>>{}).first;
+            it = idlePools.try_emplace(PooledString(pc->key, BlockMemPool::global()), PooledDeque<std::shared_ptr<PooledConn>>{}).first;
         }
         auto& q = it->second;
         if (q.size() < config.maxConnectionsPerHost) {
@@ -721,7 +723,9 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                     }
                                     return 0;
                                 });
-                            nghttp2_session_client_new(&pc->h2, cbs, pc.get());
+                            nghttp2_mem memory{nullptr, detail::protocolAllocate, detail::protocolFree,
+                                               detail::protocolCalloc, detail::protocolResize};
+                            nghttp2_session_client_new3(&pc->h2, cbs, pc.get(), nullptr, &memory);
                             nghttp2_session_callbacks_del(cbs);
                             nghttp2_submit_settings(pc->h2, NGHTTP2_FLAG_NONE, nullptr, 0);
                             {
@@ -872,7 +876,7 @@ void HttpClient::close() {
 #ifdef BH_HTTP_ENABLE_H3
     impl_->h3Pool.close();
 #endif
-    PooledHashMap<std::string, std::deque<std::shared_ptr<Impl::PooledConn>>, PooledStringHash, PooledStringEqual>
+    PooledHashMap<PooledString, PooledDeque<std::shared_ptr<Impl::PooledConn>>, PooledStringHash, PooledStringEqual>
         pools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
     PooledHashMap<std::string, std::shared_ptr<Impl::PooledConn>, PooledStringHash, PooledStringEqual>

@@ -40,10 +40,9 @@ inline std::size_t sse2(Byte* dst, const Byte* src, std::size_t len, int flags) 
         auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src+i));
         const auto high = static_cast<std::uint32_t>(_mm_movemask_epi8(v));
         const auto safe = static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(v, _mm_set1_epi8(31))));
-        if ((safe | high) != 0xffffu ||
-            static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(34)))) ||
-            static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(92)))) ||
-            static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, extra)))) break;
+        const auto special = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(34)),
+            _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(92)), _mm_cmpeq_epi8(v, extra)));
+        if ((safe | high) != 0xffffu || _mm_movemask_epi8(special)) break;
         if (high) {
             if (!(flags & AllowCjk)) break;
             // Signed bytes -31..-20 are E1..EC, -128..-65 continuations.
@@ -81,10 +80,9 @@ inline std::size_t avx2(Byte* dst, const Byte* src, std::size_t len, int flags) 
         auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src+i));
         const auto high = static_cast<std::uint32_t>(_mm256_movemask_epi8(v));
         const auto safe = static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(v, _mm256_set1_epi8(31))));
-        if ((safe | high) != 0xffffffffu ||
-            static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(34)))) ||
-            static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(92)))) ||
-            static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, extra)))) break;
+        const auto special = _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(34)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(92)), _mm256_cmpeq_epi8(v, extra)));
+        if ((safe | high) != 0xffffffffu || _mm256_movemask_epi8(special)) break;
         if (high) {
             if (!(flags & AllowCjk)) break;
             // Signed bytes -31..-20 are E1..EC, -128..-65 continuations.

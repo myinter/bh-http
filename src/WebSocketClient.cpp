@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "bh_http/WebSocketClient.hpp"
 #include "SimdScan.hpp"
 #include "Scratch.hpp"
@@ -139,14 +140,14 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
         std::shared_ptr<bh_net::ClientOpState<WebSocketMessage>> state;
     };
     uint64_t nextReceive = 0;
-    std::deque<Receive> recvWaiters;
+    PooledDeque<Receive> recvWaiters;
     // Retain the decoded global-pool buffer. A trailing NUL would move
     // power-of-two payloads into the next allocation class while queued.
     struct BufferedMessage {
         PooledBuffer payload;
         bool binary;
     };
-    std::deque<BufferedMessage> pendingMessages;
+    PooledDeque<BufferedMessage> pendingMessages;
     std::size_t pendingBytes = 0;
     bool overloaded = false;
 
@@ -217,7 +218,7 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 
     void failAll(bh_net::ClientError err) {
         std::shared_ptr<bh_net::ClientOpState<void>> cState;
-        std::deque<Receive> rWaiters;
+        PooledDeque<Receive> rWaiters;
         std::function<void()> closeCb;
         {
             std::lock_guard<std::mutex> lock(mu);

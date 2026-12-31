@@ -20,10 +20,13 @@
 #if (defined(__unix__) && !defined(__linux__)) || \
     (defined(__APPLE__) && defined(__MACH__))
 #define USE_KQUEUE
+#include <sys/types.h>
+#include <sys/event.h>
 #include <memory>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <vector>
-using EventList = std::vector<struct kevent>;
+using EventList = PooledVector<struct kevent>;
 #endif
 namespace trantor
 {

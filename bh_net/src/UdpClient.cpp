@@ -1,3 +1,5 @@
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "bh_net/UdpClient.hpp"
 
 #include <trantor/net/Channel.h>
@@ -43,14 +45,14 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
     std::size_t maxDatagramBytes = 65507;
     SocketFd fd = kInvalidFd;
     SegmentedUniquePtr<trantor::Channel> channel;
-    std::vector<char> recvBuf;
+    PooledVector<char> recvBuf{BlockMemPool::global()};
     std::atomic<bool> closed{false};
 
     std::mutex mu;
-    std::deque<std::shared_ptr<ClientOpState<PooledString>>> waiters;
+    PooledDeque<std::shared_ptr<ClientOpState<PooledString>>> waiters;
 
     Impl(trantor::EventLoop* l, std::string_view host, std::uint16_t port, std::size_t maxBytes)
-        : loop(l), peer(UdpPeer::fromIpPort(host, port)), maxDatagramBytes(maxBytes), recvBuf(maxBytes) {}
+        : loop(l), peer(UdpPeer::fromIpPort(host, port)), maxDatagramBytes(maxBytes), recvBuf(BlockMemPool::global(), maxBytes) {}
 
     bool ensureSocketOnLoop() {
         if (fd != kInvalidFd) return true;
@@ -144,7 +146,7 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                 if (!self->sendOnLoop(data.view())) {
                     {
                         std::lock_guard lock(self->mu);
-                        std::erase(self->waiters, st);
+                        self->waiters.eraseValue(st);
                     }
                     st->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectFailed));
                     return;
@@ -154,7 +156,7 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                     st->armDeadline(self->loop, sec, [st, weak = self->weak_from_this()]() {
                         if (auto owner = weak.lock()) {
                             std::lock_guard lock(owner->mu);
-                            if (!std::erase(owner->waiters, st)) return;
+                            if (!owner->waiters.eraseValue(st)) return;
                         }
                         st->tryComplete(ClientResult<PooledString>::fail(ClientError::Timeout));
                     });
@@ -165,7 +167,7 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
 
 void UdpClient::close() {
     if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
-    std::deque<std::shared_ptr<ClientOpState<PooledString>>> pending;
+    PooledDeque<std::shared_ptr<ClientOpState<PooledString>>> pending;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
         pending.swap(impl_->waiters);

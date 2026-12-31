@@ -121,6 +121,7 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
         ticksNum *= bucketsNumPerWheel_;
     }
     wheels_.resize(wheelsNum_);
+    wheelHeads_.resize(wheelsNum_);
     for (size_t i = 0; i < wheelsNum_; ++i)
     {
         for (size_t j = 0; j < bucketsNumPerWheel_; ++j)
@@ -136,9 +137,10 @@ TimingWheel::TimingWheel(trantor::EventLoop *loop,
         {
             if ((t % pow) == 0)
             {
-                EntryBucket tmp = std::move(wheels_[i].front());
-                wheels_[i].pop_front();
-                wheels_[i].emplace_back(BlockMemPool::global());
+                auto &old = bucket(i, 0);
+                EntryBucket expired = std::move(old);
+                old = EntryBucket(BlockMemPool::global());
+                wheelHeads_[i] = (wheelHeads_[i] + 1) % bucketsNumPerWheel_;
             }
             pow = pow * bucketsNumPerWheel_;
         }
@@ -152,10 +154,8 @@ TimingWheel::~TimingWheel()
     loop_->assertInLoopThread();
     loop_->invalidateTimer(timerId_);
     idleRing_->stop();
-    for (auto iter = wheels_.rbegin(); iter != wheels_.rend(); ++iter)
-    {
-        iter->clear();
-    }
+    for (size_t i = wheels_.size(); i > 0; --i)
+        wheels_[i - 1].clear();
     LOG_TRACE << "TimingWheel destruct!";
 }
 
@@ -186,7 +186,7 @@ void TimingWheel::insertEntryInloop(size_t delay, EntryPtr entryPtr)
     {
         if (delay <= bucketsNumPerWheel_)
         {
-            wheels_[i][delay - 1].try_emplace(entryPtr, uint8_t{1});
+            bucket(i, delay - 1).try_emplace(entryPtr, uint8_t{1});
             break;
         }
         if (i < (wheelsNum_ - 1))
@@ -195,8 +195,7 @@ void TimingWheel::insertEntryInloop(size_t delay, EntryPtr entryPtr)
                 [this, delay, i, t, entryPtr]() {
                     if (delay > 0)
                     {
-                        wheels_[i][(delay + (t % bucketsNumPerWheel_) - 1) %
-                                   bucketsNumPerWheel_]
+                        bucket(i, (delay + (t % bucketsNumPerWheel_) - 1) % bucketsNumPerWheel_)
                             .try_emplace(entryPtr, uint8_t{1});
                     }
                 });
@@ -204,7 +203,7 @@ void TimingWheel::insertEntryInloop(size_t delay, EntryPtr entryPtr)
         else
         {
             // delay is too long to put entry at valid position in wheels;
-            wheels_[i][bucketsNumPerWheel_ - 1].try_emplace(entryPtr,
+            bucket(i, bucketsNumPerWheel_ - 1).try_emplace(entryPtr,
                                                                  uint8_t{1});
         }
         delay = (delay + (t % bucketsNumPerWheel_) - 1) / bucketsNumPerWheel_;

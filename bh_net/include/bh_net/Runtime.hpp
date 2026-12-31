@@ -1127,10 +1127,17 @@ namespace bh_net
                     }
                     while (count < kBatchMax && overflowCount_ != 0)
                     {
-                        batch[count++] = overflow_.front();
-                        overflow_.pop_front();
-                        if (--overflowCount_ == 0)
+                        batch[count++] = overflow_[overflowHead_++];
+                        if (--overflowCount_ == 0) {
+                            overflow_.clear();
+                            overflowHead_ = 0;
                             overflowFlag_.store(false, std::memory_order_release);
+                        } else if (overflowHead_ >= 64 && overflowHead_ >= overflowCount_) {
+                            for (std::size_t i = 0; i < overflowCount_; ++i)
+                                overflow_[i] = overflow_[overflowHead_ + i];
+                            while (overflow_.size() > overflowCount_) overflow_.pop_back();
+                            overflowHead_ = 0;
+                        }
                     }
                     if (count > 0)
                     {
@@ -1248,7 +1255,8 @@ namespace bh_net
         std::mutex waitMutex_;
         std::condition_variable waitCv_;
         PooledVector<TimerEntry> timers_{BlockMemPool::global()};
-        std::deque<Task::Handle> overflow_;
+        PooledVector<Task::Handle> overflow_{BlockMemPool::global()};
+        std::size_t overflowHead_ = 0;
         std::uint32_t overflowCount_ = 0;
         bool accepting_ = true;
         std::uint32_t idleSpinCount_ = kDefaultIdleSpinCount;

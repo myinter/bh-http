@@ -1,3 +1,4 @@
+#include "ProtocolMemory.hpp"
 #include "Http2Session.hpp"
 #include "Exchange.hpp"
 #include "FileRead.hpp"
@@ -222,7 +223,9 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         nghttp2_session_callbacks_set_on_data_chunk_recv_callback(raw, data);
         nghttp2_session_callbacks_set_on_stream_close_callback(raw, closeStream);
         nghttp2_session* h = nullptr;
-        if (nghttp2_session_server_new(&h, raw, this)) return false;
+        nghttp2_mem memory{nullptr, detail::protocolAllocate, detail::protocolFree,
+                           detail::protocolCalloc, detail::protocolResize};
+        if (nghttp2_session_server_new3(&h, raw, this, nullptr, &memory)) return false;
         codec.reset(h);
         const nghttp2_settings_entry settings[] = {
             {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, maxStreams},

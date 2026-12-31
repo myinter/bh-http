@@ -1,4 +1,7 @@
+#include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "Http3Client.hpp"
+#include "ProtocolMemory.hpp"
+#include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include "bh_net/UdpEndpoint.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
@@ -94,7 +97,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
     std::function<void(const std::string&)> onEvict;
 
     SocketFd fd = kInvalidFd;
-    std::unique_ptr<trantor::Channel> channel;
+    SegmentedUniquePtr<trantor::Channel> channel;
     bh_net::UdpPeer localPeer;
     bh_net::UdpPeer remotePeer;
 
@@ -110,7 +113,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
     std::atomic<bool> closed{false};
     trantor::TimerId expiryTimer = 0;
 
-    std::deque<std::shared_ptr<PendingH3Req>> queuedBeforeHandshake;
+    PooledDeque<std::shared_ptr<PendingH3Req>> queuedBeforeHandshake;
     PooledHashMap<int64_t, std::shared_ptr<PendingH3Req>> activeStreams{BlockMemPool::global()};
 
     ~H3ClientSession() { closeAll(bh_net::ClientError::ConnectionClosed); }
@@ -163,7 +166,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         if (channel) {
             channel->disableAll();
             channel->remove();
-            auto ch = std::shared_ptr<trantor::Channel>(channel.release());
+            auto ch = std::shared_ptr<trantor::Channel>(std::move(channel));
             if (loop) {
                 loop->queueInLoop([ch]() {});
             }
@@ -300,7 +303,8 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         nghttp3_settings settings{};
         nghttp3_settings_default(&settings);
         settings.max_field_section_size = 65536;
-        if (nghttp3_conn_client_new(&h3, &cbs, &settings, nullptr, this) != 0) return false;
+        static const nghttp3_mem memory{nullptr, protocolAllocate, protocolFree, protocolCalloc, protocolResize};
+        if (nghttp3_conn_client_new(&h3, &cbs, &settings, &memory, this) != 0) return false;
 
         int64_t ctrlId = -1, encId = -1, decId = -1;
         if (ngtcp2_conn_open_uni_stream(qconn, &ctrlId, nullptr) != 0 ||
@@ -324,7 +328,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
                 if (!self || !r || r->done) return;
                 r->timer = 0;
                 if (r->streamId < 0) {
-                    std::erase(self->queuedBeforeHandshake, r);
+                    self->queuedBeforeHandshake.eraseValue(r);
                     if (self->queuedBeforeHandshake.empty())
                         self->closeAll(bh_net::ClientError::Timeout);
                 } else if (self->qconn) {
@@ -617,8 +621,9 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
             {reinterpret_cast<sockaddr*>(&remotePeer.storage), remotePeer.length},
             nullptr};
 
+        static const ngtcp2_mem memory{nullptr, protocolAllocate, protocolFree, protocolCalloc, protocolResize};
         if (ngtcp2_conn_client_new(&qconn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
-                                   &cbs, &settings, &params, nullptr, this) != 0) {
+                                   &cbs, &settings, &params, &memory, this) != 0) {
             return false;
         }
         connRef.get_conn = [](ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn* {
@@ -628,7 +633,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
         SSL_set_app_data(ssl.get(), &connRef);
         ngtcp2_conn_set_tls_native_handle(qconn, osslCtx);
 
-        channel = std::make_unique<trantor::Channel>(loop, static_cast<int>(fd));
+        channel = make_segmented_unique<trantor::Channel>(loop, static_cast<int>(fd));
         auto self = shared_from_this();
         channel->setReadCallback([self]() {
             if (self->closed.load(std::memory_order_relaxed) || !self->qconn) return;
@@ -670,7 +675,7 @@ struct Http3ClientPool::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
 };
 
-Http3ClientPool::Http3ClientPool() : impl_(std::make_shared<Impl>()) {}
+Http3ClientPool::Http3ClientPool() : impl_(make_segmented_shared<Impl>()) {}
 Http3ClientPool::~Http3ClientPool() { close(); }
 
 void Http3ClientPool::execute(trantor::EventLoop* loop,
@@ -691,7 +696,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
         state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
         return;
     }
-    auto req = std::make_shared<PendingH3Req>();
+    auto req = make_segmented_shared<PendingH3Req>();
     req->method = std::move(method);
     req->target = std::move(target);
     req->contentType = std::move(contentType);
@@ -718,7 +723,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
         if (it != impl_->sessions.end() && !it->second->closed.load(std::memory_order_relaxed)) {
             session = it->second;
         } else {
-            session = std::make_shared<H3ClientSession>();
+            session = make_segmented_shared<H3ClientSession>();
             session->loop = loop;
             session->key = key;
             session->host = host;

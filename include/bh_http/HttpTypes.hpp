@@ -595,7 +595,7 @@ public:
 private:
     struct GlobalPool {
         std::mutex mu;
-        std::vector<Request> items;
+        PooledVector<Request> items{BlockMemPool::global()};
     };
 
     static GlobalPool& globalPool() {
@@ -603,8 +603,8 @@ private:
         return pool;
     }
 
-    static std::vector<Request>& tlsCache() {
-        thread_local std::vector<Request> cache;
+    static PooledVector<Request>& tlsCache() {
+        thread_local PooledVector<Request> cache{BlockMemPool::global()};
         return cache;
     }
 };
