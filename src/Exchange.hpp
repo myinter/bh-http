@@ -22,7 +22,10 @@ struct Exchange {
     PooledString authority{BlockMemPool::global()};
     PooledString scheme{BlockMemPool::global()};
     PooledString origin{BlockMemPool::global()};
-    PooledVector<std::pair<PooledString, PooledString>> headers{BlockMemPool::global()};
+    // Header callbacks and normalization run on the connection loop. Release
+    // this staging storage before the request can be handed to a worker.
+    using Headers = PooledVector<std::pair<PooledString, PooledString>>;
+    Headers headers{BlockMemPool::threadLocal()};
     size_t headerBytes = 0, reserved = 0, received = 0;
     bool dispatched = false, oversized = false, overloaded = false;
     Request request;
@@ -33,11 +36,19 @@ struct Exchange {
         else if (key == ":path") target = val;
         else if (key == ":authority") authority = val;
         else if (key == ":scheme") scheme = val;
-        else headers.emplace_back(PooledString(key, BlockMemPool::global()),
-                                  PooledString(val, BlockMemPool::global()));
+        else headers.emplace_back(PooledString(key, BlockMemPool::threadLocal()),
+                                  PooledString(val, BlockMemPool::threadLocal()));
+    }
+
+    void discardHeaders() noexcept {
+        headers = Headers(BlockMemPool::global());
     }
 
     bool normalize(size_t maxBody, std::string_view ip, bool forceHeaderMap) {
+        struct ReleaseHeaders {
+            Exchange& exchange;
+            ~ReleaseHeaders() { exchange.discardHeaders(); }
+        } release{*this};
         if (scheme.view() != "https" || target.empty() || target.view().front() != '/') return false;
         request = makeRequest(method.view(), target.view());
         if (forceHeaderMap) request.forceHeaderMapMode();
@@ -71,7 +82,6 @@ struct Exchange {
         request.setHeader("host", authority.view());
         if (!cookies.empty()) request.setHeader("cookie", cookies.view());
         request.setRemoteIp(ip);
-        headers.clear();
         return true;
     }
 

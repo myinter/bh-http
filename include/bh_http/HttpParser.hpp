@@ -55,6 +55,7 @@ public:
 
 private:
     void resetState() noexcept;
+    const char* findLine(trantor::MsgBuffer& buffer) noexcept;
     ParseStatus finish(ParsedRequest& out);
 
     enum class State {
@@ -71,6 +72,7 @@ private:
     std::size_t maxBodyBytes_;
     std::size_t maxHeaderBytes_;
     std::size_t headerBytes_ = 0;
+    std::size_t lineScan_ = 0;
     std::size_t contentLength_ = 0;
     std::size_t chunkRemaining_ = 0;
     std::size_t bodyConsumed_ = 0;

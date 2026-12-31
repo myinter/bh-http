@@ -1,5 +1,6 @@
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "ProtocolMemory.hpp"
+#include "Scratch.hpp"
 #include "bh_http/HttpClient.hpp"
 #include "SimdScan.hpp"
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
@@ -22,6 +23,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
+#include <algorithm>
 
 namespace bh_http {
 
@@ -287,7 +290,7 @@ struct ResponseParser {
 
 PooledString serializeRequest(const ParsedUrl& url, const Request& req) {
     PooledString out(BlockMemPool::global());
-    out.reserve(256 + req.body().size());
+    out.reserve(256);
     out.append(methodName(req.method()));
     out.append(" ");
     out.append(url.target);
@@ -321,29 +324,76 @@ PooledString serializeRequest(const ParsedUrl& url, const Request& req) {
         out.append("Content-Length: ");
         out.append(std::string_view(lenBuf, static_cast<std::size_t>(res.ptr - lenBuf)));
         out.append("\r\n\r\n");
-        out.append(req.body());
     } else {
         out.append("\r\n");
     }
     return out;
 }
 
+// The transport retains the shared body until the final write completes.
+void sendRequest(const trantor::TcpConnectionPtr& conn, const PooledString& wire,
+                 const Request::SharedBody& body) {
+    if (body.view.empty()) {
+        conn->send(wire.data(), wire.size());
+        return;
+    }
+    auto header = make_segmented_shared<trantor::MsgBuffer>(wire.size());
+    header->append(wire.data(), wire.size());
+    conn->sendBuffers(std::move(header), body.owner, body.view);
+}
+
 }  // namespace
 
 struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
+    struct PooledConn;
+    // Counts connecting, active and idle TCP connections. Admission fails
+    // immediately with Overloaded when the host is at its configured limit.
+    struct Slot {
+        std::weak_ptr<Impl> owner;
+        std::string key;
+        ~Slot() {
+            if (auto p = owner.lock()) {
+                std::lock_guard lock(p->slotsMu);
+                auto it = p->slots.find(key);
+                if (it != p->slots.end() && --it->second == 0) p->slots.erase(it);
+            }
+        }
+    };
+    std::mutex slotsMu;
+    std::unordered_map<std::string, std::size_t> slots;
+    std::vector<std::weak_ptr<PooledConn>> connections;
+    std::shared_ptr<Slot> reserveSlot(const std::string& key) {
+        auto slot = make_segmented_shared<Slot>();
+        slot->key = key;
+        std::lock_guard lock(slotsMu);
+        auto& count = slots[key];
+        if (count >= config.maxConnectionsPerHost) {
+            if (!count) slots.erase(key);
+            return {};
+        }
+        ++count;
+        slot->owner = shared_from_this();
+        return slot;
+    }
     struct PooledConn {
+        std::shared_ptr<Slot> slot;
         trantor::EventLoop* loop = nullptr;
         std::string key;
         std::shared_ptr<trantor::TcpClient> client;
         trantor::TcpConnectionPtr conn;
         ResponseParser parser;
         std::shared_ptr<bh_net::ClientOpState<Response>> activeState;
+        std::size_t maxResponseBodyBytes = 0;
 #ifdef BH_HTTP_ENABLE_H2
         nghttp2_session* h2 = nullptr;
-        PooledHashMap<int32_t, std::shared_ptr<bh_net::ClientOpState<Response>>> h2States{BlockMemPool::global()};
-        PooledHashMap<int32_t, Response> h2Responses{BlockMemPool::global()};
-        PooledHashMap<int32_t, PooledString> h2Bodies{BlockMemPool::global()};
-        PooledHashMap<int32_t, std::pair<PooledString, std::size_t>> h2ReqBodies{BlockMemPool::global()};
+        struct H2Stream {
+            std::shared_ptr<bh_net::ClientOpState<Response>> state;
+            Response response;
+            PooledString body{BlockMemPool::global()};
+            Request::SharedBody requestBody;
+            std::size_t requestOffset = 0;
+        };
+        PooledHashMap<int32_t, H2Stream> h2Streams{BlockMemPool::global()};
         ~PooledConn() {
             if (h2) {
                 nghttp2_session_del(h2);
@@ -373,11 +423,28 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
 #ifdef BH_HTTP_ENABLE_H2
+    static void flushH2(const std::shared_ptr<PooledConn>& pc) {
+        if (!pc->h2 || !pc->conn || !pc->conn->connected()) return;
+        const uint8_t* data = nullptr;
+        ssize_t len;
+        while ((len = nghttp2_session_mem_send(pc->h2, &data)) > 0)
+            pc->conn->send(reinterpret_cast<const char*>(data), static_cast<std::size_t>(len));
+    }
+
+    static std::shared_ptr<bh_net::ClientOpState<Response>> discardH2(
+        PooledConn* pc, int32_t sid) {
+        std::shared_ptr<bh_net::ClientOpState<Response>> state;
+        if (auto it = pc->h2Streams.find(sid); it != pc->h2Streams.end()) {
+            state = std::move(it->second.state);
+            pc->h2Streams.erase(it);
+        }
+        return state;
+    }
+
     std::shared_ptr<PooledConn> findActiveH2(const std::string& key) {
         std::lock_guard<std::mutex> lock(poolMu);
         auto it = h2Sessions.find(key);
-        if (it != h2Sessions.end() && it->second && it->second->h2 &&
-            it->second->conn && it->second->conn->connected()) {
+        if (it != h2Sessions.end() && it->second) {
             return it->second;
         }
         return nullptr;
@@ -389,56 +456,57 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                      const std::string& reqContentType,
                                      const std::string& reqAuth,
                                      const std::string& reqAccept,
-                                     PooledString reqBodyCopy,
+                                     Request::SharedBody reqBodyCopy,
                                      std::chrono::milliseconds effectiveTimeout,
                                      std::shared_ptr<bh_net::ClientOpState<Response>> state) {
         if (!pc->h2 || !pc->conn || !pc->conn->connected()) {
             state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectionClosed));
             return;
         }
-        const std::string authority = url.host + ":" + std::to_string(url.port);
+        const auto authority = detail::requestAuthority(url.host, url.port);
         auto makeNv = [](std::string_view n, std::string_view v) {
             return nghttp2_nv{const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(n.data())),
                               const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(v.data())),
                               n.size(), v.size(), NGHTTP2_NV_FLAG_NONE};
         };
-        PooledVector<nghttp2_nv> nva{BlockMemPool::global()};
-        nva.push_back(makeNv(":method", reqMethod));
-        nva.push_back(makeNv(":scheme", url.https ? "https" : "http"));
-        nva.push_back(makeNv(":authority", authority));
-        nva.push_back(makeNv(":path", url.target));
-        if (!reqContentType.empty()) nva.push_back(makeNv("content-type", reqContentType));
-        if (!reqAuth.empty()) nva.push_back(makeNv("authorization", reqAuth));
-        if (!reqAccept.empty()) nva.push_back(makeNv("accept", reqAccept));
+        std::array<nghttp2_nv, 7> nva{};
+        std::size_t nvCount = 0;
+        nva[nvCount++] = makeNv(":method", reqMethod);
+        nva[nvCount++] = makeNv(":scheme", url.https ? "https" : "http");
+        nva[nvCount++] = makeNv(":authority", authority.view());
+        nva[nvCount++] = makeNv(":path", url.target);
+        if (!reqContentType.empty()) nva[nvCount++] = makeNv("content-type", reqContentType);
+        if (!reqAuth.empty()) nva[nvCount++] = makeNv("authorization", reqAuth);
+        if (!reqAccept.empty()) nva[nvCount++] = makeNv("accept", reqAccept);
 
         nghttp2_data_provider prd{};
         nghttp2_data_provider* prdPtr = nullptr;
-        if (!reqBodyCopy.empty()) {
+        if (!reqBodyCopy.view.empty()) {
             prd.read_callback = [](nghttp2_session*, int32_t streamId, uint8_t* buf,
                                    size_t length, uint32_t* dataFlags,
                                    nghttp2_data_source*, void* userData) -> ssize_t {
                 auto* p = static_cast<PooledConn*>(userData);
-                auto it = p->h2ReqBodies.find(streamId);
-                if (it == p->h2ReqBodies.end()) {
+                auto it = p->h2Streams.find(streamId);
+                if (it == p->h2Streams.end()) {
                     *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
                     return 0;
                 }
-                auto& [body, off] = it->second;
-                const std::size_t rem = body.size() - off;
+                auto& stream = it->second;
+                const auto body = stream.requestBody.view;
+                const std::size_t rem = body.size() - stream.requestOffset;
                 const std::size_t toCopy = std::min(rem, length);
-                if (toCopy > 0) std::memcpy(buf, body.data() + off, toCopy);
-                off += toCopy;
-                if (off >= body.size()) *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
+                if (toCopy > 0) std::memcpy(buf, body.data() + stream.requestOffset, toCopy);
+                stream.requestOffset += toCopy;
+                if (stream.requestOffset >= body.size()) *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
                 return static_cast<ssize_t>(toCopy);
             };
             prdPtr = &prd;
         }
-        const int32_t sid = nghttp2_submit_request(pc->h2, nullptr, nva.data(), nva.size(), prdPtr, nullptr);
+        const int32_t sid = nghttp2_submit_request(pc->h2, nullptr, nva.data(), nvCount, prdPtr, nullptr);
         if (sid > 0) {
-            pc->h2States[sid] = state;
-            if (!reqBodyCopy.empty()) {
-                pc->h2ReqBodies.emplace(sid, std::make_pair(std::move(reqBodyCopy), std::size_t{0}));
-            }
+            auto& stream = pc->h2Streams[sid];
+            stream.state = state;
+            stream.requestBody = std::move(reqBodyCopy);
             const uint8_t* outData = nullptr;
             ssize_t outLen = 0;
             while ((outLen = nghttp2_session_mem_send(pc->h2, &outData)) > 0) {
@@ -447,12 +515,12 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             if (effectiveTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(effectiveTimeout).count();
                 state->armDeadline(pc->loop, sec, [pc, sid, state]() {
-                    if (state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout))) {
-                        pc->h2States.erase(sid);
-                        pc->h2Responses.erase(sid);
-                        pc->h2Bodies.erase(sid);
-                        pc->h2ReqBodies.erase(sid);
-                    }
+                    auto it = pc->h2Streams.find(sid);
+                    if (it == pc->h2Streams.end() || it->second.state != state) return;
+                    auto st = discardH2(pc.get(), sid);
+                    nghttp2_submit_rst_stream(pc->h2, NGHTTP2_FLAG_NONE, sid, NGHTTP2_CANCEL);
+                    flushH2(pc);
+                    st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout));
                 });
             }
         } else {
@@ -468,7 +536,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         while (!it->second.empty()) {
             auto pc = std::move(it->second.front());
             it->second.pop_front();
-            if (pc && pc->conn && pc->conn->connected()) {
+            if (pc) {
                 return pc;
             }
         }
@@ -521,7 +589,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                             reqContentType = std::string(req.header("content-type")),
                             reqAuth = std::string(req.header("authorization")),
                             reqAccept = std::string(req.header("accept")),
-                            reqBody = PooledString(req.body(), BlockMemPool::global()),
+                            reqBody = req.shareBody(),
                             effectiveTimeout, state]() mutable {
                     if (self->closed.load()) {
                         state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
@@ -531,7 +599,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                     if (!reqContentType.empty()) fbReq.setHeader("content-type", reqContentType);
                     if (!reqAuth.empty()) fbReq.setHeader("authorization", reqAuth);
                     if (!reqAccept.empty()) fbReq.setHeader("accept", reqAccept);
-                    if (!reqBody.empty()) fbReq.mutableBody() = reqBody.view();
+                    if (!reqBody.view.empty()) fbReq.borrowBody(reqBody.view, reqBody.owner);
                     self->executeTcpRequest(std::move(url), std::move(fbReq), effectiveTimeout, std::move(state));
                 };
             }
@@ -539,8 +607,8 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 pickLoop(), url.host, url.port, std::string(methodName(req.method())),
                 url.target, std::string(req.header("content-type")),
                 std::string(req.header("authorization")), std::string(req.header("accept")),
-                PooledString(req.body(), BlockMemPool::global()), config.verifyTls,
-                config.maxResponseBodyBytes, effectiveTimeout, std::move(state), std::move(fallback));
+                req.shareBody(), config.verifyTls,
+                config.maxResponseBodyBytes, config.connectTimeout, effectiveTimeout, std::move(state), std::move(fallback));
             return;
         }
 #else
@@ -562,7 +630,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         const std::string reqContentType(req.header("content-type"));
         const std::string reqAuth(req.header("authorization"));
         const std::string reqAccept(req.header("accept"));
-        PooledString reqBodyCopy(req.body(), BlockMemPool::global());
+        auto reqBodyCopy = req.shareBody();
         const bool isHead = (req.method() == Method::Head);
 
 #ifdef BH_HTTP_ENABLE_H2
@@ -581,7 +649,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         PooledString wire = serializeRequest(url, req);
         if (auto reused = borrowIdle(key)) {
             auto self = shared_from_this();
-            reused->loop->runInLoop([self, reused, wire = std::move(wire), isHead, effectiveTimeout, state]() {
+            reused->loop->runInLoop([self, reused, wire = std::move(wire), body = std::move(reqBodyCopy), isHead, effectiveTimeout, state]() {
                 if (!reused->conn || !reused->conn->connected()) {
                     state->tryComplete(
                         bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectionClosed));
@@ -589,7 +657,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 }
                 reused->activeState = state;
                 reused->parser.reset(isHead, self->config.maxResponseBodyBytes);
-                reused->conn->send(wire.data(), wire.size());
+                sendRequest(reused->conn, wire, body);
                 if (effectiveTimeout.count() > 0) {
                     const double sec = std::chrono::duration<double>(effectiveTimeout).count();
                     state->armDeadline(reused->loop, sec, [reused, state]() {
@@ -609,13 +677,38 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::InvalidArgument));
             return;
         }
+        auto slot = reserveSlot(key);
+        if (!slot) {
+            state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Overloaded));
+            return;
+        }
         auto self = shared_from_this();
         loop->runInLoop([self, loop, url = std::move(url), key, wire = std::move(wire), isHead,
                          effectiveTimeout, state, reqMethod, reqContentType, reqAuth, reqAccept,
-                         reqBodyCopy = std::move(reqBodyCopy)]() mutable {
+                         reqBodyCopy = std::move(reqBodyCopy), slot = std::move(slot)]() mutable {
             auto pc = make_segmented_shared<PooledConn>();
+            pc->slot = std::move(slot);
+            if (self->closed.load()) {
+                state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
+                return;
+            }
+            bool cancelled = false;
+            {
+                std::lock_guard lock(self->slotsMu);
+                cancelled = self->closed.load();
+                if (!cancelled) {
+                    auto& list = self->connections;
+                    std::erase_if(list, [](const auto& weak) { return weak.expired(); });
+                    list.emplace_back(pc);
+                }
+            }
+            if (cancelled) {
+                state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
+                return;
+            }
             pc->loop = loop;
             pc->key = key;
+            pc->maxResponseBodyBytes = self->config.maxResponseBodyBytes;
             pc->activeState = state;
             pc->parser.reset(isHead, self->config.maxResponseBodyBytes);
 
@@ -670,7 +763,9 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                         const uint8_t* value, size_t valuelen, uint8_t, void* userData) -> int {
                                     if (frame->hd.type != NGHTTP2_HEADERS) return 0;
                                     auto* p = static_cast<PooledConn*>(userData);
-                                    auto& resp = p->h2Responses[frame->hd.stream_id];
+                                    auto it = p->h2Streams.find(frame->hd.stream_id);
+                                    if (it == p->h2Streams.end()) return 0;
+                                    auto& resp = it->second.response;
                                     std::string_view k(reinterpret_cast<const char*>(name), namelen);
                                     std::string_view v(reinterpret_cast<const char*>(value), valuelen);
                                     if (k == ":status") {
@@ -689,37 +784,35 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                     return 0;
                                 });
                             nghttp2_session_callbacks_set_on_data_chunk_recv_callback(
-                                cbs, [](nghttp2_session*, uint8_t, int32_t streamId,
+                                cbs, [](nghttp2_session* session, uint8_t, int32_t streamId,
                                         const uint8_t* data, size_t len, void* userData) -> int {
                                     auto* p = static_cast<PooledConn*>(userData);
-                                    auto it = p->h2Bodies.find(streamId);
-                                    if (it == p->h2Bodies.end()) {
-                                        it = p->h2Bodies.emplace(streamId, PooledString(BlockMemPool::global())).first;
+                                    auto it = p->h2Streams.find(streamId);
+                                    if (it == p->h2Streams.end()) return 0;
+                                    auto& body = it->second.body;
+                                    const auto used = body.size();
+                                    if (used > p->maxResponseBodyBytes || len > p->maxResponseBodyBytes - used) {
+                                        auto st = discardH2(p, streamId);
+                                        nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, streamId, NGHTTP2_CANCEL);
+                                        if (st) st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ProtocolError));
+                                        return 0;
                                     }
-                                    it->second.append(std::string_view(reinterpret_cast<const char*>(data), len));
+                                    body.append(std::string_view(reinterpret_cast<const char*>(data), len));
                                     return 0;
                                 });
                             nghttp2_session_callbacks_set_on_stream_close_callback(
                                 cbs, [](nghttp2_session*, int32_t streamId, uint32_t errorCode, void* userData) -> int {
                                     auto* p = static_cast<PooledConn*>(userData);
-                                    auto stIt = p->h2States.find(streamId);
-                                    if (stIt != p->h2States.end()) {
-                                        auto st = std::move(stIt->second);
-                                        p->h2States.erase(stIt);
-                                        auto respIt = p->h2Responses.find(streamId);
-                                        Response resp = (respIt != p->h2Responses.end()) ? std::move(respIt->second) : Response{};
-                                        p->h2Responses.erase(streamId);
-                                        auto bodyIt = p->h2Bodies.find(streamId);
-                                        if (bodyIt != p->h2Bodies.end()) {
-                                            resp.setPooledBody(std::move(bodyIt->second));
-                                            p->h2Bodies.erase(bodyIt);
-                                        }
-                                        p->h2ReqBodies.erase(streamId);
-                                        if (errorCode == 0) {
+                                    auto it = p->h2Streams.find(streamId);
+                                    if (it != p->h2Streams.end()) {
+                                        auto st = std::move(it->second.state);
+                                        auto resp = std::move(it->second.response);
+                                        if (!it->second.body.empty()) resp.setPooledBody(std::move(it->second.body));
+                                        p->h2Streams.erase(it);
+                                        if (st && errorCode == 0)
                                             st->tryComplete(bh_net::ClientResult<Response>::ok(std::move(resp)));
-                                        } else {
+                                        else if (st)
                                             st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ProtocolError));
-                                        }
                                     }
                                     return 0;
                                 });
@@ -728,17 +821,32 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                             nghttp2_session_client_new3(&pc->h2, cbs, pc.get(), nullptr, &memory);
                             nghttp2_session_callbacks_del(cbs);
                             nghttp2_submit_settings(pc->h2, NGHTTP2_FLAG_NONE, nullptr, 0);
+                            std::shared_ptr<PooledConn> existing;
                             {
                                 std::lock_guard<std::mutex> lock(self->poolMu);
-                                self->h2Sessions.try_emplace(pc->key, pc);
+                                auto [it, inserted] = self->h2Sessions.try_emplace(pc->key, pc);
+                                if (!inserted) existing = it->second;
                             }
+                            wire = PooledString(BlockMemPool::global());
                             auto st = std::exchange(pc->activeState, nullptr);
+                            if (existing && existing != pc) {
+                                pc->client->disconnect();
+                                existing->loop->queueInLoop([existing, url, reqMethod, reqContentType,
+                                    reqAuth, reqAccept, body = std::move(reqBodyCopy), effectiveTimeout,
+                                    st = std::move(st)]() mutable {
+                                    submitH2StreamOnLoop(existing, url, reqMethod, reqContentType,
+                                        reqAuth, reqAccept, std::move(body), effectiveTimeout, std::move(st));
+                                });
+                                return;
+                            }
                             submitH2StreamOnLoop(pc, url, reqMethod, reqContentType, reqAuth, reqAccept,
                                                  std::move(reqBodyCopy), effectiveTimeout, std::move(st));
                             return;
                         }
 #endif
-                        c->send(wire.data(), wire.size());
+                        sendRequest(c, wire, reqBodyCopy);
+                        wire = PooledString(BlockMemPool::global());
+                        reqBodyCopy = {};
                     } else {
                         pc->conn.reset();
 #ifdef BH_HTTP_ENABLE_H2
@@ -749,10 +857,10 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                                 self->h2Sessions.erase(it);
                             }
                         }
-                        for (auto& [_, st] : pc->h2States) {
-                            st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectionClosed));
+                        while (!pc->h2Streams.empty()) {
+                            auto st = discardH2(pc.get(), pc->h2Streams.begin()->first);
+                            if (st) st->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::ConnectionClosed));
                         }
-                        pc->h2States.clear();
 #endif
                         if (auto st = std::exchange(pc->activeState, nullptr)) {
                             if (pc->parser.state == ResponseParser::State::Body && !pc->parser.hasContentLength) {
@@ -811,10 +919,25 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             });
             pc->client->connect();
 
+            if (self->config.connectTimeout.count() > 0) {
+                const double sec = std::chrono::duration<double>(self->config.connectTimeout).count();
+                std::weak_ptr<PooledConn> weak = pc;
+                std::weak_ptr<bh_net::ClientOpState<Response>> weakState = state;
+                loop->runAfter(sec, [weak, weakState, detachClient]() {
+                    auto pc = weak.lock();
+                    auto state = weakState.lock();
+                    if (!pc || !state || pc->activeState != state || pc->conn) return;
+                    pc->activeState.reset();
+                    if (pc->client) pc->client->stop();
+                    detachClient(pc);
+                    state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout));
+                });
+            }
+
             if (effectiveTimeout.count() > 0) {
                 const double sec = std::chrono::duration<double>(effectiveTimeout).count();
                 state->armDeadline(loop, sec, [pc, state]() {
-                    if (state->tryComplete(
+                    if (pc->activeState == state && state->tryComplete(
                             bh_net::ClientResult<Response>::fail(bh_net::ClientError::Timeout))) {
                         pc->activeState.reset();
                         if (pc->client) pc->client->disconnect();
@@ -876,48 +999,46 @@ void HttpClient::close() {
 #ifdef BH_HTTP_ENABLE_H3
     impl_->h3Pool.close();
 #endif
-    PooledHashMap<PooledString, PooledDeque<std::shared_ptr<Impl::PooledConn>>, PooledStringHash, PooledStringEqual>
-        pools{BlockMemPool::global()};
-#ifdef BH_HTTP_ENABLE_H2
-    PooledHashMap<std::string, std::shared_ptr<Impl::PooledConn>, PooledStringHash, PooledStringEqual>
-        h2Copy{BlockMemPool::global()};
-#endif
+    // Include active and connecting H1 requests, not only idle connections.
+    std::vector<std::shared_ptr<Impl::PooledConn>> connections;
     {
-        std::lock_guard<std::mutex> lock(impl_->poolMu);
-        pools.swap(impl_->idlePools);
+        std::lock_guard lock(impl_->slotsMu);
+        for (auto& weak : impl_->connections)
+            if (auto pc = weak.lock()) connections.push_back(std::move(pc));
+        impl_->connections.clear();
+    }
+    {
+        std::lock_guard lock(impl_->poolMu);
+        impl_->idlePools.clear();
 #ifdef BH_HTTP_ENABLE_H2
-        h2Copy.swap(impl_->h2Sessions);
+        impl_->h2Sessions.clear();
 #endif
     }
+    for (auto& pc : connections) {
+        pc->loop->queueInLoop([pc] {
+            auto active = std::exchange(pc->activeState, nullptr);
 #ifdef BH_HTTP_ENABLE_H2
-    for (auto& [_, pc] : h2Copy) {
-        if (pc && pc->loop) {
-            pc->loop->runInLoop([pc]() {
-                if (pc->client) {
-                    pc->client->disconnect();
-                    pc->client->setConnectionCallback({});
-                    pc->client->setConnectionErrorCallback({});
-                    pc->client->setMessageCallback({});
-                    pc->client.reset();
-                }
-            });
-        }
-    }
-#endif
-    for (auto& [_, q] : pools) {
-        for (auto& pc : q) {
-            if (pc && pc->loop) {
-                pc->loop->runInLoop([pc]() {
-                    if (pc->client) {
-                        pc->client->disconnect();
-                        pc->client->setConnectionCallback({});
-                        pc->client->setConnectionErrorCallback({});
-                        pc->client->setMessageCallback({});
-                        pc->client.reset();
-                    }
-                });
+            std::vector<std::shared_ptr<bh_net::ClientOpState<Response>>> streams;
+            while (!pc->h2Streams.empty()) {
+                const auto sid = pc->h2Streams.begin()->first;
+                streams.push_back(Impl::discardH2(pc.get(), sid));
             }
-        }
+#endif
+            if (pc->client) {
+                pc->client->setConnectionCallback({});
+                pc->client->setConnectionErrorCallback({});
+                pc->client->setMessageCallback({});
+                pc->client->stop();
+                pc->client->disconnect();
+                pc->client.reset();
+            }
+            pc->conn.reset();
+            if (active) active->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
+#ifdef BH_HTTP_ENABLE_H2
+            for (auto& state : streams)
+                if (state) state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
+#endif
+        });
     }
 }
 

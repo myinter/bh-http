@@ -29,7 +29,7 @@ class FileBufferNode : public BufferNode
             return;
         }
         struct stat filestat;
-        if (fstat(sendFd_, &filestat) < 0)
+        if (fstat(sendFd_, &filestat) < 0 || !S_ISREG(filestat.st_mode) || offset > filestat.st_size)
         {
             LOG_SYSERR << fileName << " stat error";
             close(sendFd_);

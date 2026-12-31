@@ -97,7 +97,7 @@ bool LengthFieldCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& o
 PooledString LengthFieldCodec::encode(std::string_view payload) const {
     if (payload.size() > BlockMemPool::maxBlockBytes - 5) throw std::length_error("frame too large");
     const auto len = static_cast<std::uint32_t>(payload.size());
-    PooledString out(BlockMemPool::threadLocal());
+    PooledString out(BlockMemPool::global());
     out.reserve(4 + payload.size());
     out.push_back(static_cast<char>((len >> 24) & 0xff));
     out.push_back(static_cast<char>((len >> 16) & 0xff));
@@ -121,7 +121,7 @@ void LengthFieldCodec::encodeInto(std::string_view payload, PooledBuffer& out) c
 }
 
 PooledBuffer LengthFieldCodec::encodeBuffer(std::string_view payload) const {
-    PooledBuffer out(BlockMemPool::threadLocal());
+    PooledBuffer out(BlockMemPool::global());
     encodeInto(payload, out);
     return out;
 }
@@ -147,7 +147,7 @@ PooledString DelimiterCodec::encode(std::string_view payload) const {
     if (payload.size() > BlockMemPool::maxBlockBytes - 1 ||
         delimiter_.size() > BlockMemPool::maxBlockBytes - 1 - payload.size())
         throw std::length_error("frame too large");
-    PooledString out(BlockMemPool::threadLocal());
+    PooledString out(BlockMemPool::global());
     out.reserve(payload.size() + delimiter_.size());
     out.append(payload);
     out.append(delimiter_);
@@ -167,7 +167,7 @@ void DelimiterCodec::encodeInto(std::string_view payload, PooledBuffer& out) con
 }
 
 PooledBuffer DelimiterCodec::encodeBuffer(std::string_view payload) const {
-    PooledBuffer out(BlockMemPool::threadLocal());
+    PooledBuffer out(BlockMemPool::global());
     encodeInto(payload, out);
     return out;
 }
@@ -181,7 +181,7 @@ bool RawStreamCodec::decode(trantor::MsgBuffer& buffer, const FrameCallback& onF
 }
 
 PooledString RawStreamCodec::encode(std::string_view payload) const {
-    return PooledString(payload, BlockMemPool::threadLocal());
+    return PooledString(payload, BlockMemPool::global());
 }
 
 void RawStreamCodec::encodeInto(std::string_view payload, PooledBuffer& out) const {
@@ -192,7 +192,7 @@ void RawStreamCodec::encodeInto(std::string_view payload, PooledBuffer& out) con
 }
 
 PooledBuffer RawStreamCodec::encodeBuffer(std::string_view payload) const {
-    PooledBuffer out(BlockMemPool::threadLocal());
+    PooledBuffer out(BlockMemPool::global());
     encodeInto(payload, out);
     return out;
 }

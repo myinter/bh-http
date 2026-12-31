@@ -322,16 +322,17 @@ server.listenUdp("127.0.0.1", 9002, {
 
   Request views and raw JSON nodes are borrowed. Copy request data or transfer the owning document before asynchronous work.
 
-- H1 按请求顺序回包。H2/H3 按流独立完成，目前文件需在预算内整体读入。[`IHttpStream`](include/bh_http/HttpStream.hpp) 的增量输出接口尚未实现。
+- H1 按请求顺序回包。H2/H3 按流独立完成，文件按窗口读取。[`IHttpStream`](include/bh_http/HttpStream.hpp) 的通用增量输出接口尚未实现。
 
-  H1 preserves response order. H2/H3 complete streams independently and currently load each file within the response budget. Incremental output on [`IHttpStream`](include/bh_http/HttpStream.hpp) is pending.
+  H1 preserves response order. H2/H3 complete streams independently and read files in windows. General incremental output on [`IHttpStream`](include/bh_http/HttpStream.hpp) is pending.
 
 | ServerConfig | 默认值 | 范围 |
 | --- | ---: | --- |
 | `maxBodyBytes` | 2 MiB | 请求正文 |
 | `maxWsMessageBytes` | 4 MiB | WebSocket 消息 |
 | `maxPipelineDepth` | 32 | H1 单连接队列 |
-| `maxQueuedResponseBytes` | 8 MiB | 单连接待发正文 |
+| `maxQueuedResponseBytes` | 8 MiB | 单连接待发响应与文件窗口 |
+| `maxBlockingQueuedJobs` / `maxBlockingQueuedBytes` | 1024 / 16 MiB | 每个本地阻塞队列的任务数与声明字节数 |
 | `maxQuicConnections` | 512 | QUIC 监听器 |
 | `drainTimeoutMs` | 2000 | 停机时网络排空等待 |
 
@@ -340,7 +341,8 @@ server.listenUdp("127.0.0.1", 9002, {
 | `maxBodyBytes` | 2 MiB | Request body |
 | `maxWsMessageBytes` | 4 MiB | WebSocket message |
 | `maxPipelineDepth` | 32 | H1 queue per connection |
-| `maxQueuedResponseBytes` | 8 MiB | Queued response bodies per connection |
+| `maxQueuedResponseBytes` | 8 MiB | Queued responses and file windows per connection |
+| `maxBlockingQueuedJobs` / `maxBlockingQueuedBytes` | 1024 / 16 MiB | Jobs and declared bytes per local blocking queue |
 | `maxQuicConnections` | 512 | QUIC listener |
 | `drainTimeoutMs` | 2000 | Network drain on shutdown |
 
@@ -353,6 +355,10 @@ server.listenUdp("127.0.0.1", 9002, {
 `server.quicStats()` 返回线程安全的近似快照。当前值为 `activeConnections`、`pendingHandshakes`、`memoryBytes`。累计值包括 `admitted`、`handshakesCompleted`、`handshakeTimeouts` 和 `randomFailures`。连接、握手、IP、内存和流限制分别记录在 `connectionRejects`、`pendingRejects`、`ipRejects`、`memoryRejects` 和 `streamRejects` 中。重传可能重复触发拒绝，内存拒绝按分配请求计数。连接迁移到新 IP 时重新检查配额。最后一个流引用释放后才归还对应预算。
 
 `server.quicStats()` returns a thread-safe, approximate snapshot. Current gauges are `activeConnections`, `pendingHandshakes` and `memoryBytes`. Totals include `admitted`, `handshakesCompleted`, `handshakeTimeouts` and `randomFailures`. The rejection counters cover connection, pending handshake, IP, allocation and stream limits. Retransmissions can trigger repeated rejections. Memory rejections count failed reservations. Migration checks the new IP quota. A stream retains its budget until its last reference is released.
+
+`memoryBytes` 记录协议预算的逻辑字节数；`protocolPoolBytes` 和 `protocolPoolPeakBytes` 分别记录协议分配当前及峰值池槽容量。池槽容量包含分配器的对齐与尺寸分级开销。
+
+`memoryBytes` measures logical protocol budget usage. `protocolPoolBytes` and `protocolPoolPeakBytes` report current and peak pool slot capacity for protocol allocations, including allocator size class overhead.
 
 ### 验证 HTTP/3 资源限制
 

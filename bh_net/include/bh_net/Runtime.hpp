@@ -5,6 +5,7 @@
 #endif
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
+#include <BHCppHPToolKit/Memory/PoolThreadContext.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
 #include <BHCppHPToolKit/MultiPlatforms/PlatformThread.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
@@ -369,6 +370,8 @@ namespace bh_net
         if (!multi_platforms::bindCurrentThreadToCPU(cpu.index) || currentCpuId() != target)
             throw std::runtime_error("Failed to bind thread to CPU " + std::to_string(target));
 #endif
+        if (!bh_pool::registerBoundPoolThread(cpu.index, availableCpus()))
+            throw std::runtime_error("Failed to register bound pool thread");
     }
 
     struct TopologyThreadPlan

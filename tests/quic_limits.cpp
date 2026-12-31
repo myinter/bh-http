@@ -83,6 +83,22 @@ void testMemory() {
     check(p && p[0] == 42 && r.bytes == charged - 48);
     r.freeBlock(p, &r);
     check(r.bytes == 0 && r.memoryRejects == 1);
+    check(r.snapshot().protocolPoolBytes == 0 && r.snapshot().protocolPoolPeakBytes > 0);
+    {
+        ServerConfig largeCfg;
+        largeCfg.maxQuicMemoryBytes = 1024 * 1024;
+        QuicResources large(largeCfg);
+        auto* block = static_cast<unsigned char*>(large.allocate(65536, &large));
+        check(block && large.protocolPoolBytes >= large.bytes);
+        block[0] = 73;
+        auto* same = static_cast<unsigned char*>(large.resize(block, 65000, &large));
+        check(same == block && same[0] == 73);
+        auto peak = large.protocolPoolPeakBytes.load();
+        auto* small = static_cast<unsigned char*>(large.resize(same, 16, &large));
+        check(small && small[0] == 73 && large.protocolPoolBytes < peak);
+        large.freeBlock(small, &large);
+        check(!large.bytes && !large.protocolPoolBytes && large.protocolPoolPeakBytes == peak);
+    }
     std::vector<std::thread> workers;
     for (int i = 0; i < 8; ++i) {
         workers.emplace_back([&] {

@@ -17,6 +17,7 @@ struct QuicResources {
 
     const size_t limit;
     std::atomic<size_t> active{}, pending{}, bytes{};
+    std::atomic<size_t> protocolPoolBytes{}, protocolPoolPeakBytes{};
     std::atomic<uint64_t> accepted{}, completed{}, timedOut{}, randomFailures{};
     std::atomic<uint64_t> connectionRejects{}, pendingRejects{}, ipRejects{}, memoryRejects{}, streamRejects{};
     PooledHashMap<PooledString, size_t, PooledStringHash, PooledStringEqual> byIp{BlockMemPool::global()};
@@ -24,7 +25,8 @@ struct QuicResources {
     QuicStats snapshot() const noexcept {
         return {active.load(), pending.load(), bytes.load(), accepted.load(), completed.load(),
                 timedOut.load(), randomFailures.load(), connectionRejects.load(), pendingRejects.load(),
-                ipRejects.load(), memoryRejects.load(), streamRejects.load()};
+                ipRejects.load(), memoryRejects.load(), streamRejects.load(),
+                protocolPoolBytes.load(), protocolPoolPeakBytes.load()};
     }
 
     bool addIp(const std::string& ip, size_t cap) {
@@ -89,6 +91,12 @@ struct QuicResources {
     }
     void release(size_t n) noexcept { bytes.fetch_sub(n, std::memory_order_relaxed); }
 
+    void addPoolBytes(size_t n) noexcept {
+        const auto now = protocolPoolBytes.fetch_add(n, std::memory_order_relaxed) + n;
+        auto peak = protocolPoolPeakBytes.load(std::memory_order_relaxed);
+        while (now > peak && !protocolPoolPeakBytes.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+    }
+
     // Both protocol libraries accept the same allocator ABI. Charge the
     // prefix too and preserve max_align_t alignment for their allocations.
     struct alignas(std::max_align_t) Prefix { size_t size; };
@@ -101,14 +109,17 @@ struct QuicResources {
             return nullptr;
         }
         p->size = n;
+        r.addPoolBytes(protocolCapacity(p));
         return p + 1;
     }
     static void freeBlock(void* ptr, void* ctx) noexcept {
         if (!ptr) return;
         auto* p = static_cast<Prefix*>(ptr) - 1;
         const auto n = p->size;
+        auto& r = *static_cast<QuicResources*>(ctx);
+        r.protocolPoolBytes.fetch_sub(protocolCapacity(p), std::memory_order_relaxed);
         protocolFree(p, nullptr);
-        static_cast<QuicResources*>(ctx)->release(n + sizeof(Prefix));
+        r.release(n + sizeof(Prefix));
     }
     static void* zeroed(size_t count, size_t n, void* ctx) noexcept {
         if (n && count > SIZE_MAX / n) return nullptr;
@@ -125,6 +136,7 @@ struct QuicResources {
         auto& r = *static_cast<QuicResources*>(ctx);
         auto* p = static_cast<Prefix*>(ptr) - 1;
         const auto old = p->size;
+        const auto oldCapacity = protocolCapacity(p);
         if (n > SIZE_MAX - sizeof(Prefix) || (n > old && !r.reserve(n - old))) return nullptr;
         auto* next = static_cast<Prefix*>(protocolResize(p, n + sizeof(Prefix), nullptr));
         if (!next) {
@@ -132,6 +144,10 @@ struct QuicResources {
             return nullptr;
         }
         if (n < old) r.release(old - n);
+        const auto newCapacity = protocolCapacity(next);
+        if (newCapacity > oldCapacity) r.addPoolBytes(newCapacity - oldCapacity);
+        else if (newCapacity < oldCapacity)
+            r.protocolPoolBytes.fetch_sub(oldCapacity - newCapacity, std::memory_order_relaxed);
         next->size = n;
         return next + 1;
     }

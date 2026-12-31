@@ -104,7 +104,7 @@ inline void encodeInto(const ICodec& codec, std::string_view payload, PooledBuff
 }
 
 inline PooledBuffer encodeBuffer(const ICodec& codec, std::string_view payload) {
-    PooledBuffer result(BlockMemPool::threadLocal());
+    PooledBuffer result(BlockMemPool::global());
     encodeInto(codec, payload, result);
     return result;
 }

@@ -62,6 +62,10 @@ Register routes and listeners before `server.run()`. Set configuration fields be
 
 Install middleware with `use` before registering routes. Call `next(req)` to continue or return a response to stop early. Use `group` to share a prefix and `dispatchLocal` to test routing without network traffic.
 
+Async routes also run synchronous middleware. The middleware stack uses a separate bounded BlockingIo pool while the handler runs on its selected executor. Its stream supports one complete response; incremental output through this bridge is unsupported.
+
+异步路由也执行同步中间件。中间件栈使用独立的有界 BlockingIo 池，处理函数仍在选定的执行器运行。该适配流支持一次完整响应，暂不支持增量输出。
+
 ```cpp
 server.use([](bh_http::Request& req, bh_http::Next next) {
     auto res = next(req);
@@ -101,9 +105,9 @@ server.post("/echo", [](const bh_http::Request& req) {
 curl -H 'Content-Type: application/json' -d '{"ok":true}' http://127.0.0.1:8080/echo
 ```
 
-构造 `bh_http::Response res` 后，可用 `res.setBody(text)` 复制正文、`res.setPooledBody(std::move(body))` 转移池化字符串，或用 `res.setSharedBody(shared)` 共享只读正文。文件响应使用 `res.sendFile(path, size, offset)`，路径由服务端确定。HTTP/2 和 HTTP/3 目前需将文件内容读入响应预算内的内存。
+构造 `bh_http::Response res` 后，可用 `res.setBody(text)` 复制正文、`res.setPooledBody(std::move(body))` 转移池化字符串，或用 `res.setSharedBody(shared)` 共享只读正文。文件响应使用 `res.sendFile(path, size, offset)`，路径由服务端确定。HTTP/2 和 HTTP/3 按窗口读取文件，窗口受响应预算约束。再次设置正文会替换文件来源。
 
-For a `bh_http::Response res`, copy text with `res.setBody(text)`, move a pooled string with `res.setPooledBody(std::move(body))` or share an immutable body with `res.setSharedBody(shared)`. Use `res.sendFile(path, size, offset)` with a server-selected path. HTTP/2 and HTTP/3 currently buffer file contents within the response budget.
+For a `bh_http::Response res`, copy text with `res.setBody(text)`, move a pooled string with `res.setPooledBody(std::move(body))` or share an immutable body with `res.setSharedBody(shared)`. Use `res.sendFile(path, size, offset)` with a server-selected path. HTTP/2 and HTTP/3 read file windows within the response budget. Setting a body replaces the file source.
 
 JSON 序列化支持零拷贝移交池化缓冲：`bh_net::json::Encoded` 通过 `PooledString` 感知的 yyjson 分配器直接写入 `PooledString`（默认全局池），再用 `res.setJsonBody(std::move(encoded))` 无拷贝移入 `Response`（`Response::json(status, value)` 同样走此路径）。响应体之后直接被压缩中间件读取并写入新的 `PooledString`，链路中不再存在临时序列化缓冲与二次拷贝。
 
@@ -442,6 +446,10 @@ server.listenUdp("0.0.0.0", 9002, std::move(udpHandlers), 65507, bh_http::Dispat
 
 ### 1. 异步 HTTP/1.1 · HTTP/2 · HTTP/3 客户端（`bh_http::HttpClient`）
 
+`maxConnectionsPerHost` includes connecting, active and idle TCP connections. When all slots are occupied, a new request returns `Overloaded`. HTTP/3 uses a separate QUIC session. `connectTimeout` limits connection establishment; zero disables the timer.
+
+`maxConnectionsPerHost` 统计正在连接、使用中及空闲的 TCP 连接。槽位用尽时，新请求返回 `Overloaded`。HTTP/3 使用独立的 QUIC 会话。`connectTimeout` 限制建连时间，设为零可关闭计时器。
+
 ```cpp
 #include <bh_http/HttpClient.hpp>
 #include <bh_net/Runtime.hpp>
@@ -460,7 +468,7 @@ bh_net::Task fetchWithHttpClient(trantor::EventLoop* ioLoop) {
     cfg.enableHttp3 = true;                    // Prefer HTTP/3 (QUIC); auto-fallback to H2/H1 on failure
                                                // 优先尝试 HTTP/3（QUIC），不可达时自动降级到 H2/H1
     cfg.verifyTls = true;                      // Verify server TLS certificates | 开启服务端证书校验
-    cfg.maxConnectionsPerHost = 16;            // Per-host HTTP/1.1 pool cap | 单主机 H1 连接池上限
+    cfg.maxConnectionsPerHost = 16;            // Per-host TCP connection cap | 单主机 TCP 连接上限
 
     // Share an existing EventLoop or EventLoopThreadPool (no extra threads needed).
     // 直接复用已有的 EventLoop 或 EventLoopThreadPool，无需额外起线程。

@@ -17,6 +17,7 @@ class FileBufferNode : public BufferNode
   public:
     FileBufferNode(const wchar_t *fileName, long long offset, long long length)
     {
+        if (offset < 0 || length < 0) { isDone_ = true; return; }
 #if UWP
         sendHandle_ = CreateFile2(
             fileName, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
@@ -37,7 +38,8 @@ class FileBufferNode : public BufferNode
             return;
         }
         LARGE_INTEGER fileSize;
-        if (!GetFileSizeEx(sendHandle_, &fileSize))
+        if (!GetFileSizeEx(sendHandle_, &fileSize) || fileSize.QuadPart < 0 ||
+            offset > fileSize.QuadPart)
         {
             LOG_SYSERR << fileName << " stat error";
             CloseHandle(sendHandle_);
@@ -62,7 +64,7 @@ class FileBufferNode : public BufferNode
         }
         else
         {
-            if (length + offset > fileSize.QuadPart)
+            if (length > fileSize.QuadPart - offset)
             {
                 LOG_ERROR << "The file size is " << fileSize.QuadPart
                           << " bytes, but the offset is " << offset

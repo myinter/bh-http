@@ -67,6 +67,7 @@ class TcpConnectionImpl : public TcpConnection,
     void sendFile(const char *fileName,
                   long long offset,
                   long long length) override;
+    void sendFileNode(BufferNodePtr node) override { sendOwnedNode(std::move(node)); }
     void sendFile(const wchar_t *fileName,
                   long long offset,
                   long long length) override;

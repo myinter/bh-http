@@ -13,6 +13,7 @@
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -106,8 +107,9 @@ struct Cookie {
     bool httpOnly = true;
     bool secure = false;
 
-    std::string serialize() const {
-        std::string out;
+    template<class String>
+    void serializeInto(String& out) const {
+        out.clear();
         out.reserve(name.size() + value.size() + 64);
         out.append(name).push_back('=');
         out.append(value);
@@ -120,8 +122,15 @@ struct Cookie {
             out.append("; SameSite=").append(sameSite);
         }
         if (maxAge.has_value()) {
-            out.append("; Max-Age=").append(std::to_string(*maxAge));
+            char number[32];
+            const auto result = std::to_chars(number, number + sizeof(number), *maxAge);
+            out.append("; Max-Age=").append(std::string_view(number, result.ptr - number));
         }
+    }
+
+    std::string serialize() const {
+        std::string out;
+        serializeInto(out);
         return out;
     }
 };
@@ -471,7 +480,8 @@ public:
 
 #ifdef BH_HTTP_ENABLE_JSON
     bh_net::json::Document parseJson() const {
-        return bh_net::json::parse(body(), BlockMemPool::threadLocal());
+        // The returned document may outlive the handler or cross threads.
+        return bh_net::json::parse(body(), BlockMemPool::global());
     }
 #endif
 
@@ -750,13 +760,20 @@ public:
         return defaultCacheControl_ ? std::string_view("no-store") : cacheControl_.view();
     }
 
-    void setCookie(const Cookie& cookie) { setCookie_ = cookie.serialize(); }
+    void setCookie(const Cookie& cookie) {
+        PooledString serialized(BlockMemPool::threadLocal());
+        cookie.serializeInto(serialized);
+        setCookie_.assign(serialized.view());
+    }
     void setRawCookie(std::string_view raw) { setCookie_ = raw; }
     std::string_view setCookieHeader() const noexcept { return setCookie_.view(); }
 
-    std::size_t queuedBytes() const noexcept {
-        std::size_t bytes = body().size() + setCookie_.size() + cacheControl_.size();
-        if (contentType_.view().size() > InlineString64::kCapacity) bytes += contentType_.view().size();
+    bool permitsBody() const noexcept {
+        return status_ != Status::NoContent && status_ != Status::NotModified;
+    }
+    std::size_t queuedBytes(bool includeBody = true) const noexcept {
+        std::size_t bytes = (includeBody && permitsBody() ? body().size() : 0) +
+                            setCookie_.size() + cacheControl_.size() + contentType_.view().size();
         for (const auto& [name, value] : extraHeaders_)
             bytes += name.size() + value.size() + 4;
         return bytes;
@@ -839,6 +856,8 @@ public:
     }
     PooledString takeJsonStorage() { return takeStorage(); }
     void sendFile(std::string_view path, std::size_t size, std::size_t offset = 0) {
+        clearOwners();
+        body_.clear();
         filePath_ = path;
         fileOffset_ = offset;
         fileSize_ = size;
@@ -850,7 +869,9 @@ public:
             return body_.view().substr(kHeaderReserveBytes);
         return sharedBody_ ? sharedBody_->view() : body_.view();
     }
-    PooledString& mutableBody() noexcept {
+    PooledString& mutableBody() {
+        filePath_.clear();
+        fileOffset_ = fileSize_ = 0;
         if (bodyOwner_) {
             body_.assign(bodyOwnerView_);
             bodyOwner_.reset();
@@ -895,6 +916,8 @@ public:
 
 private:
     void clearOwners() noexcept {
+        filePath_.clear();
+        fileOffset_ = fileSize_ = 0;
         headerSpace_ = false;
         bodyOwner_.reset();
         bodyOwnerView_ = {};

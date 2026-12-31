@@ -1102,6 +1102,12 @@ ssize_t TcpConnectionImpl::sendNodeInLoop(const BufferNodePtr &nodePtr,
         nodePtr->getData(data, len);
         if (len == 0)
         {
+            if (nodePtr->isFile())
+            {
+                // A truncated or unreadable file cannot satisfy the announced length.
+                forceClose();
+                return -1;
+            }
             nodePtr->done();
             break;
         }

@@ -99,6 +99,7 @@ public:
 
     // Local in-process dispatch (runs full routing + middleware chain without sockets; ideal for tests).
     Response dispatchLocal(Request& request) const;
+    bool needsAsyncMiddlewareBridge() const;
 
 private:
     struct Node;

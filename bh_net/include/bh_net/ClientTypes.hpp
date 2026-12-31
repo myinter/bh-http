@@ -309,11 +309,14 @@ private:
 // Lightweight thread pool for offloading blocking I/O (SQLite, disk files, PBKDF2)
 // so coroutine EventLoop worker threads yield immediately via co_await.
 class BlockingPool {
+    inline static thread_local const BlockingPool* current_ = nullptr;
     using Job = PooledFunction<void(), 64>;
+    struct QueuedJob { Job job; std::size_t bytes = 0; };
     struct Queue {
         SmartLock lock;
         std::atomic<std::uint64_t> epoch{0};
-        PooledList<Job> jobs{BlockMemPool::global()};
+        PooledList<QueuedJob> jobs{BlockMemPool::global()};
+        std::size_t bytes = 0;
         bool stopping = false;
 
         void run() noexcept {
@@ -328,7 +331,8 @@ class BlockingPool {
                         epoch.wait(observed, std::memory_order_relaxed);
                         continue;
                     }
-                    job = std::move(jobs.front());
+                    bytes -= jobs.front().bytes;
+                    job = std::move(jobs.front().job);
                     jobs.pop_front();
                 }
                 if (job) {
@@ -341,8 +345,10 @@ class BlockingPool {
 public:
     explicit BlockingPool(unsigned threads = 4, bool pinToCpu = false,
                           ThreadAffinitySelector selector = nullptr,
-                          unsigned workerCoresPerIo = 0)
-        : pinned_(pinToCpu) {
+                          unsigned workerCoresPerIo = 0,
+                          std::size_t maxQueuedJobs = 1024,
+                          std::size_t maxQueuedBytes = 16 * 1024 * 1024)
+        : pinned_(pinToCpu), maxQueuedJobs_(maxQueuedJobs), maxQueuedBytes_(maxQueuedBytes) {
         const unsigned count = std::max(1u, threads);
         const auto& topo = availableCpus();
         workers_.reserve(count);
@@ -360,7 +366,7 @@ public:
                 if (!queues_[cluster]) queues_[cluster] = std::make_unique<Queue>();
                 std::promise<void> ready;
                 auto started = ready.get_future();
-                workers_.emplace_back([q = queues_[cluster].get(), target,
+                workers_.emplace_back([this, q = queues_[cluster].get(), target,
                                        signal = std::move(ready)]() mutable {
                     try {
                         if (target >= 0) pinCurrentThread(target);
@@ -369,7 +375,9 @@ public:
                         return;
                     }
                     signal.set_value();
+                    current_ = this;
                     q->run();
+                    current_ = nullptr;
                 });
                 started.get();
             }
@@ -380,12 +388,13 @@ public:
     }
 
     std::size_t threadCount() const noexcept { return workers_.size(); }
+    bool onWorkerThread() const noexcept { return current_ == this; }
     ~BlockingPool() { stop(); }
     BlockingPool(const BlockingPool&) = delete;
     BlockingPool& operator=(const BlockingPool&) = delete;
 
     template <typename Fn>
-    bool enqueue(Fn&& fn) {
+    bool enqueue(Fn&& fn, std::size_t bytes = sizeof(std::decay_t<Fn>)) {
         unsigned cluster = 0;
         if (pinned_) {
             const int cpu = currentCpuId();
@@ -397,8 +406,9 @@ public:
         auto& q = *queues_[cluster];
         {
             SmartLock::Guard guard(q.lock);
-            if (q.stopping) return false;
-            q.jobs.push_back(std::forward<Fn>(fn));
+            if (q.stopping || q.jobs.size() >= maxQueuedJobs_ || bytes > maxQueuedBytes_ - q.bytes) return false;
+            q.jobs.push_back(QueuedJob{Job(std::forward<Fn>(fn)), bytes});
+            q.bytes += bytes;
             q.epoch.fetch_add(1, std::memory_order_relaxed);
         }
         q.epoch.notify_one();
@@ -414,12 +424,17 @@ public:
             guard.unlock();
             q->epoch.notify_all();
         }
+        // A worker may request shutdown, but a different thread must join it.
+        if (onWorkerThread()) return;
+        std::lock_guard<std::mutex> joinGuard(joinMutex_);
         for (auto& worker : workers_)
             if (worker.joinable()) worker.join();
     }
 
 private:
     bool pinned_;
+    std::size_t maxQueuedJobs_, maxQueuedBytes_;
+    std::mutex joinMutex_;
     std::vector<std::unique_ptr<Queue>> queues_;
     std::vector<std::thread> workers_;
 };

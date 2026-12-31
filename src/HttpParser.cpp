@@ -90,6 +90,11 @@ std::string_view urlDecodeInto(std::string_view s, PooledString& out) {
 }
 
 bool hasCtlInLine(std::string_view line) noexcept {
+    if (line.size() >= 128) {
+        return simd::findByte(line.data(), line.size(), '\0') ||
+               simd::findByte(line.data(), line.size(), '\r') ||
+               simd::findByte(line.data(), line.size(), '\n');
+    }
     for (char c : line) {
         if (c == '\0' || c == '\r' || c == '\n') return true;
     }
@@ -148,6 +153,7 @@ Request makeRequest(std::string_view method, std::string_view target) {
 void HttpParser::resetState() noexcept {
     state_ = State::ExpectRequestLine;
     headerBytes_ = 0;
+    lineScan_ = 0;
     contentLength_ = 0;
     chunkRemaining_ = 0;
     bodyConsumed_ = 0;
@@ -158,6 +164,29 @@ void HttpParser::resetState() noexcept {
     connectionClose_ = false;
     connectionKeepAlive_ = false;
     upgradeWebSocket_ = false;
+}
+
+// Called for every header; keep the common complete-line path in parseOne.
+#if defined(_MSC_VER)
+__forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline)) inline
+#else
+inline
+#endif
+const char* HttpParser::findLine(trantor::MsgBuffer& buffer) noexcept {
+    const auto size = buffer.readableBytes();
+    // Complete short lines never need scan state or a state write.
+    if (!lineScan_) {
+        const auto* result = simd::findCRLF(buffer.peek(), size);
+        if (!result && size >= 128) lineScan_ = size - 1;
+        return result;
+    }
+    const auto start = std::min(lineScan_, size);
+    const auto* result = simd::findCRLF(buffer.peek() + start, size - start);
+    // Recheck the final byte when CR and LF arrive in separate reads.
+    lineScan_ = !result && size >= 128 ? size - 1 : 0;
+    return result;
 }
 
 void HttpParser::reset() {
@@ -177,7 +206,7 @@ ParseStatus HttpParser::finish(ParsedRequest& out) {
 ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out) {
     for (;;) {
         if (state_ == State::ExpectRequestLine) {
-            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
+            const char* crlf = findLine(buffer);
             if (!crlf) {
                 return buffer.readableBytes() > maxHeaderBytes_ ? ParseStatus::BadRequest
                                                                 : ParseStatus::NeedMore;
@@ -213,7 +242,7 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
         }
 
         if (state_ == State::ExpectHeaders) {
-            const char* crlf = simd::findCRLF(buffer.peek(), buffer.readableBytes());
+            const char* crlf = findLine(buffer);
             if (!crlf) {
                 return buffer.readableBytes() + headerBytes_ > maxHeaderBytes_
                            ? ParseStatus::BadRequest

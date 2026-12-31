@@ -99,6 +99,8 @@ namespace bh_http
         bool tlsEnableSessionTickets = true; // Stateless server session tickets (static certificate path)
         std::size_t maxPipelineDepth = 32;
         std::size_t maxQueuedResponseBytes = 8 * 1024 * 1024;
+        std::size_t maxBlockingQueuedJobs = 1024;
+        std::size_t maxBlockingQueuedBytes = 16 * 1024 * 1024;
         // Maximum pool allocation per HTTP/2 or HTTP/3 file chunk, rounded down
         // to a power of two and capped by the response and QUIC budgets.
         std::size_t fileChunkBytes = 64 * 1024;
@@ -148,6 +150,7 @@ namespace bh_http
         std::size_t activeConnections{}, pendingHandshakes{}, memoryBytes{};
         std::uint64_t admitted{}, handshakesCompleted{}, handshakeTimeouts{}, randomFailures{};
         std::uint64_t connectionRejects{}, pendingRejects{}, ipRejects{}, memoryRejects{}, streamRejects{};
+        std::size_t protocolPoolBytes{}, protocolPoolPeakBytes{};
     };
 
     // All-in-one high-performance server integrating HTTP/1.1, WebSocket, Raw TCP, Raw UDP,

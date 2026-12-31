@@ -1,6 +1,7 @@
 #pragma once
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <cstddef>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -11,6 +12,12 @@ struct alignas(std::max_align_t) ProtocolBlock {
     BlockMemPool::ByteBlock storage;
     std::size_t size;
 };
+
+inline std::size_t protocolCapacity(const void* ptr) noexcept {
+    if (!ptr) return 0;
+    auto* header = static_cast<const ProtocolBlock*>(ptr) - 1;
+    return header->storage.byte_capacity();
+}
 
 inline void* protocolAllocate(std::size_t size, void*) noexcept {
     if (size > std::numeric_limits<std::size_t>::max() - sizeof(ProtocolBlock)) return nullptr;
@@ -36,10 +43,17 @@ inline void* protocolResize(void* ptr, std::size_t size, void* ctx) noexcept {
     if (!ptr) return protocolAllocate(size, ctx);
     if (!size) { protocolFree(ptr, ctx); return nullptr; }
     auto* old = static_cast<ProtocolBlock*>(ptr) - 1;
-    if (size <= old->size) { old->size = size; return ptr; }
+    const auto capacity = old->storage.byte_capacity() - sizeof(ProtocolBlock);
+    if (size <= capacity && !(capacity >= 65536 && size <= capacity / 4)) {
+        old->size = size;
+        return ptr;
+    }
     auto* next = protocolAllocate(size, ctx);
-    if (!next) return nullptr;
-    std::memcpy(next, ptr, old->size);
+    if (!next) {
+        if (size <= old->size) { old->size = size; return ptr; }
+        return nullptr;
+    }
+    std::memcpy(next, ptr, std::min(old->size, size));
     protocolFree(ptr, ctx);
     return next;
 }

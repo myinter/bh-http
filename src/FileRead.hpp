@@ -19,6 +19,7 @@ namespace bh_http::detail {
 // One sequential worker at a time. The task owns the stream until completion.
 class ResponseFile {
     static inline std::atomic<size_t> active{};
+    std::uint64_t size_ = 0;
 #ifdef _WIN32
     HANDLE file = INVALID_HANDLE_VALUE;
 #else
@@ -53,9 +54,15 @@ public:
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file == INVALID_HANDLE_VALUE) { --active; return false; }
+            LARGE_INTEGER end{};
+            if (!GetFileSizeEx(file, &end) || end.QuadPart < 0) return false;
+            size_ = static_cast<std::uint64_t>(end.QuadPart);
 #else
             do { file = std::fopen(name.c_str(), "rb"); } while (!file && errno == EINTR);
             if (!file) { --active; return false; }
+            struct stat st{};
+            if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+            size_ = static_cast<std::uint64_t>(st.st_size);
 #ifdef __APPLE__
             if (noCache && ::fcntl(fileno(file), F_NOCACHE, 1) < 0) return false;
 #else
@@ -64,18 +71,12 @@ public:
 #endif
         }
 #ifdef _WIN32
-        LARGE_INTEGER end{}, pos{};
-        if (!GetFileSizeEx(file, &end) || end.QuadPart < 0 ||
-            offset > static_cast<uint64_t>(end.QuadPart)) return false;
-        const auto size = end.QuadPart;
+        LARGE_INTEGER pos{};
+        if (offset > size_) return false;
         pos.QuadPart = static_cast<LONGLONG>(offset);
         if (!SetFilePointerEx(file, pos, nullptr, FILE_BEGIN)) return false;
-#else
-        struct stat st{};
-        if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) return false;
-        const auto size = st.st_size;
 #endif
-        if (size < 0 || offset > static_cast<uint64_t>(size) || remaining > size - offset ||
+        if (offset > size_ || remaining > size_ - offset ||
             count > remaining) return false;
         out.resizeForOverwrite(count);
         for (size_t done = 0; done < count;) {

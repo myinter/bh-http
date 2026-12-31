@@ -333,6 +333,8 @@ Response Router::dispatchLocal(Request& request) const {
                    ? Response::text(Status::MethodNotAllowed, "Method Not Allowed")
                    : Response::text(Status::NotFound, "Not Found");
     }
+    if (!matched.handler)
+        return Response::text(Status::ServiceUnavailable, "Async route requires a stream");
 
     struct Chain {
         const RouteRef& matched;
@@ -356,6 +358,20 @@ Response Router::dispatchLocal(Request& request) const {
         }
     } chain{matched, 0};
     return chain(request);
+}
+
+bool Router::needsAsyncMiddlewareBridge() const {
+    const auto visit = [&](const auto& self, const Node* node) -> bool {
+        if (!node) return false;
+        for (const auto& entry : node->handlers)
+            if (entry.asyncHandler && (!globalMiddlewares_.empty() || !entry.middlewares.empty())) return true;
+        for (const auto& [_, child] : node->staticList) if (self(self, child.get())) return true;
+        if (node->staticMap)
+            for (const auto& [_, child] : *node->staticMap) if (self(self, child.get())) return true;
+        return self(self, node->paramChild.get()) || self(self, node->dotChild.get()) ||
+               self(self, node->wildcardChild.get());
+    };
+    return visit(visit, root_.get());
 }
 
 }  // namespace bh_http

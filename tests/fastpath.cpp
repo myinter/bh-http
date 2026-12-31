@@ -90,7 +90,31 @@ int main() {
         e.scheme = "https";
         e.authority = "localhost";
         e.target = "/";
+        e.addHeader("x-long", std::string(300, 'v'));
+        e.addHeader("cookie", "a=1");
+        e.addHeader("cookie", "b=2");
         check(e.normalize(1024, "127.0.0.1", force));
         check(e.request.isUsingHeaderMap() == force && e.request.header("host") == "localhost");
+        check(e.request.header("x-long") == std::string(300, 'v'));
+        check(e.request.header("cookie") == "a=1; b=2");
+        check(e.headers.empty() && e.headers.capacity() == 0);
     }
+    {
+        bh_http::detail::Exchange e;
+        e.addHeader("x-long", std::string(300, 'v'));
+        check(!e.normalize(1024, "", false));
+        check(e.headers.empty() && e.headers.capacity() == 0);
+    }
+    {
+        Cookie cookie;
+        cookie.name = "session";
+        cookie.value = std::string(100, 'x');
+        cookie.maxAge = -42;
+        cookie.secure = true;
+        Response response;
+        response.setCookie(cookie);
+        check(response.setCookieHeader() == cookie.serialize());
+        check(response.setCookieHeader().ends_with("; Max-Age=-42"));
+    }
+    check(bh_http::detail::requestAuthority("example.org", 65535).view() == "example.org:65535");
 }

@@ -29,6 +29,7 @@
 
 namespace trantor
 {
+class BufferNode;
 class TimingWheel;
 
 struct SSLContext;
@@ -79,6 +80,9 @@ class TRANTOR_EXPORT TcpConnection
         send(header);
         send(inlineBody.data(), inlineBody.size());
     }
+
+    // Transfer a file node opened and validated before the response header.
+    virtual void sendFileNode(std::shared_ptr<BufferNode> node) = 0;
 
     /**
      * @brief Send a file to the peer.

@@ -15,6 +15,7 @@
 #include <trantor/utils/Logger.h>
 #include "Socket.h"
 #include <assert.h>
+#include <system_error>
 #include <sys/types.h>
 #ifdef _WIN32
 #include <ws2tcpip.h>
@@ -64,8 +65,17 @@ void Socket::bindAddress(const InetAddress &localaddr)
         return;
     else
     {
+#ifdef _WIN32
+        const int error = WSAGetLastError();
+#else
+        const int error = errno;
+#endif
         LOG_SYSERR << ", Bind address failed at " << localaddr.toIpPort();
-        exit(1);
+#ifdef _WIN32
+        throw std::system_error(error, std::system_category(), "bind " + localaddr.toIpPort());
+#else
+        throw std::system_error(error, std::generic_category(), "bind " + localaddr.toIpPort());
+#endif
     }
 }
 void Socket::listen()
@@ -74,8 +84,17 @@ void Socket::listen()
     int ret = ::listen(sockFd_, SOMAXCONN);
     if (ret < 0)
     {
+#ifdef _WIN32
+        const int error = WSAGetLastError();
+#else
+        const int error = errno;
+#endif
         LOG_SYSERR << "listen failed";
-        exit(1);
+#ifdef _WIN32
+        throw std::system_error(error, std::system_category(), "listen");
+#else
+        throw std::system_error(error, std::generic_category(), "listen");
+#endif
     }
 }
 int Socket::accept(InetAddress *peeraddr)

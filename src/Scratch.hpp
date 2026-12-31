@@ -6,8 +6,21 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <string_view>
 
 namespace bh_http::detail {
+
+// Used only while submitting a request to the codec. The codec copies the
+// authority before returning, so the buffer stays on the calling thread.
+inline PooledString requestAuthority(std::string_view host, std::uint16_t port) {
+    PooledString authority(BlockMemPool::threadLocal());
+    authority.reserve(host.size() + 6);
+    authority.append(host);
+    authority.push_back(':');
+    authority.appendNumber(port);
+    return authority;
+}
 
 inline void trimPooledString(PooledString &value, std::size_t maxCapacity) noexcept {
     // capacity excludes the trailing NUL. acquire() clears retained strings.

@@ -49,7 +49,7 @@ ngtcp2_tstamp now() {
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-std::string keyOf(const ngtcp2_cid& id) {
+std::string_view keyOf(const ngtcp2_cid& id) noexcept {
     return {reinterpret_cast<const char*>(id.data), id.datalen};
 }
 
@@ -324,7 +324,7 @@ struct Session : std::enable_shared_from_this<Session> {
         cb.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* p) {
             auto& s = get(p);
             auto key = keyOf(*cid);
-            if (s.ids.erase(std::string_view(key))) s.server.routes.erase(std::string_view(key));
+            if (s.ids.erase(key)) s.server.routes.erase(key);
             return 0;
         };
         cb.path_validation = [](ngtcp2_conn*, uint32_t, const ngtcp2_path* path,
@@ -637,6 +637,7 @@ void Stream::readFileChunk() {
 }
 
 StreamResult Stream::sendResponse(Response&& value) {
+    if (!value.permitsBody()) value.setBody({});
     const auto maxOffset = static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max());
     if (value.fileSize() &&
         (value.fileOffset() > maxOffset || value.fileSize() > maxOffset - value.fileOffset()))
@@ -646,7 +647,9 @@ StreamResult Stream::sendResponse(Response&& value) {
         loop->queueInLoop([self = shared_from_this()] { self->reset(); });
         return StreamResult::Closed;
     }
-    const size_t bytes = value.fileSize() ? (method == "HEAD" ? 0 : std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), budget->maxFileChunk)))) : value.body().size();
+    const size_t window = value.fileSize() && method != "HEAD"
+        ? std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), budget->maxFileChunk))) : 0;
+    const size_t bytes = value.queuedBytes(method != "HEAD") + window;
     auto left = budget->output.load();
     do {
         if (bytes > left) {
@@ -656,16 +659,12 @@ StreamResult Stream::sendResponse(Response&& value) {
     } while (!budget->output.compare_exchange_weak(left, left - bytes));
     // Reserve before queueing or loading a file. Keep the charge through
     // retransmission and until all worker references have been released.
-    size_t headers = value.contentType().size() + value.cacheControl().size() +
-                     value.setCookieHeader().size();
-    for (const auto& [name, val] : value.extraHeaders())
-        headers += name.size() + val.size() + 32;
-    if (headers > SIZE_MAX - bytes || !budget->resources->reserve(bytes + headers)) {
+    if (!budget->resources->reserve(bytes)) {
         budget->output.fetch_add(bytes);
         loop->queueInLoop([self = shared_from_this()] { self->reset(); });
         return StreamResult::Closed;
     }
-    responseHeaderBytes = headers;
+    responseHeaderBytes = 0;
     reserved = bytes;
     response = std::move(value);
     loop->queueInLoop([self = shared_from_this()] {

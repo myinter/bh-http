@@ -115,7 +115,6 @@ void TcpServer::start()
 {
     loop_->runInLoop([this]() {
         assert(!started_);
-        started_ = true;
         if (idleTimeout_ > 0)
         {
             for (EventLoop *loop : ioLoops_)
@@ -131,6 +130,7 @@ void TcpServer::start()
         }
         LOG_TRACE << "map size=" << timingWheelMap_.size();
         acceptorPtr_->listen();
+        started_ = true;
     });
 }
 std::vector<TcpConnectionPtr> TcpServer::stopAccepting()

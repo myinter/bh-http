@@ -18,6 +18,7 @@
 #include <trantor/net/InetAddress.h>
 #include <trantor/utils/Logger.h>
 #include <string>
+#include <system_error>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -36,12 +37,16 @@ class Socket : NonCopyable
                             IPPROTO_TCP);
 #else
         int sock = static_cast<int>(::socket(family, SOCK_STREAM, IPPROTO_TCP));
-        setNonBlockAndCloseOnExec(sock);
+        if (sock >= 0) setNonBlockAndCloseOnExec(sock);
 #endif
         if (sock < 0)
         {
             LOG_SYSERR << "sockets::createNonblockingOrDie";
-            exit(1);
+#ifdef _WIN32
+            throw std::system_error(WSAGetLastError(), std::system_category(), "socket");
+#else
+            throw std::system_error(errno, std::generic_category(), "socket");
+#endif
         }
         LOG_TRACE << "sock=" << sock;
         return sock;

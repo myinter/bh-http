@@ -66,7 +66,7 @@ def config():
     return QuicConfiguration(is_client=True, alpn_protocols=["h3"], verify_mode=ssl.CERT_NONE)
 
 
-async def check(cert, key, budget, slots=128):
+async def check(cert, key, budget, slots=128, drain=False):
     with socket.socket() as probe:
         probe.bind((HOST, 0))
         port = probe.getsockname()[1]
@@ -150,6 +150,13 @@ async def check(cert, key, budget, slots=128):
             source.write_bytes(data)
             assert await client.get(b"/file") == data
             await wait_for(lambda s: not s["handles"])
+            if drain:
+                # Stop after the first DATA frame while later windows still need BlockingIo.
+                received = await client.get(b"/file", on_first=lambda: proc.stdin.write(b"stop\n"))
+                assert received == data, f"drain received {None if received is None else len(received)} of {len(data)}"
+                await asyncio.wait_for(proc.wait(), 4)
+                assert proc.returncode == 0
+                return
             await stats(b"reject")
             assert await client.get(b"/file") == b"503"
             assert not (await stats())["handles"]
@@ -186,3 +193,4 @@ with tempfile.TemporaryDirectory() as folder:
         asyncio.run(asyncio.wait_for(check(cert, key, budget), 8))
     for slots in (1, 5):
         asyncio.run(asyncio.wait_for(check(cert, key, 1024 * 1024, slots), 8))
+    asyncio.run(asyncio.wait_for(check(cert, key, 1024 * 1024, drain=True), 8))

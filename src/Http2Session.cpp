@@ -126,6 +126,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         if (!s || s->dispatched || self.draining) return 0;
         const bool initial = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
         auto conn = self.connection.lock();
+        if (initial && !conn) s->discardHeaders();
         if (initial && (!conn || !s->normalize(self.maxBody, self.remoteIp, self.forceHeaderMap))) {
             s->dispatched = true;
             s->sendResponse(Response::text(Status::BadRequest, "Bad Request"));
@@ -353,6 +354,7 @@ void Stream::reset() {
 }
 
 StreamResult Stream::sendResponse(Response&& value) {
+    if (!value.permitsBody()) value.setBody({});
     const auto maxOffset = static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max());
     if (value.fileSize() &&
         (value.fileOffset() > maxOffset || value.fileSize() > maxOffset - value.fileOffset()))
@@ -365,7 +367,9 @@ StreamResult Stream::sendResponse(Response&& value) {
         conn->getLoop()->queueInLoop([self = shared_from_this()] { self->reset(); });
         return StreamResult::Closed;
     }
-    size_t bytes = value.fileSize() ? (method == "HEAD" ? 0 : std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), owner->maxFileChunk)))) : value.body().size();
+    const size_t window = value.fileSize() && method != "HEAD"
+        ? std::max(BlockMemPool::global().minBlockSize(), std::bit_ceil(std::min(value.fileSize(), owner->maxFileChunk))) : 0;
+    const size_t bytes = value.queuedBytes(method != "HEAD") + window;
     auto free = owner->available.load();
     do {
         if (bytes > free) {

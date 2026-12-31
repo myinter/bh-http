@@ -30,9 +30,10 @@ public:
                  std::string contentType,
                  std::string authorization,
                  std::string accept,
-                 PooledString body,
+                 Request::SharedBody body,
                  bool verifyTls,
                  std::size_t maxResponseBodyBytes,
+                 std::chrono::milliseconds connectTimeout,
                  std::chrono::milliseconds timeout,
                  std::shared_ptr<bh_net::ClientOpState<Response>> state,
                  std::function<void()> onFallback = nullptr);

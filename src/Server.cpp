@@ -20,6 +20,8 @@
 #include "SimdScan.hpp"
 #include "Scratch.hpp"
 #include <fstream>
+#include <filesystem>
+#include <limits>
 
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
@@ -143,7 +145,7 @@ namespace bh_http
         {
             if (!conn || !conn->connected())
                 return true;
-            if (res.status() == Status::NoContent || !res.filePath().empty() || res.fileSize() != 0)
+            if (res.status() == Status::NoContent || res.status() == Status::NotModified || !res.filePath().empty() || res.fileSize() != 0)
                 return false;
             const auto body = res.body();
             std::array<char, 1024> out; // Only the initialized prefix [0, used) is sent.
@@ -296,7 +298,27 @@ namespace bh_http
             if (!conn || !conn->connected())
                 return;
 
-            const bool noContent = res.status() == Status::NoContent;
+            trantor::BufferNodePtr fileNode;
+            if (!isHead && res.status() != Status::NoContent && res.status() != Status::NotModified &&
+                !res.filePath().empty() && res.fileSize() > 0) {
+                try {
+                    if (res.fileOffset() <= static_cast<unsigned long long>(std::numeric_limits<long long>::max()) &&
+                        res.fileSize() <= static_cast<unsigned long long>(std::numeric_limits<long long>::max())) {
+#ifdef _WIN32
+                        const auto path = std::filesystem::u8path(res.filePath()).wstring();
+#else
+                        const PooledString path(res.filePath(), BlockMemPool::threadLocal());
+#endif
+                        fileNode = trantor::BufferNode::newFileBufferNode(path.c_str(),
+                            static_cast<long long>(res.fileOffset()), static_cast<long long>(res.fileSize()));
+                    }
+                } catch (...) { fileNode.reset(); }
+                if (!fileNode || !fileNode->available()) {
+                    fileNode.reset();
+                    res = Response::text(Status::InternalServerError, "File unavailable");
+                }
+            }
+            const bool noContent = res.status() == Status::NoContent || res.status() == Status::NotModified;
             const bool hasFile = !isHead && !noContent && !res.filePath().empty() && res.fileSize() > 0;
             const std::size_t contentLength =
                 !res.filePath().empty() && res.fileSize() > 0 ? res.fileSize() : res.body().size();
@@ -362,10 +384,7 @@ namespace bh_http
             else if (hasFile)
             {
                 conn->send(headerBuf);
-                PooledString filePathStr(res.filePath(), BlockMemPool::threadLocal());
-                conn->sendFile(filePathStr.c_str(),
-                               static_cast<long long>(res.fileOffset()),
-                               static_cast<long long>(res.fileSize()));
+                conn->sendFileNode(std::move(fileNode));
             }
             else if (res.body().size() <= trantor::BufferNode::kInlineBodyCapacity &&
                      res.body().size() <= headerBuf->writableBytes())
@@ -552,6 +571,8 @@ namespace bh_http
             }
             PooledString remoteIp{BlockMemPool::global()};
             std::atomic<std::size_t> remaining;
+            std::atomic<bool> flushPosted{false};
+            std::size_t inFlightReserved = 0;
             std::uint64_t sequence = 0;
             bool closing = false;
 
@@ -585,13 +606,17 @@ namespace bh_http
 
             void flushReady(const trantor::TcpConnectionPtr &conn)
             {
+                if (!conn->outputPending() && inFlightReserved) {
+                    remaining.fetch_add(inFlightReserved);
+                    inFlightReserved = 0;
+                }
                 // Only one response at a time may occupy the transport write queue.
                 while (!pendingEmpty() && pending.front()->ready.load(std::memory_order_acquire) &&
                        conn->connected() && !conn->outputPending())
                 {
                     auto slot = std::move(pending.front());
                     pending.pop_front();
-                    remaining.fetch_add(slot->reserved);
+                    inFlightReserved = slot->reserved;
                     // 同步/Worker 小响应同样免分配连接级 responseHeader：直接栈缓冲直写。
                     if (!slot->isHead &&
                         tryWriteSimpleHttpResponse(conn, slot->response, slot->keepAlive,
@@ -602,6 +627,10 @@ namespace bh_http
                         {
                             pending.cancel_all();
                             break;
+                        }
+                        if (!conn->outputPending()) {
+                            remaining.fetch_add(inFlightReserved);
+                            inFlightReserved = 0;
                         }
                         continue;
                     }
@@ -614,6 +643,10 @@ namespace bh_http
                     }
                     writeHttpResponse(conn, std::move(slot->response), slot->keepAlive, slot->isHead,
                                       allowedOriginView(), slot->origin.view(), responseHeader);
+                    if (!conn->outputPending()) {
+                        remaining.fetch_add(inFlightReserved);
+                        inFlightReserved = 0;
+                    }
                     if (!slot->keepAlive)
                     {
                         pending.cancel_all();
@@ -633,7 +666,7 @@ namespace bh_http
             // Reserve before posting so worker completions waiting on the loop count too.
             // Files remain on disk until their turn. Never drop a completed write's reply
             // in favour of a retryable error: close on an exhausted response budget.
-            const auto bytes = value.queuedBytes();
+            const auto bytes = value.queuedBytes(!isHead);
             auto available = ctx->remaining.load();
             do
             {
@@ -652,13 +685,13 @@ namespace bh_http
                 ctx->flushReady(conn);
                 return StreamResult::Accepted;
             }
-            // Move the locked connection to the loop. Keep the stream cancellation
-            // check for async handlers that reset before the completion is consumed.
+            // Clear before flushing so a racing producer can post another wakeup.
             auto *loop = conn->getLoop();
-            loop->queueInLoop([self = shared_from_this(), conn = std::move(conn)]
-                              {
-        if (self->cancelled()) return;
-        if (auto ctx = self->context.lock()) ctx->flushReady(conn); });
+            if (!ctx->flushPosted.exchange(true, std::memory_order_acq_rel))
+                loop->queueInLoop([ctx = std::move(ctx), conn = std::move(conn)] {
+                    ctx->flushPosted.store(false, std::memory_order_release);
+                    ctx->flushReady(conn);
+                });
             return StreamResult::Accepted;
         }
 
@@ -785,9 +818,51 @@ namespace bh_http
             }
         }
 
+        // Legacy middleware has a synchronous next() returning a Response. Run
+        // that stack on a separate bounded pool while the async handler keeps
+        // its normal executor. The proxy holds the response for the unwind.
+        class MiddlewareStream final : public detail::CancellableStream,
+                                       public std::enable_shared_from_this<MiddlewareStream>
+        {
+            HttpStreamPtr target_;
+            std::mutex mu_;
+            std::condition_variable cv_;
+            std::optional<Response> response_;
+        public:
+            explicit MiddlewareStream(HttpStreamPtr target) : target_(std::move(target)) {}
+            void attach() {
+                std::weak_ptr<MiddlewareStream> weak = shared_from_this();
+                target_->onCancel([weak] {
+                    if (auto self = weak.lock()) { self->cancel(); self->cv_.notify_all(); }
+                });
+            }
+            HttpProtocol protocol() const noexcept override { return target_->protocol(); }
+            std::uint64_t streamId() const noexcept override { return target_->streamId(); }
+            std::size_t writableBytes() const noexcept override { return 0; }
+            void reset() override { cancel(); cv_.notify_all(); target_->reset(); }
+            StreamResult sendResponse(Response&& response) override {
+                std::lock_guard lock(mu_);
+                if (cancelled() || response_) return StreamResult::Closed;
+                response_.emplace(std::move(response));
+                cv_.notify_one();
+                return StreamResult::Accepted;
+            }
+            Response wait(const std::atomic<bool>& stopping) {
+                std::unique_lock lock(mu_);
+                while (!response_ && !cancelled() && !stopping.load())
+                    cv_.wait_for(lock, std::chrono::milliseconds(10));
+                if (response_) return std::move(*response_);
+                return Response::text(Status::ServiceUnavailable, "Request cancelled");
+            }
+            void forward(Response response) {
+                if (!cancelled() && !target_->cancelled()) target_->sendResponse(std::move(response));
+            }
+        };
+
         // Protocol adapters deliver a normalized Request and their own stream.
         // Scheduling and application routing never depend on TCP or H1 ordering.
         void dispatchRequest(const Router &router, bh_net::CoroutinePool &pool,
+                             bh_net::BlockingPool *middlewarePool, const std::atomic<bool> *middlewareStopping,
                              std::string_view allowedOrigin,
                              Request &&request, HttpStreamPtr stream, const RouteRef *resolved = nullptr)
         {
@@ -812,6 +887,83 @@ namespace bh_http
             }
             if (matched.asyncHandler)
             {
+                if ((matched.globalMiddlewares && !matched.globalMiddlewares->empty()) ||
+                    (matched.routeMiddlewares && !matched.routeMiddlewares->empty()))
+                {
+                    if (!middlewarePool || !middlewareStopping) {
+                        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Middleware unavailable"));
+                        return;
+                    }
+                    auto *loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+                    // The request remains alive until next() returns. The async
+                    // copy owns its body and rebinds path parameter views.
+                    recycler.active = false;
+                    const auto bodyBytes = request.body().size();
+                    const auto targetBytes = request.target().size();
+                    const auto requestBytes =
+                        bodyBytes > SIZE_MAX - sizeof(Request) ||
+                        targetBytes > SIZE_MAX - sizeof(Request) - bodyBytes
+                            ? SIZE_MAX : sizeof(Request) + bodyBytes + targetBytes;
+                    if (!middlewarePool->enqueue([&router, &pool, matched, stream, loop, middlewareStopping,
+                                                  request = std::move(request)]() mutable {
+                        RequestRecycler recycle{request};
+                        auto proxy = make_segmented_shared<MiddlewareStream>(stream);
+                        proxy->attach();
+                        bool invoked = false;
+                        struct Chain {
+                            const Router &router;
+                            bh_net::CoroutinePool &pool;
+                            RouteRef matched;
+                            std::shared_ptr<MiddlewareStream> proxy;
+                            trantor::EventLoop *loop;
+                            const std::atomic<bool> &stopping;
+                            bool &invoked;
+                            std::size_t idx = 0;
+                            Response operator()(Request &r) {
+                                const auto g = matched.globalMiddlewares ? matched.globalMiddlewares->size() : 0;
+                                const auto n = matched.routeMiddlewares ? matched.routeMiddlewares->size() : 0;
+                                if (idx < g + n) {
+                                    const auto &mw = idx < g ? (*matched.globalMiddlewares)[idx]
+                                                             : (*matched.routeMiddlewares)[idx - g];
+                                    ++idx;
+                                    return mw(r, [this](Request &next) { return (*this)(next); });
+                                }
+                                if (invoked || proxy->cancelled() || stopping.load())
+                                    return Response::text(Status::ServiceUnavailable, "Request cancelled");
+                                invoked = true;
+                                Request copy = r;
+                                auto body = r.shareBody();
+                                copy.borrowBody(body.view, std::move(body.owner));
+                                router.matchRef(copy.method(), copy.path(), copy.params());
+                                auto create = [handler = matched.asyncHandler, proxy = proxy,
+                                               copy = std::move(copy)]() mutable {
+                                    auto task = (*handler)(std::move(copy), proxy);
+                                    if (task.valid()) task.onFailure(std::static_pointer_cast<IHttpStream>(proxy), asyncFailed);
+                                    else asyncFailed(static_cast<IHttpStream*>(proxy.get()));
+                                    return task;
+                                };
+                                if (matched.dispatch == Dispatch::Inline && loop) {
+                                    loop->queueInLoop([create = std::move(create), proxy = proxy]() mutable {
+                                        if (proxy->cancelled()) return;
+                                        try {
+                                            auto task = create();
+                                            if (task.valid() && !bh_net::detail::startCoroutineOnCurrentContext(task))
+                                                asyncFailed(static_cast<IHttpStream*>(proxy.get()));
+                                        } catch (...) { asyncFailed(static_cast<IHttpStream*>(proxy.get())); }
+                                    });
+                                } else if (!pool.dispatchLazy(create)) {
+                                    return Response::text(Status::ServiceUnavailable, "Server busy");
+                                }
+                                return proxy->wait(stopping);
+                            }
+                        } chain{router, pool, matched, proxy, loop, *middlewareStopping, invoked};
+                        try { proxy->forward(chain(request)); }
+                        catch (...) { proxy->forward(Response::text(Status::InternalServerError, "Internal server error")); }
+                    }, requestBytes)) {
+                        stream->sendResponse(Response::text(Status::ServiceUnavailable, "Server busy"));
+                    }
+                    return;
+                }
                 recycler.active = false;
                 // Dispatch::Inline async routes stay on the current I/O loop: coroutine timers
                 // and offload/async-client continuations resume on that loop via CoroutineContext.
@@ -1171,6 +1323,8 @@ namespace bh_http
         std::unique_ptr<bh_net::CoroutinePool> tcpPool;
         std::unique_ptr<bh_net::CoroutinePool> udpPool;
         std::unique_ptr<bh_net::BlockingPool> blockingPool;
+        std::unique_ptr<bh_net::BlockingPool> middlewarePool;
+        std::atomic<bool> middlewareStopping{false};
         std::unique_ptr<IoCoroutineLoop> mainCoroutineLoop;
         std::vector<std::unique_ptr<IoCoroutineLoop>> ioCoroutineLoops;
         ThreadAffinitySelector affinity;
@@ -1242,6 +1396,9 @@ namespace bh_http
 
         void stopAllPools() noexcept
         {
+            middlewareStopping.store(true);
+            if (middlewarePool)
+                middlewarePool->stop();
             if (httpPool)
                 httpPool->stop();
             if (wsPool)
@@ -1314,6 +1471,7 @@ namespace bh_http
                     return;
                 }
                 dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
+                                middlewarePool.get(), &middlewareStopping,
                                 owner->config_.allowedOrigin, std::move(req), std::move(stream));
             };
         }
@@ -1501,6 +1659,7 @@ namespace bh_http
                             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                         else
                             dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
+                                middlewarePool.get(), &middlewareStopping,
                                 config.allowedOrigin, std::move(item.request), std::move(stream), &matched);
                         continue;
                     }
@@ -1554,52 +1713,41 @@ namespace bh_http
             std::uint16_t actualPort = spec.port;
             std::vector<trantor::TcpServer *> createdServers;
             std::vector<trantor::EventLoop *> createdLoops;
+            std::vector<std::unique_ptr<trantor::TcpServer>> owned;
 #ifdef SO_REUSEPORT
             const bool usePerIoAcceptor = config.perIoThreadAcceptor && ioLoops.size() > 1;
 #else
             const bool usePerIoAcceptor = false;
 #endif
-            if (usePerIoAcceptor)
-            {
-                httpServers.reserve(httpServers.size() + ioLoops.size());
-                httpServerLoops.reserve(httpServerLoops.size() + ioLoops.size());
-                createdServers.reserve(ioLoops.size());
-                createdLoops.reserve(ioLoops.size());
-                auto firstSrv = configureTcpServer(ioLoops[0], addr,
-                                                   isDefault ? std::string("bh-http-0") : "bh-http-extra-0", false);
-                firstSrv->start();
-                onLoop(ioLoops[0], [&]
-                       { actualPort = firstSrv->address().toPort(); });
-                createdServers.push_back(firstSrv.get());
-                createdLoops.push_back(ioLoops[0]);
-                httpServers.push_back(std::move(firstSrv));
-                httpServerLoops.push_back(ioLoops[0]);
-                const trantor::InetAddress sharedAddr(spec.host, actualPort, isIpv6);
-                for (std::size_t i = 1; i < ioLoops.size(); ++i)
-                {
-                    auto srv = configureTcpServer(ioLoops[i], sharedAddr,
-                                                  (isDefault ? "bh-http-" : "bh-http-extra-") + std::to_string(i), false);
-                    srv->start();
+            const auto count = usePerIoAcceptor ? ioLoops.size() : std::size_t{1};
+            owned.reserve(count);
+            createdServers.reserve(count);
+            createdLoops.reserve(count);
+            try {
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto *loop = usePerIoAcceptor ? ioLoops[i] : mainLoop;
+                    trantor::InetAddress bindAddr(spec.host, actualPort, isIpv6);
+                    auto srv = onLoop(loop, [&] {
+                        auto result = configureTcpServer(loop, bindAddr,
+                            (isDefault ? "bh-http-" : "bh-http-extra-") + std::to_string(i),
+                            !usePerIoAcceptor);
+                        result->start();
+                        return result;
+                    });
+                    actualPort = onLoop(loop, [&] { return srv->address().toPort(); });
                     createdServers.push_back(srv.get());
-                    createdLoops.push_back(ioLoops[i]);
-                    httpServers.push_back(std::move(srv));
-                    httpServerLoops.push_back(ioLoops[i]);
+                    createdLoops.push_back(loop);
+                    owned.push_back(std::move(srv));
                 }
-                for (std::size_t i = 1; i < ioLoops.size(); ++i)
-                    onLoop(ioLoops[i], [] {});
+            } catch (...) {
+                // A partially opened listener must be removed on its owning loop.
+                for (std::size_t i = 0; i < owned.size(); ++i) {
+                    onLoop(createdLoops[i], [&] { owned[i]->stop(); owned[i].reset(); });
+                }
+                throw;
             }
-            else
-            {
-                auto srv = configureTcpServer(mainLoop, addr,
-                                              isDefault ? std::string("bh-http") : "bh-http-extra", true);
-                srv->start();
-                onLoop(mainLoop, [&]
-                       { actualPort = srv->address().toPort(); });
-                createdServers.push_back(srv.get());
-                createdLoops.push_back(mainLoop);
-                httpServers.push_back(std::move(srv));
-                httpServerLoops.push_back(mainLoop);
-            }
+            for (auto &srv : owned) httpServers.push_back(std::move(srv));
+            httpServerLoops.insert(httpServerLoops.end(), createdLoops.begin(), createdLoops.end());
             {
                 auto record = std::make_unique<HttpListenerRecord>();
                 record->port = actualPort;
@@ -2030,7 +2178,12 @@ namespace bh_http
             return target;
         };
         impl_->blockingPool = std::make_unique<bh_net::BlockingPool>(
-            blockingIoThreads, pinned, blockingAffinity);
+            blockingIoThreads, pinned, blockingAffinity, 0,
+            config_.maxBlockingQueuedJobs, config_.maxBlockingQueuedBytes);
+        if (router_.needsAsyncMiddlewareBridge())
+            impl_->middlewarePool = std::make_unique<bh_net::BlockingPool>(
+                blockingIoThreads, pinned, blockingAffinity, 0,
+                config_.maxBlockingQueuedJobs, config_.maxBlockingQueuedBytes);
         if (pinned)
         {
             for (auto id : impl_->activeClusters)
@@ -2093,13 +2246,13 @@ namespace bh_http
             throw std::invalid_argument("HTTP/3 requires TLS, a fixed port and valid QUIC resource limits");
         if (!config_.maxPipelineDepth || !config_.maxQueuedResponseBytes)
             throw std::invalid_argument("HTTP queue limits must be positive");
-        if (impl_->stopped || impl_->started.exchange(true))
-            return;
-
 #ifndef __APPLE__
         if (config_.fileReadNoCache)
             throw std::invalid_argument("fileReadNoCache requires macOS F_NOCACHE");
 #endif
+        if (impl_->stopped || impl_->started.exchange(true))
+            return;
+        try {
         prepareRuntime();
 #ifdef BH_HTTP_ENABLE_H3
         if (config_.enableHttp3)
@@ -2118,6 +2271,13 @@ namespace bh_http
         const auto port = impl_->startHttpListener(defaultListener, true);
         if (!impl_->stopped && port != 0)
             impl_->port.store(port);
+        } catch (...) {
+#ifdef BH_HTTP_ENABLE_H3
+            if (impl_->h3) onLoop(impl_->mainLoop, [this] { impl_->h3.reset(); });
+#endif
+            impl_->started.store(false);
+            throw;
+        }
     }
 
     int Server::run()
@@ -2151,6 +2311,8 @@ namespace bh_http
             (impl_->tcpPool && impl_->tcpPool->onWorkerThread()) ||
             (impl_->udpPool && impl_->udpPool->onWorkerThread()) ||
             (impl_->pool && impl_->pool->onWorkerThread()) ||
+            (impl_->blockingPool && impl_->blockingPool->onWorkerThread()) ||
+            (impl_->middlewarePool && impl_->middlewarePool->onWorkerThread()) ||
             std::this_thread::get_id() == impl_->controller.get_id())
             return;
         impl_->stopFuture.wait();
@@ -2207,8 +2369,8 @@ namespace bh_http
                 if (ctx && ctx->ws) conn->forceClose(); });
             }
             barrier(); // finish dispatch before shutting the worker queues
-            impl_->stopAllPools();
-            barrier(); // publish all worker replies before checking transport buffers
+            // Accepted streams may still need workers and BlockingIo for file windows.
+            barrier();
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(config_.drainTimeoutMs);
             do
@@ -2247,6 +2409,8 @@ namespace bh_http
                 onLoop(impl_->mainLoop, [this]
                        { impl_->h3.reset(); });
 #endif
+            impl_->stopAllPools();
+            barrier();
             impl_->cleanupCoroutineLoops();
             for (auto &srv : impl_->httpServers)
             {
