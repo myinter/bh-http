@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "bh_net/TcpClient.hpp"
 
@@ -8,7 +9,6 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
-#include <mutex>
 #include <limits>
 
 namespace bh_net {
@@ -23,7 +23,7 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> connected{false};
     std::atomic<bool> closed{false};
 
-    std::mutex mu;
+    SmartLock mu;
     std::function<void(PooledString&&)> onMessageCb;
     PooledDeque<std::shared_ptr<ClientOpState<void>>> connectWaiters;
     struct Pending {
@@ -80,7 +80,7 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
                 self->conn = c;
                 PooledDeque<std::shared_ptr<ClientOpState<void>>> waiters;
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     if (self->closed.load(std::memory_order_acquire)) return;
                     self->connected.store(true, std::memory_order_release);
                     waiters.swap(self->connectWaiters);
@@ -108,7 +108,7 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
                 std::shared_ptr<ClientOpState<PooledString>> waiter;
                 std::function<void(PooledString&&)> pushCb;
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     if (!self->requestWaiters.empty()) {
                         auto pending = std::move(self->requestWaiters.front());
                         self->requestWaiters.pop_front();
@@ -136,7 +136,7 @@ struct TcpClient::Impl : std::enable_shared_from_this<Impl> {
         PooledDeque<std::shared_ptr<ClientOpState<void>>> cWaiters;
         PooledDeque<Pending> rWaiters;
         {
-            std::lock_guard<std::mutex> lock(mu);
+            SmartLock::Guard lock(mu);
             cWaiters.swap(connectWaiters);
             rWaiters.swap(requestWaiters);
             for (const auto& w : rWaiters) {
@@ -172,7 +172,7 @@ ClientAwaitable<void> TcpClient::connect() {
                 return;
             }
             {
-                std::lock_guard<std::mutex> lock(self->mu);
+                SmartLock::Guard lock(self->mu);
                 if (!self->closed.load(std::memory_order_acquire))
                     self->connectWaiters.push_back(st);
             }
@@ -188,7 +188,7 @@ ClientAwaitable<void> TcpClient::connect() {
                     auto state = op.lock();
                     if (!owner || !state) return;
                     {
-                        std::lock_guard<std::mutex> lock(owner->mu);
+                        SmartLock::Guard lock(owner->mu);
                         if (!owner->connectWaiters.eraseValue(state)) return;
                     }
                     state->tryComplete(ClientResult<void>::fail(ClientError::Timeout));
@@ -232,7 +232,7 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
             }
             bool accepted = false;
             {
-                std::lock_guard<std::mutex> lock(self->mu);
+                SmartLock::Guard lock(self->mu);
                 if (self->pendingCount < self->config.maxPendingRequests &&
                     bytes <= self->config.maxPendingRequestBytes - self->pendingBytes) {
                     ++self->pendingCount;
@@ -247,7 +247,7 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
             auto submit = [self, payload, timeout, st, bytes]() {
                 bool connected = false;
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     connected = self->connected.load(std::memory_order_acquire) && self->conn &&
                                 !self->closed.load(std::memory_order_acquire);
                     if (connected) {
@@ -292,7 +292,7 @@ ClientAwaitable<PooledString> TcpClient::request(std::shared_ptr<const PooledStr
             try { self->loop->queueInLoop(std::move(submit)); }
             catch (...) {
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     --self->pendingCount;
                     self->pendingBytes -= bytes;
                 }
@@ -325,7 +325,7 @@ bool TcpClient::send(std::shared_ptr<const PooledString> payload) {
 }
 
 void TcpClient::onMessage(std::function<void(PooledString&&)> cb) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    SmartLock::Guard lock(impl_->mu);
     impl_->onMessageCb = std::move(cb);
 }
 
@@ -335,7 +335,7 @@ bool TcpClient::isConnected() const noexcept {
 
 void TcpClient::close() {
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        SmartLock::Guard lock(impl_->mu);
         if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
         impl_->connected.store(false, std::memory_order_release);
     }

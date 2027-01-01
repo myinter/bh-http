@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/inner/TlsDiagnostics.h>
 #include "BodyReuse.hpp"
 #include <cstdlib>
@@ -43,16 +44,17 @@
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/socket.h>
 #endif
+#ifdef __linux__
+#include <linux/filter.h>
+#endif
 
 #include <array>
 #include <atomic>
 #include <charconv>
-#include <condition_variable>
 #include <csignal>
 #include <deque>
 #include <future>
 #include <iostream>
-#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -186,7 +188,7 @@ namespace bh_http
         // Content-Type/Cache-Control/Set-Cookie/额外头/CORS 与内联正文；
         // 无文件、非 204/HEAD 且总长不超过 1024 B 时完全避免创建 Http1Stream
         // 与连接级 responseHeader；预留头部的 JSON 可直接发送至 16 KiB。
-        bool tryWriteSimpleHttpResponse(const trantor::TcpConnectionPtr &conn,
+        bool tryWriteSimpleHttpResponse(trantor::TcpConnection *conn,
                                         Response &res,
                                         bool keepAlive,
                                         std::string_view allowedOrigin,
@@ -194,14 +196,22 @@ namespace bh_http
                                         std::string_view altSvc,
                                         HttpWriteBatch *batch = nullptr)
         {
-            if (!conn || !conn->connected())
+            if (!conn
+#ifdef BH_HTTP_LEGACY_SEND_CHECKS
+                || !conn->connected()
+#endif
+            )
                 return true;
             if (res.status() == Status::NoContent || res.status() == Status::NotModified || !res.filePath().empty() || res.fileSize() != 0)
                 return false;
             const auto body = res.body();
             auto send = [&](const char *data, std::size_t size) {
                 if (batch) batch->send(data, size);
+#ifdef BH_HTTP_LEGACY_SEND_CHECKS
                 else conn->send(data, size);
+#else
+                else conn->sendInLoopChecked(data, size);
+#endif
             };
             auto shutdown = [&] {
                 if (batch) batch->flush();
@@ -225,6 +235,29 @@ namespace bh_http
                 used = static_cast<std::size_t>(r.ptr - out.data());
                 return true;
             };
+            // Common small responses have no optional headers. Keep the
+            // same dynamic body and length; all other cases use the full
+            // serializer below.
+            const auto type = res.contentType();
+            const bool plainText = res.status() == Status::Ok && type == "text/plain; charset=utf-8";
+            const bool json = !plainText && res.status() == Status::Ok &&
+                              type == "application/json; charset=utf-8";
+            if (res.status() == Status::Ok && (plainText || json) &&
+                body.size() <= 512 && res.cacheControl().empty() &&
+                res.setCookieHeader().empty() && res.extraHeaders().empty() &&
+                altSvc.empty() && (allowedOrigin.empty() || requestOrigin != allowedOrigin))
+            {
+                if (!append(plainText ? "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+                                      : "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ") ||
+                    !appendUint(body.size()) ||
+                    !append(keepAlive ? "\r\nConnection: keep-alive\r\n\r\n"
+                                      : "\r\nConnection: close\r\n\r\n") ||
+                    !append(body))
+                    return false;
+                send(out.data(), used);
+                if (!keepAlive) shutdown();
+                return true;
+            }
             if (res.status() == Status::Ok)
                 append("HTTP/1.1 200 OK");
             else if (!append("HTTP/1.1 ") || !appendUint(static_cast<std::uint16_t>(res.status())) ||
@@ -490,7 +523,6 @@ namespace bh_http
 
         struct Http1Stream final : detail::CancellableStream, std::enable_shared_from_this<Http1Stream>
         {
-            std::weak_ptr<trantor::TcpConnection> connection;
             std::weak_ptr<ConnectionContext> context;
             std::uint64_t id = 0;
             std::atomic<bool> submitted{false};
@@ -508,12 +540,7 @@ namespace bh_http
             std::uint64_t streamId() const noexcept override { return id; }
             std::size_t writableBytes() const noexcept override { return 0; } // no chunk producer yet
             StreamResult sendResponse(Response &&value) override;
-            void reset() override
-            {
-                cancel();
-                if (auto conn = connection.lock())
-                    conn->forceClose();
-            }
+            void reset() override;
         };
 
         // Single in-flight stream stays inline; pipelined overflow is allocated
@@ -616,7 +643,14 @@ namespace bh_http
 
         struct ConnectionContext : std::enable_shared_from_this<ConnectionContext>
         {
-            HttpParser parser;
+            // Immutable owning I/O loop pointer (safe to read from any thread holding ctx).
+            trantor::EventLoop *loop = nullptr;
+            // Accessed ONLY on `loop` thread; cleared alongside conn->clearContext() to
+            // break the conn <-> ctx cycle without requiring a second weak_ptr lock on Workers.
+            trantor::TcpConnectionPtr conn;
+            // HTTP state is released on WebSocket upgrade; HTTP/2 and
+            // WebSocket-only connections never retain an HTTP/1 parser.
+            std::shared_ptr<HttpParser> parser;
             // Only touched on the connection's I/O loop. Format once on first use.
             PooledString peerIp{BlockMemPool::global()};
             bool peerIpInitialized = false;
@@ -660,22 +694,22 @@ namespace bh_http
             unsigned borrowDepth = 0;
             bool clearWhenUnborrowed = false;
 
-            ConnectionContext(const ServerConfig &cfg, const PooledString &allowedOriginStr,
+            ConnectionContext(const trantor::TcpConnectionPtr &connection,
+                              const ServerConfig &cfg, const PooledString &allowedOriginStr,
                               const PooledString &altSvcStr)
-                : parser(cfg.maxBodyBytes),
+                : loop(connection->getLoop()),
+                  conn(connection),
                   allowedOrigin(&allowedOriginStr),
                   altSvc(&altSvcStr),
                   remaining(cfg.maxQueuedResponseBytes)
             {
-                parser.setForceHeaderMap(cfg.forceHeaderMap);
             }
 
-            HttpStreamPtr open(const trantor::TcpConnectionPtr &conn, bool keepAlive,
+            HttpStreamPtr open(const trantor::TcpConnectionPtr &connection, bool keepAlive,
                                std::string_view origin = {}, bool isHead = false)
             {
                 auto stream = make_segmented_shared<Http1Stream>();
                 stream->context = weak_from_this();
-                stream->connection = conn;
                 stream->id = ++sequence;
                 stream->keepAlive = keepAlive;
                 stream->isHead = isHead;
@@ -684,7 +718,7 @@ namespace bh_http
                     stream->origin = origin;
                 }
                 pending.push_back(stream);
-                conn->deferPeerClose(true);
+                connection->deferPeerClose(true);
                 closing = !keepAlive;
                 return stream;
             }
@@ -704,7 +738,7 @@ namespace bh_http
                     inFlightReserved = slot->reserved;
                     // 同步/Worker 小响应同样免分配连接级 responseHeader：直接栈缓冲直写。
                     if (!slot->isHead &&
-                        tryWriteSimpleHttpResponse(conn, slot->response, slot->keepAlive,
+                        tryWriteSimpleHttpResponse(conn.get(), slot->response, slot->keepAlive,
                                                    allowedOriginView(), slot->origin.view(),
                                                    altSvcView()))
                     {
@@ -747,26 +781,62 @@ namespace bh_http
         // A synchronous close may run inside a receive or write callback.
         // Defer clearing until the outermost borrower exits, even if the loop
         // is nested or stopping. No task or connection reference is queued.
+        // A synchronous receive does not need a shared_ptr. Acquire one
+        // lazily when a stream, upgrade or continuation must retain it.
+        class InlineConnection
+        {
+          public:
+            InlineConnection(trantor::TcpConnection &c) noexcept : conn_(&c) {}
+            InlineConnection(const trantor::TcpConnectionPtr &c) noexcept
+                : conn_(c.get()), owner_(c) {}
+            trantor::TcpConnection *operator->() const noexcept { return conn_; }
+            trantor::TcpConnection *get() const noexcept { return conn_; }
+            const trantor::TcpConnectionPtr &own() const
+            {
+                if (!owner_) owner_ = conn_->owningHandle();
+                return owner_;
+            }
+          private:
+            trantor::TcpConnection *conn_;
+            mutable trantor::TcpConnectionPtr owner_;
+        };
         struct ContextBorrow
         {
-            const trantor::TcpConnectionPtr &conn;
+            trantor::TcpConnection *conn;
             ConnectionContext *ctx;
-            ContextBorrow(const trantor::TcpConnectionPtr &c, ConnectionContext *p) noexcept
+            ContextBorrow(trantor::TcpConnection *c, ConnectionContext *p) noexcept
                 : conn(c), ctx(p) { if (ctx) ++ctx->borrowDepth; }
+            ContextBorrow(const trantor::TcpConnectionPtr &c, ConnectionContext *p) noexcept
+                : ContextBorrow(c.get(), p) {}
             ~ContextBorrow()
             {
                 if (ctx && --ctx->borrowDepth == 0 && ctx->clearWhenUnborrowed)
+                {
+                    ctx->conn.reset();
                     conn->clearContext();
+                }
             }
             ContextBorrow(const ContextBorrow &) = delete;
             ContextBorrow &operator=(const ContextBorrow &) = delete;
         };
 
+        void Http1Stream::reset()
+        {
+            cancel();
+            if (auto ctx = context.lock())
+            {
+                auto *loop = ctx->loop;
+                loop->runInLoop([ctx = std::move(ctx)] {
+                    if (ctx->conn)
+                        ctx->conn->forceClose();
+                });
+            }
+        }
+
         StreamResult Http1Stream::sendResponse(Response &&value)
         {
             auto ctx = context.lock();
-            auto conn = connection.lock();
-            if (!ctx || !conn || cancelled() || submitted.exchange(true))
+            if (!ctx || cancelled() || submitted.exchange(true))
                 return StreamResult::Closed;
 
             // Reserve before posting so worker completions waiting on the loop count too.
@@ -778,25 +848,29 @@ namespace bh_http
             {
                 if (bytes > available)
                 {
-                    conn->getLoop()->runInLoop([self = shared_from_this()]
-                                               { self->reset(); });
+                    ctx->loop->runInLoop([self = shared_from_this()]
+                                         { self->reset(); });
                     return StreamResult::Closed;
                 }
             } while (!ctx->remaining.compare_exchange_weak(available, available - bytes));
             reserved = bytes;
             response = std::move(value);
             ready.store(true, std::memory_order_release);
-            if (conn->getLoop()->isInLoopThread())
+            auto *loop = ctx->loop;
+            if (loop->isInLoopThread())
             {
-                ctx->flushReady(conn);
+                if (!ctx->conn)
+                    return StreamResult::Closed;
+                ctx->flushReady(ctx->conn);
                 return StreamResult::Accepted;
             }
             // Clear before flushing so a racing producer can post another wakeup.
-            auto *loop = conn->getLoop();
+            // Single shared_ptr capture (16B) fits well within PooledFunc inline storage.
             if (!ctx->flushPosted.exchange(true, std::memory_order_acq_rel))
-                loop->queueInLoop([ctx = std::move(ctx), conn = std::move(conn)] {
+                loop->queueInLoop([ctx = std::move(ctx)] {
                     ctx->flushPosted.store(false, std::memory_order_release);
-                    ctx->flushReady(conn);
+                    if (ctx->conn)
+                        ctx->flushReady(ctx->conn);
                 });
             return StreamResult::Accepted;
         }
@@ -930,8 +1004,8 @@ namespace bh_http
                                        public std::enable_shared_from_this<MiddlewareStream>
         {
             HttpStreamPtr target_;
-            std::mutex mu_;
-            std::condition_variable cv_;
+            SmartLock mu_;
+            SmartCondition cv_;
             std::optional<Response> response_;
         public:
             explicit MiddlewareStream(HttpStreamPtr target) : target_(std::move(target)) {}
@@ -946,14 +1020,14 @@ namespace bh_http
             std::size_t writableBytes() const noexcept override { return 0; }
             void reset() override { cancel(); cv_.notify_all(); target_->reset(); }
             StreamResult sendResponse(Response&& response) override {
-                std::lock_guard lock(mu_);
+                SmartLock::Guard lock(mu_);
                 if (cancelled() || response_) return StreamResult::Closed;
                 response_.emplace(std::move(response));
                 cv_.notify_one();
                 return StreamResult::Accepted;
             }
             Response wait(const std::atomic<bool>& stopping) {
-                std::unique_lock lock(mu_);
+                SmartLock::UniqueLock lock(mu_);
                 while (!response_ && !cancelled() && !stopping.load())
                     cv_.wait_for(lock, std::chrono::milliseconds(10));
                 if (response_) return std::move(*response_);
@@ -1122,8 +1196,8 @@ namespace bh_http
             }
             struct State
             {
-                std::mutex mu;
-                std::condition_variable cv;
+                SmartLock mu;
+                SmartCondition cv;
                 bool done = false;
                 std::exception_ptr error;
                 std::conditional_t<std::is_void_v<R>, char, std::optional<R>> value{};
@@ -1141,13 +1215,13 @@ namespace bh_http
             err = std::current_exception();
         }
         {
-            std::lock_guard<std::mutex> lock(state.mu);
+            SmartLock::Guard lock(state.mu);
             state.error = std::move(err);
             state.done = true;
             // Notify while holding state.mu so the waiter cannot return and destroy `state` early.
             state.cv.notify_one();
         } });
-            std::unique_lock<std::mutex> lock(state.mu);
+            SmartLock::UniqueLock lock(state.mu);
             state.cv.wait(lock, [&state]
                           { return state.done; });
             if (state.error)
@@ -1181,6 +1255,7 @@ namespace bh_http
         };
 
         trantor::EventLoop *loop = nullptr;
+        std::size_t maxPending = 0;
         bh_net::detail::CoroutineContext context{};
         PooledVector<TimerNode> timers{BlockMemPool::global()};
         bh_net::Task::Handle activeHead{};
@@ -1206,7 +1281,8 @@ namespace bh_http
             }
         }
 
-        explicit IoCoroutineLoop(trantor::EventLoop *target) : loop(target)
+        explicit IoCoroutineLoop(trantor::EventLoop *target, std::size_t maxPendingCoroutines = 0)
+            : loop(target), maxPending(maxPendingCoroutines)
         {
             timerBase = std::chrono::steady_clock::now();
             context.owner = this;
@@ -1258,9 +1334,9 @@ namespace bh_http
             activeCount.fetch_sub(1, std::memory_order_relaxed);
         }
 
-        static void startThunk(void *owner, bh_net::Task::Handle h) noexcept
+        static bool startThunk(void *owner, bh_net::Task::Handle h) noexcept
         {
-            static_cast<IoCoroutineLoop *>(owner)->startHandle(h);
+            return static_cast<IoCoroutineLoop *>(owner)->startHandle(h);
         }
         static void resumeThunk(void *owner, bh_net::Task::Handle h) noexcept
         {
@@ -1272,13 +1348,18 @@ namespace bh_http
             static_cast<IoCoroutineLoop *>(owner)->addTimer(h, deadline);
         }
 
-        void startHandle(bh_net::Task::Handle h) noexcept
+        bool startHandle(bh_net::Task::Handle h) noexcept
         {
             if (stopping.load(std::memory_order_acquire) || !h)
-                return;
+                return false;
             if (!isActive(h))
+            {
+                if (maxPending > 0 && activeCount.load(std::memory_order_relaxed) >= maxPending)
+                    return false;
                 linkActive(h);
+            }
             resumeWithContext(h);
+            return true;
         }
 
         // May be called from any thread (e.g. BlockingPool completing offload());
@@ -1434,28 +1515,211 @@ namespace bh_http
         PooledVector<SegmentedUniquePtr<IoCoroutineLoop>> ioCoroutineLoops{BlockMemPool::global()};
         ThreadAffinitySelector affinity;
         PooledVector<unsigned> activeClusters{BlockMemPool::global()};
+        PooledVector<int> ioCpus{BlockMemPool::global()};
         bool runtimeReady = false;
 
-        unsigned bindIo(trantor::EventLoop *loop, ThreadRole role, unsigned index,
-                        unsigned count, bool pinned)
+        struct BoundIoResult
         {
-            return onLoop(loop, [&]
-                          {
+            unsigned cluster = 0;
+            int cpu = -1;
+        };
+
+        BoundIoResult bindCurrentIoThread(ThreadRole role, unsigned index,
+                                          unsigned count, bool pinned)
+        {
             if (!bh_net::setCurrentThreadNice(owner->config_.ioNice))
                 throw std::runtime_error("Failed to apply I/O thread nice value");
-            if (!affinity) return 0u;
+            if (!affinity) return {0u, -1};
             const auto& cpus = bh_net::availableCpus();
             const auto name = std::string(bh_net::threadRoleName(role)) + "#" + std::to_string(index);
             const int cpu = affinity({role, index, count, static_cast<unsigned>(cpus.size()),
                                       bh_net::currentCpuId(), name}, cpus);
-            if (!pinned && cpu < 0) return 0u;
+            if (!pinned && cpu < 0) return {0u, -1};
             if (!pinned) throw std::invalid_argument("Cannot mix pinned and unpinned I/O");
             auto cluster = bh_net::allowedCpu(cpu).clusterId;
             if (std::find(activeClusters.begin(), activeClusters.end(), cluster) == activeClusters.end())
                 throw std::invalid_argument("I/O thread without a local worker pool");
             bh_net::pinCurrentThread(cpu);
-            return cluster; });
+            return {cluster, cpu};
         }
+
+        unsigned bindIo(trantor::EventLoop *loop, ThreadRole role, unsigned index,
+                        unsigned count, bool pinned)
+        {
+            return onLoop(loop, [&]
+                          { return bindCurrentIoThread(role, index, count, pinned).cluster; });
+        }
+
+#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
+        // Build a compact cBPF program mapping incoming SoftIRQ CPU (SKF_AD_CPU)
+        // to the best local SO_REUSEPORT listener index:
+        //   1) exact logical CPU match
+        //   2) same physical core (SMT sibling) match
+        //   3) same L3 cluster / CCX match (spread evenly across local listeners)
+        //   4) fallback: cpu % listenerCount
+        void attachReusePortCpuCbpf(int fd, std::size_t listenerCount) const noexcept
+        {
+            if (listenerCount <= 1)
+                return;
+            std::vector<sock_filter> prog;
+            auto emitSimpleMod = [&] {
+                prog.clear();
+                prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                                        static_cast<std::uint32_t>(SKF_AD_OFF + SKF_AD_CPU)));
+                prog.push_back(BPF_STMT(BPF_ALU | BPF_MOD | BPF_K,
+                                        static_cast<std::uint32_t>(listenerCount)));
+                prog.push_back(BPF_STMT(BPF_RET | BPF_A, 0));
+            };
+
+            bool allPinned = ioCpus.size() == listenerCount;
+            if (allPinned)
+            {
+                for (int c : ioCpus)
+                    if (c < 0) { allPinned = false; break; }
+            }
+            if (!allPinned)
+            {
+                emitSimpleMod();
+            }
+            else
+            {
+                const auto &topo = bh_net::availableCpus();
+                unsigned maxCpu = 0;
+                for (const auto &c : topo)
+                    if (c.index > maxCpu) maxCpu = c.index;
+                for (int c : ioCpus)
+                    if (static_cast<unsigned>(c) > maxCpu) maxCpu = static_cast<unsigned>(c);
+                const std::size_t tableSize = static_cast<std::size_t>(maxCpu) + 1;
+
+                std::vector<std::uint32_t> table(tableSize);
+                for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
+                {
+                    std::uint32_t chosen = static_cast<std::uint32_t>(cpu % listenerCount);
+                    // 1. Exact logical CPU match
+                    bool matched = false;
+                    for (std::size_t i = 0; i < listenerCount; ++i)
+                    {
+                        if (ioCpus[i] == static_cast<int>(cpu))
+                        {
+                            chosen = static_cast<std::uint32_t>(i);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched)
+                    {
+                        const bh_net::CPUCoreInfo *info = nullptr;
+                        for (const auto &c : topo)
+                        {
+                            if (c.index == cpu) { info = &c; break; }
+                        }
+                        if (info)
+                        {
+                            // 2. Same physical core (SMT sibling)
+                            for (std::size_t i = 0; i < listenerCount; ++i)
+                            {
+                                const auto &ic = bh_net::allowedCpu(ioCpus[i]);
+                                if (ic.clusterId == info->clusterId &&
+                                    ic.physicalCoreId == info->physicalCoreId)
+                                {
+                                    chosen = static_cast<std::uint32_t>(i);
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            // 3. Same L3 cluster / CCX
+                            if (!matched)
+                            {
+                                std::vector<std::uint32_t> clusterListeners;
+                                for (std::size_t i = 0; i < listenerCount; ++i)
+                                {
+                                    const auto &ic = bh_net::allowedCpu(ioCpus[i]);
+                                    if (ic.clusterId == info->clusterId)
+                                        clusterListeners.push_back(static_cast<std::uint32_t>(i));
+                                }
+                                if (!clusterListeners.empty())
+                                {
+                                    chosen = clusterListeners[cpu % clusterListeners.size()];
+                                }
+                            }
+                        }
+                    }
+                    table[cpu] = chosen;
+                }
+
+                // Check if table is equivalent to simple (cpu % listenerCount)
+                bool isSimpleMod = true;
+                for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
+                {
+                    if (table[cpu] != static_cast<std::uint32_t>(cpu % listenerCount))
+                    {
+                        isSimpleMod = false;
+                        break;
+                    }
+                }
+                if (isSimpleMod)
+                {
+                    emitSimpleMod();
+                }
+                else
+                {
+                    struct Run { std::uint32_t lo; std::uint32_t idx; };
+                    std::vector<Run> runs;
+                    runs.reserve(tableSize);
+                    for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
+                    {
+                        if (runs.empty() || runs.back().idx != table[cpu])
+                            runs.push_back({static_cast<std::uint32_t>(cpu), table[cpu]});
+                    }
+                    if (runs.size() == 1)
+                    {
+                        prog.push_back(BPF_STMT(BPF_RET | BPF_K, runs[0].idx));
+                    }
+                    else
+                    {
+                        const std::size_t treeSize = runs.size() * 2 - 1;
+                        if (treeSize > 255)
+                        {
+                            emitSimpleMod();
+                        }
+                        else
+                        {
+                            prog.reserve(treeSize + 4);
+                            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                                                    static_cast<std::uint32_t>(SKF_AD_OFF + SKF_AD_CPU)));
+                            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
+                                                    static_cast<std::uint32_t>(tableSize),
+                                                    static_cast<std::uint8_t>(treeSize), 0));
+                            auto emitTree = [&](const auto &self, std::size_t l, std::size_t r) -> void {
+                                if (r - l == 1)
+                                {
+                                    prog.push_back(BPF_STMT(BPF_RET | BPF_K, runs[l].idx));
+                                    return;
+                                }
+                                const std::size_t mid = l + (r - l) / 2;
+                                const std::size_t leftSize = (mid - l) * 2 - 1;
+                                prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
+                                                        runs[mid].lo,
+                                                        static_cast<std::uint8_t>(leftSize), 0));
+                                self(self, l, mid);
+                                self(self, mid, r);
+                            };
+                            emitTree(emitTree, 0, runs.size());
+                            prog.push_back(BPF_STMT(BPF_ALU | BPF_MOD | BPF_K,
+                                                    static_cast<std::uint32_t>(listenerCount)));
+                            prog.push_back(BPF_STMT(BPF_RET | BPF_A, 0));
+                        }
+                    }
+                }
+            }
+
+            sock_fprog fprog{};
+            fprog.len = static_cast<unsigned short>(prog.size());
+            fprog.filter = prog.data();
+            // Best-effort: restricted containers or older kernels may reject cBPF.
+            (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &fprog, sizeof(fprog));
+        }
+#endif
         PooledVector<SegmentedUniquePtr<trantor::TcpServer>> httpServers{BlockMemPool::global()};
         PooledVector<trantor::EventLoop *> httpServerLoops{BlockMemPool::global()};
 
@@ -1563,7 +1827,7 @@ namespace bh_http
         std::atomic<std::size_t> timerCursor{0};
         PooledString allowedOriginHeader{BlockMemPool::global()};
         PooledString altSvcHeader{BlockMemPool::global()};
-        std::mutex listenerMutex;
+        SmartLock listenerMutex;
         PooledVector<SegmentedUniquePtr<HttpListenerRecord>> listeners{BlockMemPool::global()};
 
         std::function<void(Request &&, HttpStreamPtr)> makeDispatch()
@@ -1610,7 +1874,7 @@ namespace bh_http
                         !conn->setWriteBackpressure(config.tcpWriteBackpressure))
                         return conn->forceClose();
                     auto ctx = make_segmented_shared<ConnectionContext>(
-                        config, allowedOriginHeader, altSvcHeader);
+                        conn, config, allowedOriginHeader, altSvcHeader);
                     conn->setContext(ctx);
 #ifdef BH_HTTP_ENABLE_H2
                     if (conn->applicationProtocol() == "h2")
@@ -1640,7 +1904,10 @@ namespace bh_http
                         if (ctx->borrowDepth)
                             ctx->clearWhenUnborrowed = true;
                         else
+                        {
+                            ctx->conn.reset();
                             conn->clearContext();
+                        }
                     }
                 }
             };
@@ -1657,11 +1924,11 @@ namespace bh_http
                 }
             };
             auto processReceived = [this, &config](const auto &self,
-                                      const trantor::TcpConnectionPtr &conn,
+                                      const InlineConnection &conn,
                                       trantor::MsgBuffer *buf,
                                       ConnectionContext *ctx) -> void
             {
-                ContextBorrow borrow{conn, ctx};
+                ContextBorrow borrow{conn.get(), ctx};
                 if (ctx && ctx->deferredInput && buf != &*ctx->deferredInput)
                 {
                     if (!ctx->httpResumePending && !ctx->deferredInput->readableBytes())
@@ -1702,13 +1969,17 @@ namespace bh_http
                         conn->forceClose();
                     return;
                 }
-                HttpWriteBatch batch(conn.get(), config.batchHttpPipelineWrites);
-                auto *httpBatch = config.batchHttpPipelineWrites ? &batch : nullptr;
+                // A single request never installs a batch in thread-local
+                // state. A nested receive must first flush its parent's bytes.
+                if (HttpWriteBatch::active) HttpWriteBatch::active->flush();
+                std::optional<HttpWriteBatch> batch;
+                auto flushBatch = [&] { if (batch) batch->flush(); };
+                HttpWriteBatch *httpBatch = nullptr;
                 auto fail = [&](Status code)
                 {
-                    batch.flush();
+                    flushBatch();
                     buf->retrieveAll();
-                    ctx->open(conn, false)->sendResponse(Response::text(code, reasonPhrase(code)));
+                    ctx->open(conn.own(), false)->sendResponse(Response::text(code, reasonPhrase(code)));
                 };
                 constexpr size_t maxRequestsPerTurn = 32;
                 constexpr auto requestBudget = std::chrono::microseconds(1000);
@@ -1733,7 +2004,7 @@ namespace bh_http
                         // Stop accepting more plaintext while the existing
                         // pipeline is waiting for its next parsing slice.
                         conn->setReadPaused(true);
-                        conn->getLoop()->queueInLoop([self, conn, ctx = ctx->shared_from_this()] {
+                        conn->getLoop()->queueInLoop([self, conn = conn.own(), ctx = ctx->shared_from_this()] {
                             ctx->httpResumePending = false;
                             if (conn->connected() && !ctx->closing && ctx->deferredInput)
                             {
@@ -1753,7 +2024,12 @@ namespace bh_http
                         return;
                     }
                     OwnedParsedRequest item;
-                    const auto status = ctx->parser.parseOneOwned(*buf, item);
+                    if (!ctx->parser)
+                    {
+                        ctx->parser = make_segmented_shared<HttpParser>(config.maxBodyBytes);
+                        ctx->parser->setForceHeaderMap(config.forceHeaderMap);
+                    }
+                    const auto status = ctx->parser->parseOneOwned(*buf, item);
                     if (status == ParseStatus::BadRequest)
                         return fail(Status::BadRequest);
                     if (status == ParseStatus::PayloadTooLarge)
@@ -1761,6 +2037,13 @@ namespace bh_http
                     if (status != ParseStatus::Complete)
                         return;
                     ++requests;
+                    if (requests == 2 && config.batchHttpPipelineWrites)
+                    {
+                        batch.emplace(conn.get(), true);
+                        // The first response has already been sent.
+                        batch->wrote = true;
+                        httpBatch = &*batch;
+                    }
                     // Time the first handler too when more input is buffered.
                     // A single request with no trailing bytes needs no clock read.
                     if (requests == 1 && buf->readableBytes())
@@ -1776,7 +2059,7 @@ namespace bh_http
 
                     if (item.isWebSocketUpgrade && request.method() == Method::Get)
                     {
-                        batch.flush();
+                        flushBatch();
                         const auto wsIt = wsRoutes.find(request.path());
                         if (wsIt != wsRoutes.end())
                         {
@@ -1787,14 +2070,17 @@ namespace bh_http
                             conn->send(handshake.data(), handshake.size());
                             auto wsConn = make_segmented_shared<WebSocketConnection>(
                                 nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
-                                conn, wsIt->second, config.maxWsMessageBytes,
+                                conn.own(), wsIt->second, config.maxWsMessageBytes,
                                 config.maxQueuedResponseBytes);
                             ctx->ws = wsConn;
                             if (config.batchWebSocketTlsReads && conn->isSSLConnection())
                             {
-                                conn->setTlsReadScope([socket = conn.get()](const std::function<void()> &read) {
-                                    WebSocketConnection::withWriteBatch(socket, read);
-                                });
+                                conn->setTlsReadScope([](void *context,
+                                                         trantor::TcpConnection::TlsReadFn read,
+                                                         void *readContext) {
+                                    WebSocketConnection::withWriteBatchRaw(
+                                        static_cast<trantor::TcpConnection *>(context), read, readContext);
+                                }, conn.get());
                             }
                             if (wsIt->second.onOpen)
                             {
@@ -1829,7 +2115,7 @@ namespace bh_http
                             // No queued stream here. Oversized replies still go through
                             // Http1Stream's normal budget rejection before any bytes are sent.
                             if (res.queuedBytes() <= config.maxQueuedResponseBytes &&
-                                tryWriteSimpleHttpResponse(conn, res, item.keepAlive,
+                                tryWriteSimpleHttpResponse(conn.get(), res, item.keepAlive,
                                                            ctx->allowedOriginView(), origin,
                                                            ctx->altSvcView(), httpBatch))
                             {
@@ -1840,14 +2126,18 @@ namespace bh_http
                                 }
                                 continue;
                             }
-                            batch.flush();
-                            auto stream = ctx->open(conn, item.keepAlive, origin, false);
+                            // The handler may have closed the connection.
+                            // The simple send checks on the loop; the stream
+                            // path must check before acquiring ownership.
+                            if (!conn->connected()) return;
+                            flushBatch();
+                            auto stream = ctx->open(conn.own(), item.keepAlive, origin, false);
                             stream->sendResponse(std::move(res));
                             continue;
                         }
                         // Reuse the lookup and captured path parameters on the slow path too.
-                        batch.flush();
-                        auto stream = ctx->open(conn, item.keepAlive, origin, false);
+                        flushBatch();
+                        auto stream = ctx->open(conn.own(), item.keepAlive, origin, false);
                         if (stopped)
                             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                         else
@@ -1856,8 +2146,8 @@ namespace bh_http
                                 config.allowedOrigin, std::move(item.request), std::move(stream), &matched);
                         continue;
                     }
-                    batch.flush();
-                    auto stream = ctx->open(conn, item.keepAlive, origin, isHead);
+                    flushBatch();
+                    auto stream = ctx->open(conn.own(), item.keepAlive, origin, isHead);
                     if (stopped)
                         stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                     else
@@ -1865,10 +2155,6 @@ namespace bh_http
                             middlewarePool.get(), &middlewareStopping, config.allowedOrigin,
                             std::move(item.request), std::move(stream));
                 }
-            };
-            auto onRecvMessage = [processReceived](const trantor::TcpConnectionPtr &conn,
-                                                   trantor::MsgBuffer *buf) {
-                processReceived(processReceived, conn, buf, conn->getContextRaw<ConnectionContext>());
             };
             auto configureTcpServer = [&](trantor::EventLoop *acceptLoop,
                                           const trantor::InetAddress &bindAddr,
@@ -1895,18 +2181,26 @@ namespace bh_http
                         .setAlpnProtocols(spec.enableHttp2 ? std::vector<std::string>{"h2", "http/1.1"}
                                                            : std::vector<std::string>{"http/1.1"});
                     srv->enableSSL(std::move(policy));
-                    // Keep the plain HTTP/WS callback free of TLS bookkeeping.
-                    srv->setRecvMessageCallback([onRecvMessage](const trantor::TcpConnectionPtr &conn,
-                                                                trantor::MsgBuffer *buf) {
-                        if (buf->readableBytes() < detail::BodyReuse::minBodyBytes)
-                            return onRecvMessage(conn, buf);
-                        detail::BodyReuse reuse(*buf);
-                        onRecvMessage(conn, buf);
-                    });
+                    // TLS 同样走 borrowed 回调，避免每条明文消息的 shared_ptr<TcpConnection> 复制。
+                    srv->setBorrowedReceiveCallback(
+                        [processReceived](trantor::TcpConnection &conn, trantor::MsgBuffer *buf) {
+                            const InlineConnection borrowed(conn);
+                            auto *ctx = conn.getContextRaw<ConnectionContext>();
+                            if (buf->readableBytes() < detail::BodyReuse::minBodyBytes)
+                                return processReceived(processReceived, borrowed, buf, ctx);
+                            detail::BodyReuse reuse(*buf);
+                            processReceived(processReceived, borrowed, buf, ctx);
+                        });
                 }
                 else
                 {
-                    srv->setRecvMessageCallback(onRecvMessage);
+                    // The receiver is stored for the lifetime of this server.
+                    srv->setBorrowedReceiveCallback(
+                        [processReceived](trantor::TcpConnection &conn, trantor::MsgBuffer *buf) {
+                            const InlineConnection borrowed(conn);
+                            processReceived(processReceived, borrowed, buf,
+                                            conn.getContextRaw<ConnectionContext>());
+                        });
                 }
                 srv->setConnectionCallback(onConnection);
                 srv->setWriteCompleteCallback(onWriteComplete);
@@ -1934,6 +2228,14 @@ namespace bh_http
                         auto result = configureTcpServer(loop, bindAddr,
                             (isDefault ? "bh-http-" : "bh-http-extra-") + std::to_string(i),
                             !usePerIoAcceptor);
+#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
+                        if (usePerIoAcceptor && config.reusePortCpuAffinity && i + 1 == count)
+                        {
+                            result->setBeforeListenSockOptCallback([this, count](int fd) {
+                                attachReusePortCpuCbpf(fd, count);
+                            });
+                        }
+#endif
                         result->start();
                         return result;
                     });
@@ -1957,7 +2259,7 @@ namespace bh_http
                 record->isDefault = isDefault;
                 record->servers = std::move(createdServers);
                 record->loops = std::move(createdLoops);
-                std::lock_guard<std::mutex> lock(listenerMutex);
+                SmartLock::Guard lock(listenerMutex);
                 listeners.push_back(std::move(record));
             }
             if (isDefault && !stopped)
@@ -2239,7 +2541,7 @@ namespace bh_http
         PooledVector<std::pair<trantor::TcpServer *, trantor::EventLoop *>> targets{BlockMemPool::threadLocal()};
         bool wasDefault = false;
         {
-            std::lock_guard<std::mutex> lock(impl_->listenerMutex);
+            SmartLock::Guard lock(impl_->listenerMutex);
             for (auto &record : impl_->listeners)
             {
                 if (record->port != port || !record->active.exchange(false))
@@ -2283,7 +2585,8 @@ namespace bh_http
         bh_net::CoroutinePool::configureHugePages(config_.hugePages);
         if (!impl_->mainCoroutineLoop)
         {
-            impl_->mainCoroutineLoop = make_segmented_unique<IoCoroutineLoop>(impl_->mainLoop);
+            impl_->mainCoroutineLoop = make_segmented_unique<IoCoroutineLoop>(
+                impl_->mainLoop, config_.maxInlineCoroutinesPerIoLoop);
             onLoop(impl_->mainLoop, [c = impl_->mainCoroutineLoop.get()]
                    { bh_net::detail::currentCoroutineContext = &c->context; });
         }
@@ -2393,19 +2696,40 @@ namespace bh_http
                     throw std::invalid_argument("Missing local BlockingIo thread");
         }
         impl_->bindIo(impl_->mainLoop, ThreadRole::MainAccept, 0, 1, pinned);
-        impl_->ioLoopPool = make_segmented_shared<trantor::EventLoopThreadPool>(ioThreads, "bh-io");
+        // 在 EventLoop 构造之前完成绑核与内存池线程注册，避免 NUMA 跨节点初始分配。
+        PooledVector<unsigned> ioClusters{BlockMemPool::threadLocal()};
+        ioClusters.resize(ioThreads, 0u);
+        impl_->ioCpus.clear();
+        impl_->ioCpus.resize(ioThreads, -1);
+        impl_->ioLoopPool = make_segmented_shared<trantor::EventLoopThreadPool>(
+            ioThreads, "bh-io",
+            [this, ioThreads, pinned, &ioClusters](size_t index) {
+                const auto bound = impl_->bindCurrentIoThread(
+                    ThreadRole::HttpIo, static_cast<unsigned>(index), ioThreads, pinned);
+                ioClusters[index] = bound.cluster;
+                impl_->ioCpus[index] = bound.cpu;
+            });
         impl_->ioLoopPool->start();
         auto loops = impl_->ioLoopPool->getLoops();
         impl_->ioCoroutineLoops.clear();
         impl_->ioCoroutineLoops.reserve(loops.size());
         for (auto *loop : loops)
         {
-            auto state = make_segmented_unique<IoCoroutineLoop>(loop);
+            auto state = make_segmented_unique<IoCoroutineLoop>(
+                loop, config_.maxInlineCoroutinesPerIoLoop);
             auto *ptr = state.get();
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+            onLoop(loop, [ptr, adaptive = config_.adaptiveIoBudgets,
+                          ready = config_.adaptiveReadyBatch, loop]
+#else
             onLoop(loop, [ptr, adaptive = config_.adaptiveIoBudgets, loop]
+#endif
                    {
                        bh_net::detail::currentCoroutineContext = &ptr->context;
                        if (adaptive) loop->setAdaptiveIoBudgets(true);
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+                       if (ready) loop->setAdaptiveReadyBatch(true);
+#endif
                    });
             impl_->ioCoroutineLoops.push_back(std::move(state));
         }
@@ -2413,7 +2737,7 @@ namespace bh_http
         for (auto id : impl_->activeClusters) missing.push_back(id);
         for (unsigned i = 0; i < loops.size(); ++i)
         {
-            const auto cluster = impl_->bindIo(loops[i], ThreadRole::HttpIo, i, ioThreads, pinned);
+            const auto cluster = ioClusters[i];
             for (auto it = std::find(missing.begin(), missing.end(), cluster); it != missing.end();
                  it = std::find(missing.begin(), missing.end(), cluster))
                 missing.erase(it);

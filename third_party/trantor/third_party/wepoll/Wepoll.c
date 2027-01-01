@@ -541,10 +541,21 @@ WEPOLL_INTERNAL void tree_del(tree_t* tree, tree_node_t* node);
 WEPOLL_INTERNAL tree_node_t* tree_find(const tree_t* tree, uintptr_t key);
 WEPOLL_INTERNAL tree_node_t* tree_root(const tree_t* tree);
 
+/* The C transport uses the project's SmartLock implementations. */
+extern void* bh_http_recursive_lock_create(void);
+extern void bh_http_recursive_lock_destroy(void*);
+extern void bh_http_recursive_lock_enter(void*);
+extern void bh_http_recursive_lock_leave(void*);
+extern void* bh_http_rw_lock_create(void);
+extern void bh_http_rw_lock_write_enter(void*);
+extern void bh_http_rw_lock_write_leave(void*);
+extern void bh_http_rw_lock_read_enter(void*);
+extern void bh_http_rw_lock_read_leave(void*);
+
 typedef struct ts_tree
 {
     tree_t tree;
-    SRWLOCK lock;
+    void* lock;
 } ts_tree_t;
 
 typedef struct ts_tree_node
@@ -553,7 +564,7 @@ typedef struct ts_tree_node
     reflock_t reflock;
 } ts_tree_node_t;
 
-WEPOLL_INTERNAL void ts_tree_init(ts_tree_t* rtl);
+WEPOLL_INTERNAL int ts_tree_init(ts_tree_t* rtl);
 WEPOLL_INTERNAL void ts_tree_node_init(ts_tree_node_t* node);
 
 WEPOLL_INTERNAL int ts_tree_add(ts_tree_t* ts_tree,
@@ -572,8 +583,7 @@ static ts_tree_t epoll__handle_tree;
 
 int epoll_global_init(void)
 {
-    ts_tree_init(&epoll__handle_tree);
-    return 0;
+    return ts_tree_init(&epoll__handle_tree);
 }
 
 static HANDLE epoll__create(void)
@@ -1108,7 +1118,7 @@ typedef struct port_state
     queue_t sock_deleted_queue;
     queue_t poll_group_queue;
     ts_tree_node_t handle_tree_node;
-    CRITICAL_SECTION lock;
+    void* lock;
     size_t active_poll_count;
 } port_state_t;
 
@@ -1158,7 +1168,13 @@ port_state_t* port_new(HANDLE* iocp_handle_out)
     queue_init(&port_state->sock_deleted_queue);
     queue_init(&port_state->poll_group_queue);
     ts_tree_node_init(&port_state->handle_tree_node);
-    InitializeCriticalSection(&port_state->lock);
+    port_state->lock = bh_http_recursive_lock_create();
+    if (port_state->lock == NULL)
+    {
+        CloseHandle(iocp_handle);
+        port__free(port_state);
+        return_set_error(NULL, ERROR_NOT_ENOUGH_MEMORY);
+    }
 
     *iocp_handle_out = iocp_handle;
     return port_state;
@@ -1184,9 +1200,9 @@ int port_close(port_state_t* port_state)
 {
     int result;
 
-    EnterCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_enter(port_state->lock);
     result = port__close_iocp(port_state);
-    LeaveCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_leave(port_state->lock);
 
     return result;
 }
@@ -1219,7 +1235,7 @@ int port_delete(port_state_t* port_state)
 
     assert(queue_is_empty(&port_state->sock_update_queue));
 
-    DeleteCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_destroy(port_state->lock);
 
     port__free(port_state);
 
@@ -1292,7 +1308,7 @@ static inline int port__poll(port_state_t* port_state,
 
     port_state->active_poll_count++;
 
-    LeaveCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_leave(port_state->lock);
 
     BOOL r = GetQueuedCompletionStatusEx(port_state->iocp_handle,
                                          iocp_events,
@@ -1301,7 +1317,7 @@ static inline int port__poll(port_state_t* port_state,
                                          timeout,
                                          FALSE);
 
-    EnterCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_enter(port_state->lock);
 
     port_state->active_poll_count--;
 
@@ -1358,7 +1374,7 @@ int port_wait(port_state_t* port_state,
         gqcs_timeout = INFINITE;
     }
 
-    EnterCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_enter(port_state->lock);
 
     /* Dequeue completion packets until either at least one interesting event
      * has been discovered, or the timeout is reached. */
@@ -1390,7 +1406,7 @@ int port_wait(port_state_t* port_state,
 
     port__update_events_if_polling(port_state);
 
-    LeaveCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_leave(port_state->lock);
 
     if (iocp_events != stack_iocp_events)
         free(iocp_events);
@@ -1474,9 +1490,9 @@ int port_ctl(port_state_t* port_state,
 {
     int result;
 
-    EnterCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_enter(port_state->lock);
     result = port__ctl_op(port_state, op, sock, ev);
-    LeaveCriticalSection(&port_state->lock);
+    bh_http_recursive_lock_leave(port_state->lock);
 
     return result;
 }
@@ -2065,10 +2081,13 @@ tree_node_t* sock_state_to_tree_node(sock_state_t* sock_state)
     return &sock_state->tree_node;
 }
 
-void ts_tree_init(ts_tree_t* ts_tree)
+int ts_tree_init(ts_tree_t* ts_tree)
 {
     tree_init(&ts_tree->tree);
-    InitializeSRWLock(&ts_tree->lock);
+    ts_tree->lock = bh_http_rw_lock_create();
+    if (ts_tree->lock == NULL)
+        return_set_error(-1, ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
 }
 
 void ts_tree_node_init(ts_tree_node_t* node)
@@ -2081,9 +2100,9 @@ int ts_tree_add(ts_tree_t* ts_tree, ts_tree_node_t* node, uintptr_t key)
 {
     int r;
 
-    AcquireSRWLockExclusive(&ts_tree->lock);
+    bh_http_rw_lock_write_enter(ts_tree->lock);
     r = tree_add(&ts_tree->tree, &node->tree_node, key);
-    ReleaseSRWLockExclusive(&ts_tree->lock);
+    bh_http_rw_lock_write_leave(ts_tree->lock);
 
     return r;
 }
@@ -2102,7 +2121,7 @@ ts_tree_node_t* ts_tree_del_and_ref(ts_tree_t* ts_tree, uintptr_t key)
 {
     ts_tree_node_t* ts_tree_node;
 
-    AcquireSRWLockExclusive(&ts_tree->lock);
+    bh_http_rw_lock_write_enter(ts_tree->lock);
 
     ts_tree_node = ts_tree__find_node(ts_tree, key);
     if (ts_tree_node != NULL)
@@ -2111,7 +2130,7 @@ ts_tree_node_t* ts_tree_del_and_ref(ts_tree_t* ts_tree, uintptr_t key)
         reflock_ref(&ts_tree_node->reflock);
     }
 
-    ReleaseSRWLockExclusive(&ts_tree->lock);
+    bh_http_rw_lock_write_leave(ts_tree->lock);
 
     return ts_tree_node;
 }
@@ -2120,13 +2139,13 @@ ts_tree_node_t* ts_tree_find_and_ref(ts_tree_t* ts_tree, uintptr_t key)
 {
     ts_tree_node_t* ts_tree_node;
 
-    AcquireSRWLockShared(&ts_tree->lock);
+    bh_http_rw_lock_read_enter(ts_tree->lock);
 
     ts_tree_node = ts_tree__find_node(ts_tree, key);
     if (ts_tree_node != NULL)
         reflock_ref(&ts_tree_node->reflock);
 
-    ReleaseSRWLockShared(&ts_tree->lock);
+    bh_http_rw_lock_read_leave(ts_tree->lock);
 
     return ts_tree_node;
 }

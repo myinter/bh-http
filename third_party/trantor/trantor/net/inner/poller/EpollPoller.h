@@ -25,6 +25,9 @@
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #ifdef __linux__
 #include <sys/epoll.h>
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+#include "ReadyBatchController.h"
+#endif
 #else
 #include "Wepoll.h"
 #endif
@@ -40,6 +43,13 @@ class EpollPoller : public Poller
     explicit EpollPoller(EventLoop *loop);
     virtual ~EpollPoller();
     virtual void poll(int timeoutMs, PooledChannelList *activeChannels) override;
+    virtual void pollNs(int64_t timeoutNs, PooledChannelList *activeChannels) override;
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+    // Valid until the next poll(). Dispatch must check removed channels
+    // before dereferencing any pointer from this batch.
+    const epoll_event *readyEvents() const noexcept { return events_.data(); }
+    int readyCount() const noexcept { return readyCount_; }
+#endif
     void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;
@@ -52,6 +62,10 @@ class EpollPoller : public Poller
 #endif
 
   private:
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    ReadyBatchController batch_;
+    void setAdaptiveReadyBatch(bool enabled) override { batch_.enable(enabled); }
+#endif
     size_t readyBatchLimit_ = 256;
 #if defined __linux__ || defined _WIN32
     static const int kInitEventListSize = 256;
@@ -62,6 +76,10 @@ class EpollPoller : public Poller
     int epollfd_;
 #endif
     EventList events_;
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+    int readyCount_ = 0;
+    bool growOnNextPoll_ = false;
+#endif
     void update(int operation, Channel *channel);
 #ifndef NDEBUG
     using ChannelMap = PooledHashMap<int, Channel *>;

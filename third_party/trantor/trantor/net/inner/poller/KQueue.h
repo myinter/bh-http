@@ -38,6 +38,7 @@ class KQueue : public Poller
     explicit KQueue(EventLoop *loop);
     virtual ~KQueue();
     virtual void poll(int timeoutMs, PooledChannelList *activeChannels) override;
+    virtual void pollNs(int64_t timeoutNs, PooledChannelList *activeChannels) override;
     void setReadyBatchLimit(size_t limit) override { readyBatchLimit_ = limit; }
     virtual void updateChannel(Channel *channel) override;
     virtual void removeChannel(Channel *channel) override;

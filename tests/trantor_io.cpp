@@ -1,3 +1,4 @@
+#include <trantor/net/inner/poller/ReadyBatchController.h>
 #include "../bh_net/src/KtlsMissCache.hpp"
 #include <bh_net/TlsCapabilities.hpp>
 #include <trantor/net/inner/TcpConnectionImpl.h>
@@ -61,6 +62,79 @@ void testKtlsMissCache() {
     require(!decide() && routes == previous, "host miss did not bypass route");
     now += std::chrono::seconds(2);
     require(decide() && routes == previous + 1, "hotplug expiry");
+}
+
+void testPreparedReceive() {
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "prepared socket pair");
+    require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "nonblocking prepared socket");
+    trantor::MsgBuffer buffer(32, trantor::MsgBuffer::LazyInit{});
+    size_t offered = 99;
+    int error = 0;
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) == 0 &&
+            offered == 0, "lazy buffer must use first-read path");
+    buffer.append("old", 3);
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) == 0 &&
+            offered == 0 && buffer.readableBytes() == 3, "retain partial input");
+    buffer.retrieveAll();
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) < 0 &&
+            offered == 8 && (error == EAGAIN || error == EWOULDBLOCK), "prepared EAGAIN");
+    require(write(pair[1], "123456789", 9) == 9, "prepared write");
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) == 8 &&
+            offered == 8 && std::string(buffer.peek(), 8) == "12345678", "bounded full read");
+    buffer.retrieveAll();
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) == 1 &&
+            *buffer.peek() == '9', "prepared short read");
+    buffer.retrieveAll();
+    close(pair[1]);
+    require(buffer.readIntoPreparedBuffer(pair[0], 8, &offered, &error) == 0 &&
+            offered == 8, "prepared EOF");
+    close(pair[0]);
+}
+
+void testBorrowedReceiveClose() {
+    trantor::EventLoop loop;
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "borrowed socket pair");
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+        &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 512, false, false);
+    auto callbacks = make_segmented_shared<trantor::TcpCallbacks>();
+    struct State {
+        trantor::EventLoop *loop;
+        int peer;
+        unsigned calls = 0;
+        std::weak_ptr<trantor::TcpConnection> weak;
+    } state{&loop, pair[1], 0, conn};
+    callbacks->borrowedContext = &state;
+    callbacks->borrowedRecv = [](void *p, trantor::TcpConnection &c, trantor::MsgBuffer *b) {
+        auto &s = *static_cast<State *>(p);
+        require(s.weak.use_count() == 1, "borrowed receive acquired an owner");
+        require(b->readableBytes() == 1, "borrowed receive size");
+        b->retrieveAll();
+        if (++s.calls == 1) {
+            require(c.sendInLoopChecked("a", 1) == trantor::SendResult::Sent, "direct send");
+            require(write(s.peer, "2", 1) == 1, "second receive");
+        } else {
+            c.forceClose();
+        }
+    };
+    callbacks->close = [&](const auto &c) {
+        loop.queueConnectionDestruction(c);
+        loop.queueInLoop([&] { loop.quit(); });
+    };
+    conn->setCallbacks(callbacks);
+    conn->connectEstablished();
+    trantor::SendResult offLoop = trantor::SendResult::Sent;
+    std::thread other([&] { offLoop = conn->sendInLoopChecked("x", 1); });
+    other.join();
+    require(offLoop == trantor::SendResult::WrongThread, "off-loop checked send");
+    require(write(pair[1], "1", 1) == 1, "first receive");
+    loop.runAfter(2.0, [&] { loop.quit(); });
+    loop.loop();
+    require(state.calls == 2 && conn->disconnected(), "borrowed close");
+    char reply = 0;
+    require(read(pair[1], &reply, 1) == 1 && reply == 'a', "checked reply");
+    close(pair[1]);
 }
 
 void testDuplexReadiness() {
@@ -693,7 +767,8 @@ void testReadBufferRetention() {
         buffer.retrieveAll();
         require(buffer.writableBytes() == (configured < 512 ? initial : limit),
                 "retention must use configured size including prefix");
-        buffer.append(std::string(limit + 1, 'b'));
+        // Configurations of at least 512 bytes retain buffers up to 64 KiB.
+        buffer.append(std::string(64 * 1024 + 1, 'b'));
         buffer.retrieveAll();
         require(buffer.writableBytes() == initial, "oversized block not returned");
     }
@@ -711,7 +786,8 @@ void testReadBufferRetention() {
             }
             require(buffer.readableBytes() == payload.size(), "burst length changed");
             buffer.retrieveAll();
-            require(buffer.writableBytes() >= payload.size() && buffer.writableBytes() <= limit,
+            require(buffer.writableBytes() >= payload.size() &&
+                        buffer.writableBytes() <= 64 * 1024 - prefix,
                     "fragmented read crossed retention boundary");
             if (round) require(buffer.peek() == start, "warm block was replaced");
         }
@@ -812,8 +888,12 @@ void testBatchedConnectionDestruction() {
         conn->connectEstablished();
         connections.push_back(std::move(conn));
     }
+    // Exercise both owner-loop and remote queues past their batch limits.
+    for (size_t i = 0; i < count / 2; ++i)
+        loop.queueConnectionDestruction(connections[i]);
     std::thread producer([&] {
-        for (const auto &conn : connections) loop.queueConnectionDestruction(conn);
+        for (size_t i = count / 2; i < count; ++i)
+            loop.queueConnectionDestruction(connections[i]);
     });
     producer.join();
     require(disconnected == 0, "connection destroyed synchronously");
@@ -889,7 +969,57 @@ void testTrantorIoLimits() {
 }
 }
 
+static void testReadyBatch() {
+    using Batch = trantor::ReadyBatchController;
+    Batch batch;
+    auto time = Batch::Clock::now();
+    auto now = [&] { return time; };
+    auto window = [&](int n) {
+        for (int i = 0; i < 32; ++i)
+            batch.observe(n, now);
+    };
+    for (int i = 0; i < 31; ++i) batch.opened(now);
+    window(256);
+    require(batch.limit(256) == 256, "fixed default");
+    batch.enable(true);
+    time += std::chrono::seconds(1);
+    window(256);
+    require(batch.limit(256) == 256, "few TCP channels");
+    batch.opened(now);
+    batch.observe(256, now);
+    for (int i = 0; i < 31; ++i) batch.observe(1, now);
+    require(batch.limit(256) == 256, "isolated spike");
+    window(24);
+    require(batch.limit(256) == 16 && batch.limit(4) == 4, "busy and bounded");
+    for (int i = 0; i < 31; ++i) {
+        batch.observe(-1, now);
+        require(batch.limit(256) == 16, "interrupted wait");
+        batch.observe(16, now);
+    }
+    require(batch.limit(256) == 256, "probe");
+    batch.observe(128, now);
+    require(batch.limit(256) == 16, "resume");
+    for (int i = 0; i < 7; ++i) batch.opened(now);
+    require(batch.limit(256) == 256, "burst restores ceiling");
+    time += std::chrono::milliseconds(49);
+    window(128);
+    require(batch.limit(256) == 256, "hold during churn");
+    time += std::chrono::seconds(1);
+    window(128);
+    require(batch.limit(256) == 16, "recovery");
+    window(0);
+    require(batch.limit(256) == 256, "idle");
+    window(128);
+    for (int i = 0; i < 8; ++i) batch.closed();
+    require(batch.limit(256) == 256, "population dropped");
+    batch.opened(now);
+    window(128);
+    batch.enable(false);
+    require(batch.limit(256) == 256, "disable");
+}
+
 int main() {
+    testReadyBatch();
     using bh_net::TlsCapabilities;
     require(!TlsCapabilities::detectSocket(-1).known, "invalid socket");
     require(!TlsCapabilities::detectInterface("").known, "empty interface");
@@ -907,6 +1037,8 @@ int main() {
                 "kTLS requires confirmed active offload in both directions");
     }
     testKtlsMissCache();
+    testPreparedReceive();
+    testBorrowedReceiveClose();
     testDuplexReadiness();
     testRawChannelReadiness();
     testConcurrentQuit();

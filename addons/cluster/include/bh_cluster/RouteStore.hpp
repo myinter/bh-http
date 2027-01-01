@@ -74,7 +74,7 @@ public:
 private:
     static constexpr std::size_t kShards = 64;
     struct alignas(64) Shard {
-        SmartLock mu;
+        SmartLock mu{true, 20};
         PooledHashMap<std::uint64_t, UserLocation> users{BlockMemPool::global()};
     };
     std::array<Shard, kShards> shards_{};

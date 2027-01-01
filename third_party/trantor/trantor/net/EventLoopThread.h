@@ -20,6 +20,8 @@
 #include <trantor/exports.h>
 #include <thread>
 #include <memory>
+#include <functional>
+#include <exception>
 
 namespace trantor
 {
@@ -30,7 +32,10 @@ namespace trantor
 class TRANTOR_EXPORT EventLoopThread : NonCopyable
 {
   public:
-    explicit EventLoopThread(const std::string &threadName = "EventLoopThread");
+    using ThreadInitCallback = std::function<void()>;
+
+    explicit EventLoopThread(const std::string &threadName = "EventLoopThread",
+                             ThreadInitCallback initCallback = nullptr);
     ~EventLoopThread();
 
     /**
@@ -70,6 +75,8 @@ class TRANTOR_EXPORT EventLoopThread : NonCopyable
     std::shared_ptr<EventLoop> loopPointer_;
 
     std::string loopThreadName_;
+    ThreadInitCallback initCallback_;
+    std::exception_ptr initException_;
     void loopFuncs();
     sync::Event loopPointerReady_;
     sync::Event runRequested_;

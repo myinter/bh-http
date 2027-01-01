@@ -41,6 +41,10 @@ using SSLContextPtr = std::shared_ptr<SSLContext>;
 struct TcpCallbacks
 {
     RecvMessageCallback recvMsg;
+    // Internal server callback. The connection is borrowed only until return;
+    // TcpServer defers destruction on the owning loop.
+    void *borrowedContext = nullptr;
+    void (*borrowedRecv)(void *, TcpConnection &, MsgBuffer *) = nullptr;
     ConnectionCallback connection;
     CloseCallback close;
     WriteCompleteCallback writeComplete;
@@ -48,6 +52,10 @@ struct TcpCallbacks
 
 // Limits apply to queued transport payload bytes. File and stream nodes are
 // not charged for their entire logical length.
+// Result of a synchronous send on the owning I/O loop. Queued means the
+// transport owns the remaining bytes before returning.
+enum class SendResult { Sent, Queued, Closed, Rejected, WrongThread };
+
 struct WriteBackpressureLimits
 {
     bool enabled = false;
@@ -83,6 +91,16 @@ class TRANTOR_EXPORT TcpConnection
      * @param msg
      * @param len
      */
+    // Internal protocol fast path. Off-loop callers must use send(), which
+    // copies and posts the payload. Implementations may reject off-loop use.
+    virtual TcpConnectionPtr owningHandle() { return {}; }
+    virtual SendResult sendInLoopChecked(const char *msg, size_t len)
+    {
+        if (!getLoop()->isInLoopThread()) return SendResult::WrongThread;
+        if (!connected()) return SendResult::Closed;
+        send(msg, len);
+        return SendResult::Queued;
+    }
     virtual void send(const char *msg, size_t len) = 0;
     virtual void send(const void *msg, size_t len) = 0;
     virtual void send(const std::string &msg) = 0;
@@ -94,9 +112,13 @@ class TRANTOR_EXPORT TcpConnection
 
     // Optional synchronous scope around a TLS read dispatch. The supplied
     // function must be invoked exactly once and must not be retained.
-    using TlsReadScope = std::function<void(const std::function<void()> &)>;
-    void setTlsReadScope(TlsReadScope scope) {
-        ensureRareCallbacks().tlsReadScope = std::move(scope);
+    // 使用裸函数指针 + 上下文，避免每次 TLS 读构造 std::function 及复制。
+    using TlsReadFn = void (*)(void *context);
+    using TlsReadScope = void (*)(void *scopeContext, TlsReadFn read, void *readContext);
+    void setTlsReadScope(TlsReadScope scope, void *context) {
+        auto &rare = ensureRareCallbacks();
+        rare.tlsReadScope = scope;
+        rare.tlsReadScopeContext = context;
     }
 
     // Header is copied before return. With no owner, the body is consumed or
@@ -441,11 +463,17 @@ class TRANTOR_EXPORT TcpConnection
 
     void setRecvMsgCallback(const RecvMessageCallback &cb)
     {
-        ensureMutableCallbacks().recvMsg = cb;
+        auto &callbacks = ensureMutableCallbacks();
+        callbacks.borrowedRecv = nullptr;
+        callbacks.borrowedContext = nullptr;
+        callbacks.recvMsg = cb;
     }
     void setRecvMsgCallback(RecvMessageCallback &&cb)
     {
-        ensureMutableCallbacks().recvMsg = std::move(cb);
+        auto &callbacks = ensureMutableCallbacks();
+        callbacks.borrowedRecv = nullptr;
+        callbacks.borrowedContext = nullptr;
+        callbacks.recvMsg = std::move(cb);
     }
     void setConnectionCallback(const ConnectionCallback &cb)
     {
@@ -498,7 +526,8 @@ class TRANTOR_EXPORT TcpConnection
     struct RareCallbacks
     {
         HighWaterMarkCallback highWaterMarkCallback;
-        TlsReadScope tlsReadScope;
+        TlsReadScope tlsReadScope = nullptr;
+        void *tlsReadScopeContext = nullptr;
         SSLErrorCallback sslErrorCallback;
     };
 
@@ -524,6 +553,14 @@ class TRANTOR_EXPORT TcpConnection
     bool hasRecvMsgCallback() const noexcept
     {
         return callbacks_ && static_cast<bool>(callbacks_->recvMsg);
+    }
+    bool hasBorrowedReceive() const noexcept
+    {
+        return callbacks_ && callbacks_->borrowedRecv;
+    }
+    void invokeBorrowedReceive(TcpConnection &conn, MsgBuffer *buf) const
+    {
+        callbacks_->borrowedRecv(callbacks_->borrowedContext, conn, buf);
     }
     void invokeRecvMsgCallback(const TcpConnectionPtr &conn, MsgBuffer *buf) const
     {
@@ -557,8 +594,8 @@ class TRANTOR_EXPORT TcpConnection
         if (callbacks_ && callbacks_->close)
             callbacks_->close(conn);
     }
-    const TlsReadScope *tlsReadScope() const noexcept {
-        return rareCallbacks_ && rareCallbacks_->tlsReadScope ? &rareCallbacks_->tlsReadScope : nullptr;
+    const RareCallbacks *rareCallbacksForRead() const noexcept {
+        return rareCallbacks_ ? &*rareCallbacks_ : nullptr;
     }
     bool hasHighWaterMarkCallback() const noexcept
     {

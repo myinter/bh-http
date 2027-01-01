@@ -60,7 +60,7 @@ private:
     };
 
     struct alignas(64) Shard {
-        mutable SmartLock mu;
+        mutable SmartLock mu{true, 20};
         PooledHashMap<PooledString, Bucket, std::hash<std::string_view>> buckets{
             BlockMemPool::global()};
         std::uint64_t rejected = 0;

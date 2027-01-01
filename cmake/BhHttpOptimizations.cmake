@@ -123,9 +123,10 @@ elseif(BH_HTTP_ENABLE_PGO)
     endif()
     message(STATUS "bh-http: PGO enabled (${_bh_http_pgo_use})")
   else()
-    message(STATUS
-      "bh-http: PGO requested but no profile found "
-      "(set BH_HTTP_PGO_PROFILE or run scripts/build-release-pgo.sh); building without PGO")
+    message(WARNING
+      "bh-http: PGO requested (${_bh_http_pgo_family}) but no matching profile found "
+      "(set BH_HTTP_PGO_PROFILE or run scripts/build-release-pgo.sh on this compiler); "
+      "falling back to LTO-only without PGO")
   endif()
 endif()
 

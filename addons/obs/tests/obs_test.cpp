@@ -1,10 +1,10 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "bh_obs/Observability.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -81,14 +81,14 @@ void testMetricsMultiThread() {
 }
 
 void testAsyncLogger() {
-    std::mutex mu;
+    SmartLock mu;
     std::string collected;
     bh_obs::AsyncLogger::Config cfg;
     cfg.ringCapacity = 64;
     cfg.flushIntervalMs = 5;
     cfg.minLevel = bh_obs::LogLevel::Info;
     cfg.sink = [&](std::string_view batch) {
-        std::lock_guard<std::mutex> g(mu);
+        SmartLock::Guard g(mu);
         collected.append(batch);
     };
 
@@ -127,11 +127,11 @@ void testObservabilityMiddlewareAndTrace() {
           "traceparent parse valid");
     check(!bh_obs::Observability::parseTraceparent("bad-header").valid, "traceparent invalid");
 
-    std::mutex mu;
+    SmartLock mu;
     std::string logs;
     bh_obs::ObservabilityConfig cfg;
     cfg.log.sink = [&](std::string_view batch) {
-        std::lock_guard<std::mutex> g(mu);
+        SmartLock::Guard g(mu);
         logs.append(batch);
     };
     cfg.log.flushIntervalMs = 5;
@@ -168,14 +168,14 @@ void testObservabilityMiddlewareAndTrace() {
 }
 
 void testAsyncLoggerDropHeadroom() {
-    std::mutex mu;
+    SmartLock mu;
     std::string collected;
     bh_obs::AsyncLogger::Config cfg;
     cfg.ringCapacity = 16;
     cfg.flushIntervalMs = 5;
     cfg.minLevel = bh_obs::LogLevel::Info;
     cfg.sink = [&](std::string_view batch) {
-        std::lock_guard<std::mutex> g(mu);
+        SmartLock::Guard g(mu);
         collected.append(batch);
     };
 
@@ -207,11 +207,11 @@ void testSlowRequestAndTraceEdgeCases() {
               "00-zzzz2f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").valid,
           "traceparent invalid hex rejected");
 
-    std::mutex mu;
+    SmartLock mu;
     std::string logs;
     bh_obs::ObservabilityConfig cfg;
     cfg.log.sink = [&](std::string_view batch) {
-        std::lock_guard<std::mutex> g(mu);
+        SmartLock::Guard g(mu);
         logs.append(batch);
     };
     cfg.log.flushIntervalMs = 5;

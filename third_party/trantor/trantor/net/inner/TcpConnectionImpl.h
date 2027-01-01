@@ -27,7 +27,7 @@
 #endif
 #include <thread>
 #include <array>
-#include <mutex>
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <atomic>
 
 namespace trantor
@@ -49,12 +49,26 @@ class TcpConnectionImpl : public TcpConnection,
                       SSLContextPtr ctx = nullptr,
                       size_t initialReadBufferBytes = MsgBuffer::kDefaultInitialReadBufferBytes,
                       bool tcpNoDelay = true,
-                      bool tcpKeepAlive = true);
+                      bool tcpKeepAlive = true,
+                      bool optionsInherited = false);
     ~TcpConnectionImpl() override;
     // Resume TLS work already buffered in user space, without requiring a new
     // socket readiness notification. Called only on the owning loop.
     void resumeTlsRead();
     void dispatchTlsRead(MsgBuffer *buffer);
+    // Called only for a live TCP channel in the current epoll batch.
+    static void prefetchHot(const void *owner) noexcept
+    {
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+        const auto *self = static_cast<const TcpConnectionImpl *>(owner);
+        __builtin_prefetch(&self->readBuffer_, 0, 1);
+        __builtin_prefetch(&self->bytesReceived_, 0, 1);
+#else
+        (void)owner;
+#endif
+    }
+    TcpConnectionPtr owningHandle() override { return shared_from_this(); }
+    SendResult sendInLoopChecked(const char *msg, size_t len) override;
     void send(const char *msg, size_t len) override;
     void send(const void *msg, size_t len) override;
     void send(const std::string &msg) override;
@@ -242,15 +256,21 @@ class TcpConnectionImpl : public TcpConnection,
         Connected,
         Disconnecting
     };
+    // Fields used by both directions are grouped before the channel and
+    // optional connection state.
     EventLoop *loop_;
-    // Stable for the entire connection. No independent pool allocations.
-    Channel ioChannel_;
     Socket socket_;
+    std::atomic<ConnStatus> status_{ConnStatus::Connecting};
     // 连接读缓冲按需增长：初始容量可由监听接口配置（默认 1024 B，含 8 B 头部偏移），
     // 足以一次 readv 读完常规 HTTP 请求头；大请求由 readFd 自动扩容，超过 16 KiB 的空闲
     // 缓冲在 retrieveAll 时回收到初始容量，显著降低百万长连接场景的常驻内存。
     MsgBuffer readBuffer_{MsgBuffer::kDefaultInitialReadBufferBytes - MsgBuffer::kBufferOffset,
                           MsgBuffer::LazyInit{}};
+    size_t bytesSent_{0};
+    size_t bytesReceived_{0};
+    std::uint8_t fullReadStreak_{0};
+    // Stable for the entire connection. No independent pool allocations.
+    Channel ioChannel_;
     using WriteQueue = std::list<PendingNode, bh_pool_detail::SharedAllocator<PendingNode>>;
     WriteQueue writeBufferList_;
     // TLS 升级/握手期间的暂存状态：普通 HTTP 连接不分配，避免每连接常驻约 100B。
@@ -277,6 +297,10 @@ class TcpConnectionImpl : public TcpConnection,
     }
 
     void readCallback();
+    void readPlainCallback();
+    void readGeneric(bool haveFirstRead = false, ssize_t firstRead = 0,
+                     size_t firstOffered = 0, int firstError = 0);
+    void dispatchPlainRead(size_t bytes);
     void writeCallback();
 #ifndef _WIN32
     // 0 means no batch, 1 means progress, -1 means wait or close.
@@ -287,14 +311,13 @@ class TcpConnectionImpl : public TcpConnection,
     // 本地地址延迟到首次访问时解析，避免每个新连接都执行一次 getsockname。
     struct LocalAddrState
     {
-        std::once_flag once;
         InetAddress addr;
     };
-    mutable LocalAddrState *localAddrState_ = nullptr;
+    // Allocated on first localAddr() call. Published once for concurrent readers.
+    mutable std::atomic<LocalAddrState *> localAddrState_{nullptr};
     InetAddress peerAddr_;
     // Only the I/O loop transitions the connection. Workers may sample its
     // status concurrently before queueing a send. The loop rechecks on write.
-    std::atomic<ConnStatus> status_{ConnStatus::Connecting};
     void handleClose();
     void handleError();
     // virtual void sendInLoop(const std::string &msg);
@@ -304,23 +327,18 @@ class TcpConnectionImpl : public TcpConnection,
     // -1: error, 0: EAGAIN, >0: bytes sent
     ssize_t sendNodeInLoop(BufferNode *node, size_t budgetLimit);
 #ifndef _WIN32
-    void sendInLoop(const void *buffer, size_t length);
+    SendResult sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
     ssize_t writeInLoop(const void *buffer, size_t length);
 #else
-    void sendInLoop(const char *buffer, size_t length);
+    SendResult sendInLoop(const char *buffer, size_t length);
     // -1: error, 0: EAGAIN, >0: bytes sent
     ssize_t writeRaw(const char *buffer, size_t length);
     // -1: error, 0: EAGAIN, >0: bytes sent
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
     size_t highWaterMarkLen_{0};
-    // 历史读满次数（0~8）：读满累加、短读衰减，用于无 ioctl 的自适应读缓冲扩容。
-    std::uint8_t fullReadStreak_{0};
-    std::atomic<std::size_t> pendingWriteBytes_{0};
-
-    size_t bytesSent_{0};
-    size_t bytesReceived_{0};
+     std::atomic<std::size_t> pendingWriteBytes_{0};
 
     // std::unique_ptr<std::vector<char>> fileBufferPtr_;
     std::shared_ptr<TLSProvider> tlsProviderPtr_;

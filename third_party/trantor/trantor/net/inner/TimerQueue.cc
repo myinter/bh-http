@@ -18,9 +18,6 @@
 #include "TimerQueue.h"
 #include <algorithm>
 #include "Channel.h"
-#ifdef __linux__
-#include <sys/timerfd.h>
-#endif
 #include <string.h>
 #include <iostream>
 #ifndef _WIN32
@@ -28,106 +25,28 @@
 #endif
 
 using namespace trantor;
-#ifdef __linux__
-static int createTimerfd()
+
+static int64_t howMuchTimeFromNowNs(const TimePoint &when)
 {
-    int timerfd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    if (timerfd < 0)
-    {
-        std::cerr << "create timerfd failed!" << std::endl;
-    }
-    return timerfd;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        when - std::chrono::steady_clock::now())
+                        .count();
+    return ns > 0 ? ns : 0;
 }
 
-static struct timespec howMuchTimeFromNow(const TimePoint &when)
-{
-    auto microSeconds = std::chrono::duration_cast<std::chrono::microseconds>(
-                            when - std::chrono::steady_clock::now())
-                            .count();
-    if (microSeconds < 100)
-    {
-        microSeconds = 100;
-    }
-    struct timespec ts;
-    ts.tv_sec = static_cast<time_t>(microSeconds / 1000000);
-    ts.tv_nsec = static_cast<long>((microSeconds % 1000000) * 1000);
-    return ts;
-}
-static void resetTimerfd(int timerfd, const TimePoint &expiration)
-{
-    // wake up loop by timerfd_settime()
-    struct itimerspec newValue;
-    struct itimerspec oldValue;
-    memset(&newValue, 0, sizeof(newValue));
-    memset(&oldValue, 0, sizeof(oldValue));
-    newValue.it_value = howMuchTimeFromNow(expiration);
-    int ret = ::timerfd_settime(timerfd, 0, &newValue, &oldValue);
-    if (ret)
-    {
-        // LOG_SYSERR << "timerfd_settime()";
-    }
-}
-static void readTimerfd(int timerfd, const TimePoint &)
-{
-    uint64_t howmany;
-    ssize_t n = ::read(timerfd, &howmany, sizeof howmany);
-    if (n != sizeof howmany)
-    {
-        LOG_ERROR << "TimerQueue::handleRead() reads " << n
-                  << " bytes instead of 8";
-    }
-}
-
-void TimerQueue::handleRead()
-{
-    loop_->assertInLoopThread();
-    const auto now = std::chrono::steady_clock::now();
-    readTimerfd(timerfd_, now);
-
-    expiredScratch_.clear();
-    getExpired(now, expiredScratch_);
-
-    callingExpiredTimers_ = true;
-    // cancelingTimers_.clear();
-    // safe to callback outside critical section
-    for (Timer *timerPtr : expiredScratch_)
-    {
-        if (byId_.find(timerPtr->id()) != byId_.end())
-        {
-            timerPtr->run();
-        }
-    }
-    callingExpiredTimers_ = false;
-
-    reset(expiredScratch_, now);
-    expiredScratch_.clear();
-}
-#else
-static int64_t howMuchTimeFromNow(const TimePoint &when)
-{
-    auto microSeconds = std::chrono::duration_cast<std::chrono::microseconds>(
-                            when - std::chrono::steady_clock::now())
-                            .count();
-    if (microSeconds < 1000)
-    {
-        microSeconds = 1000;
-    }
-    return microSeconds / 1000;
-}
 void TimerQueue::processTimers()
 {
     loop_->assertInLoopThread();
     if (timers_.empty())
         return;
     const auto now = std::chrono::steady_clock::now();
-    if (timers_.front()->when() >= now)
+    if (timers_.front()->when() > now)
         return;
 
     expiredScratch_.clear();
     getExpired(now, expiredScratch_);
 
     callingExpiredTimers_ = true;
-    // cancelingTimers_.clear();
     // safe to callback outside critical section
     for (Timer *timerPtr : expiredScratch_)
     {
@@ -141,43 +60,17 @@ void TimerQueue::processTimers()
     reset(expiredScratch_, now);
     expiredScratch_.clear();
 }
-#endif
 ///////////////////////////////////////
 TimerQueue::TimerQueue(EventLoop *loop)
     : loop_(loop),
-#ifdef __linux__
-      timerfd_(createTimerfd()),
-      timerfdChannelPtr_(make_segmented_shared<Channel>(loop, timerfd_)),
-#endif
       timers_(),
       callingExpiredTimers_(false)
 {
-#ifdef __linux__
-    timerfdChannelPtr_->setReadCallback(
-        std::bind(&TimerQueue::handleRead, this));
-    // we are always reading the timerfd, we disarm it with timerfd_settime.
-    timerfdChannelPtr_->enableReading();
-#endif
 }
 #ifdef __linux__
 void TimerQueue::reset()
 {
-    loop_->runInLoop([this]() {
-        timerfdChannelPtr_->disableAll();
-        timerfdChannelPtr_->remove();
-        close(timerfd_);
-        timerfd_ = createTimerfd();
-        timerfdChannelPtr_ = make_segmented_shared<Channel>(loop_, timerfd_);
-        timerfdChannelPtr_->setReadCallback(
-            std::bind(&TimerQueue::handleRead, this));
-        // we are always reading the timerfd, we disarm it with timerfd_settime.
-        timerfdChannelPtr_->enableReading();
-        if (!timers_.empty())
-        {
-            const auto nextExpire = timers_.front()->when();
-            resetTimerfd(timerfd_, nextExpire);
-        }
-    });
+    // Linux now drives timers via epoll_pwait2/epoll_wait timeout without timerfd.
 }
 #endif
 void TimerQueue::recycleTimer(Timer *timer) noexcept
@@ -196,15 +89,6 @@ TimerQueue::~TimerQueue()
         recycleTimer(timer);
     expiredScratch_.clear();
     byId_.clear();
-#ifdef __linux__
-    auto chlPtr = timerfdChannelPtr_;
-    auto fd = timerfd_;
-    loop_->runInLoop([chlPtr, fd]() {
-        chlPtr->disableAll();
-        chlPtr->remove();
-        ::close(fd);
-    });
-#endif
 }
 
 TimerId TimerQueue::addTimer(const PooledFunc &cb,
@@ -229,19 +113,11 @@ void TimerQueue::addTimerInLoop(Timer *timer)
 {
     loop_->assertInLoopThread();
     byId_.try_emplace(timer->id(), timer);
-    bool earliest;
-    try { earliest = insert(timer); }
+    try { (void)insert(timer); }
     catch (...) {
         byId_.erase(timer->id());
         recycleTimer(timer);
         throw;
-    }
-    if (earliest)
-    {
-// the earliest timer changed
-#ifdef __linux__
-        resetTimerfd(timerfd_, timer->when());
-#endif
     }
 }
 
@@ -310,27 +186,30 @@ bool TimerQueue::insert(Timer *timerPtr)
     siftUp(timers_.size() - 1, timerPtr);
     return timerPtr->heapIndex_ == 0;
 }
-#ifndef __linux__
 int64_t TimerQueue::getTimeout() const
+{
+    const int64_t ns = getTimeoutNs();
+    if (ns <= 0)
+        return 0;
+    return (ns + 999999) / 1000000;
+}
+
+int64_t TimerQueue::getTimeoutNs() const
 {
     loop_->assertInLoopThread();
     if (timers_.empty())
     {
-        return 10000;
+        return 10000LL * 1000000;
     }
-    else
-    {
-        return howMuchTimeFromNow(timers_.front()->when());
-    }
+    return howMuchTimeFromNowNs(timers_.front()->when());
 }
-#endif
 
 void TimerQueue::getExpired(const TimePoint &now,
                             PooledVector<Timer*> &expired)
 {
     while (!timers_.empty())
     {
-        if (timers_.front()->when() < now)
+        if (timers_.front()->when() <= now)
         {
             expired.push_back(timers_.front());
             removeAt(0);
@@ -359,11 +238,4 @@ void TimerQueue::reset(const PooledVector<Timer*> &expired,
         // 一次性到期、或在回调内被取消的 Timer 在此统一归还对象池。
         recycleTimer(timerPtr);
     }
-#ifdef __linux__
-    if (!timers_.empty())
-    {
-        const auto nextExpire = timers_.front()->when();
-        resetTimerfd(timerfd_, nextExpire);
-    }
-#endif
 }

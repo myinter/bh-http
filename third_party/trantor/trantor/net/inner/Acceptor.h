@@ -53,6 +53,12 @@ class Acceptor : NonCopyable
         afterAcceptSetSockOptCallback_ = std::move(cb);
     }
 
+    void setListenSocketOptions(bool tcpNoDelay, bool tcpKeepAlive) noexcept
+    {
+        tcpNoDelay_ = tcpNoDelay;
+        tcpKeepAlive_ = tcpKeepAlive;
+    }
+
   protected:
 #ifndef _WIN32
     int idleFd_;
@@ -65,5 +71,9 @@ class Acceptor : NonCopyable
     void readCallback();
     AcceptorSockOptCallback beforeListenSetSockOptCallback_;
     AcceptorSockOptCallback afterAcceptSetSockOptCallback_;
+    bool tcpNoDelay_ = false;
+    bool tcpKeepAlive_ = false;
+    bool singleAcceptMode_ = false;
+    std::uint8_t singleAcceptStreak_ = 0;
 };
 }  // namespace trantor

@@ -73,16 +73,28 @@ void KQueue::resetAfterFork()
 
 void KQueue::poll(int timeoutMs, PooledChannelList *activeChannels)
 {
+    const int64_t timeoutNs =
+        timeoutMs < 0 ? -1 : static_cast<int64_t>(timeoutMs) * 1000000LL;
+    pollNs(timeoutNs, activeChannels);
+}
+
+void KQueue::pollNs(int64_t timeoutNs, PooledChannelList *activeChannels)
+{
     struct timespec timeout;
-    timeout.tv_sec = timeoutMs / 1000;
-    timeout.tv_nsec = (timeoutMs % 1000) * 1000000;
+    struct timespec *timeoutPtr = nullptr;
+    if (timeoutNs >= 0)
+    {
+        timeout.tv_sec = static_cast<time_t>(timeoutNs / 1000000000LL);
+        timeout.tv_nsec = static_cast<long>(timeoutNs % 1000000000LL);
+        timeoutPtr = &timeout;
+    }
 
     int numEvents = kevent(kqfd_,
                            NULL,
                            0,
                            events_.data(),
                            static_cast<int>(std::min(events_.size(), readyBatchLimit_)),
-                           &timeout);
+                           timeoutPtr);
     int savedErrno = errno;
     // Timestamp now(Timestamp::now());
     if (numEvents > 0)
@@ -143,7 +155,7 @@ void KQueue::fillActiveChannels(int numEvents,
         {
             channel->kqueueBatch_ = batch_;
             channel->setRevents(0);
-            activeChannels->push_back(channel);
+            activeChannels->push_back(ReadyEvent{channel, -1});
         }
         channel->setRevents(channel->revents() | (events == EVFILT_READ ? POLLIN : POLLOUT));
     }
@@ -198,7 +210,7 @@ void KQueue::removeChannel(Channel *channel)
     int index = channel->index();
     assert(index == kAdded || index == kDeleted);
 
-    if (index == kAdded)
+    if (index == kAdded && !channel->isFdClosed())
     {
         update(channel);
     }
@@ -300,6 +312,9 @@ KQueue::~KQueue()
 {
 }
 void KQueue::poll(int, PooledChannelList *)
+{
+}
+void KQueue::pollNs(int64_t, PooledChannelList *)
 {
 }
 void KQueue::updateChannel(Channel *)

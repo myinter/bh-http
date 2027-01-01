@@ -6,6 +6,7 @@ else()
 endif()
 
 option(BUILD_DOC "Build Doxygen documentation" OFF)
+option(BH_TRANTOR_ORDERED_SLOTS "Experiment: order global TCP connection slots per accept thread" OFF)
 option(BH_TRANTOR_IO_DIAGNOSTICS "Count I/O activity on each loop thread" OFF)
 option(BUILD_C-ARES "Build C-ARES" OFF)
 option(BUILD_TESTING "Build tests" OFF)
@@ -56,6 +57,9 @@ if(BH_HTTP_EMBEDDED_TRANTOR)
   add_library(${PROJECT_NAME} OBJECT)
 else()
   add_library(${PROJECT_NAME})
+endif()
+if(BH_TRANTOR_ORDERED_SLOTS)
+  set_property(SOURCE trantor/net/TcpServer.cc APPEND PROPERTY COMPILE_DEFINITIONS BH_TRANTOR_ORDERED_SLOTS=1)
 endif()
 if(BH_TRANTOR_IO_DIAGNOSTICS)
   target_compile_definitions(${PROJECT_NAME} PRIVATE BH_TRANTOR_IO_DIAGNOSTICS=1)
@@ -179,6 +183,7 @@ if(WIN32)
   set(TRANTOR_SOURCES
       ${TRANTOR_SOURCES}
       third_party/wepoll/Wepoll.c
+      ../../src/WindowsSmartLock.cpp
       trantor/utils/WindowsSupport.cc
       trantor/net/inner/FileBufferNodeWin.cc
   )

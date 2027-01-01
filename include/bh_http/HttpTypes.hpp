@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef BH_HTTP_ENABLE_JSON
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "bh_net/Json.hpp"
 #endif
 
@@ -21,7 +22,6 @@
 #include <functional>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -412,33 +412,33 @@ public:
             if (binaryBody_.use_count() != 1 || binaryBody_->capacity() > 8192) binaryBody_.reset();
             else binaryBody_->clear();
         }
-        remoteIp_.clear();
+        if (!remoteIp_.empty()) remoteIp_.clear();
         flatHeaderCount_ = 0;
         flatQueryCount_ = 0;
-        params_.clear();
+        if (!params_.empty()) params_.clear();
         if (usingQueryMap_ || !query_.empty()) {
             query_.clear();
             usingQueryMap_ = false;
         }
         if (queryArena_.capacity() > kFlatQueryMaxBytes) {
             queryArena_ = PooledString(BlockMemPool::global());
-        } else {
+        } else if (!queryArena_.empty()) {
             queryArena_.clear();
         }
 
         if (headerArena_.capacity() > kFlatHeaderMaxBytes) {
             headerArena_ = PooledString(BlockMemPool::global());
-        } else {
+        } else if (!headerArena_.empty()) {
             headerArena_.clear();
         }
         if (body_.capacity() > 8192) {
             body_ = PooledString(BlockMemPool::global());
-        } else {
+        } else if (!body_.empty()) {
             body_.clear();
         }
         if (target_.capacity() > 512) {
             target_ = PooledString(BlockMemPool::global());
-        } else {
+        } else if (!target_.empty()) {
             target_.clear();
         }
         if (!target.empty()) target_ = target;
@@ -548,8 +548,8 @@ public:
         if (usingQueryMap_ || !flatQueryCount_) return query_;
         // Concurrent read-only users may request the legacy map at the same time.
         // No lock or map construction on queryParam()/forEachQueryParam().
-        static std::mutex materialization;
-        std::lock_guard<std::mutex> guard(materialization);
+        static SmartLock materialization;
+        SmartLock::Guard guard(materialization);
         if (query_.size() != flatQueryCount_) {
             query_.clear();
             forEachQueryParam([this](auto key, auto value) {
@@ -681,7 +681,7 @@ public:
             for (std::size_t i = 0; i < local.count; ++i) result.localBytes += slotBytes(*local.items[i]);
         }
         auto& global = globalHandles();
-        std::lock_guard lock(global.mu);
+        SmartLock::Guard lock(global.mu);
         result.globalSlots = global.count;
         for (std::size_t i = 0; i < global.count; ++i) result.globalBytes += slotBytes(*global.items[i]);
         return result;
@@ -693,7 +693,7 @@ public:
             while (local.count) destroy_segmented_raw(local.items[--local.count]);
         }
         auto& global = globalHandles();
-        std::lock_guard lock(global.mu);
+        SmartLock::Guard lock(global.mu);
         while (global.count) destroy_segmented_raw(global.items[--global.count]);
         global.available.store(0, std::memory_order_relaxed);
     }
@@ -778,7 +778,7 @@ private:
         }
     };
     struct GlobalHandles {
-        std::mutex mu;
+        SmartLock mu{true, 40};
         std::array<Request*, kGlobalMax> items{};
         std::size_t count = 0;
         std::atomic<std::size_t> available{0};
@@ -815,10 +815,10 @@ private:
         }
 #ifdef BH_HTTP_REQUEST_POOL_STATS
         stats().globalFetches.fetch_add(1, std::memory_order_relaxed);
-        std::unique_lock<std::mutex> lock(global.mu, std::defer_lock);
+        SmartLock::UniqueLock lock(global.mu, false);
         if (!lock.try_lock()) { stats().contendedFetches.fetch_add(1, std::memory_order_relaxed); lock.lock(); }
 #else
-        std::lock_guard<std::mutex> lock(global.mu);
+        SmartLock::Guard lock(global.mu);
 #endif
         if (!global.count) {
 #ifdef BH_HTTP_REQUEST_POOL_STATS
@@ -846,7 +846,7 @@ private:
         }
         auto& global = globalHandles();
         {
-            std::lock_guard<std::mutex> lock(global.mu);
+            SmartLock::Guard lock(global.mu);
             if (global.count < kGlobalMax) {
                 global.items[global.count++] = request;
                 for (std::size_t i = 0; local && local->count && i < kBatchSize && global.count < kGlobalMax; ++i)

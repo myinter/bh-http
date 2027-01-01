@@ -16,6 +16,7 @@
 // Author: Tao An
 
 #pragma once
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/IoDiagnostics.h>
 #include <trantor/net/callbacks.h>
 #include <trantor/utils/NonCopyable.h>
@@ -38,15 +39,23 @@
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
-#include <mutex>
 
 namespace trantor
 {
 class Poller;
 class TimerQueue;
 class Channel;
+class EventLoop;
+#if !defined(_WIN32)
+extern thread_local EventLoop *t_loopInThisThread;
+#endif
 using ChannelList = std::vector<Channel *>;
-using PooledChannelList = PooledVector<Channel *>;
+struct ReadyEvent
+{
+    Channel *channel;
+    int revents;
+};
+using PooledChannelList = PooledVector<ReadyEvent>;
 using Func = PooledFunc;
 using TimerId = uint64_t;
 enum
@@ -73,6 +82,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
         std::chrono::microseconds taskBudget{1000};
         // Opt in after measuring the workload on the target host.
         bool adaptiveIoBudgets = false;
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+        bool adaptiveReadyBatch = false; // Linux epoll only
+#endif
     };
     EventLoop();
     ~EventLoop();
@@ -81,6 +93,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     // interrupted; time limits are checked between callbacks.
     bool setSchedulingOptions(const SchedulingOptions &options);
     // May be changed on the owner loop after startup.
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    void setAdaptiveReadyBatch(bool enabled);
+#endif
     void setAdaptiveIoBudgets(bool enabled)
     {
         assertInLoopThread();
@@ -138,9 +153,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     void resetAfterFork();
 
     /** Return the current monotonic time. This remains accurate during long callbacks. */
+    // 缓存每个 poll 周期的时钟，供 I/O 活动时间戳与调度预算共用，避免每个回调读取时钟。
     std::chrono::steady_clock::time_point steadyNow() const noexcept
     {
-        return std::chrono::steady_clock::now();
+        return loopNow_;
     }
 
     /**
@@ -150,9 +166,13 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
      * @return true
      * @return false
      */
-    bool isInLoopThread() const
+    bool isInLoopThread() const noexcept
     {
+#if !defined(_WIN32)
+        return t_loopInThisThread == this;
+#else
         return threadId_ == std::this_thread::get_id();
+#endif
     };
 
     /**
@@ -356,7 +376,7 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     void runOnQuit(const Func &cb);
 
   private:
-    bool dispatchChannel(Channel *channel);
+    bool dispatchChannel(Channel *channel, int revents);
     void abortNotInLoopThread();
     void wakeup();
     void wakeupRead();
@@ -368,6 +388,7 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     PooledChannelList activeChannels_{BlockMemPool::global()};
     Channel *currentActiveChannel_;
     SchedulingOptions scheduling_;
+    std::chrono::steady_clock::time_point loopNow_{std::chrono::steady_clock::now()};
     size_t ioReadyCount_ = 0;
     bool ioTaskPressure_ = false;
     // Channel addresses are compared only, including after destruction.
@@ -386,19 +407,25 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
         Func function;
         std::chrono::steady_clock::time_point enqueued;
     };
-    MpscQueue<QueuedTask> funcs_;
-    std::array<QueuedTask, 8> remoteTasks_;
+    alignas(64) MpscRingQueue<QueuedTask> funcs_;
+    alignas(64) std::array<QueuedTask, 64> remoteTasks_;
     size_t remoteIndex_ = 0, remoteCount_ = 0;
     bool hasRemoteTasks()
     {
         return remoteIndex_ < remoteCount_ || !funcs_.empty();
     }
     bool takeRemoteTask(QueuedTask &task);
-    std::mutex destructionMutex_;
+    SmartLock destructionMutex_;
     PooledVector<TcpConnectionPtr> pendingDestructions_{BlockMemPool::global()};
     size_t destructionIndex_ = 0;
     bool destructionScheduled_ = false;
     void drainConnectionDestructions();
+    // Owner-loop destruction is still deferred until after dispatch, but
+    // does not contend with producers posting from other threads.
+    PooledVector<TcpConnectionPtr> localDestructions_{BlockMemPool::global()};
+    size_t localDestructionIndex_ = 0;
+    bool localDestructionScheduled_ = false;
+    void drainLocalDestructions();
     // Only the owner thread accesses this queue. Tasks posted while consuming
     // a batch are left for the next loop turn.
     PooledDeque<QueuedTask> localFuncs_;
@@ -408,8 +435,11 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     bool callingFuncs_{false};
     // 记录是否已经向唤醒 fd 写入过一次通知。
     // 多个生产者在事件循环尚未读取该通知时共享同一次唤醒，避免每次 queueInLoop 都触发一次 write 系统调用。
-    std::atomic<bool> wakeupPending_{false};
-    std::atomic<std::uint64_t> diagnosticWakeups_{0};
+    // 跨线程热原子字段独立占缓存行，避免与 loop 线程独占状态发生伪共享。
+    alignas(64) std::atomic<bool> wakeupPending_{false};
+    // I/O 线程正在（或即将）阻塞在 poll；生产者据此决定是否需要写唤醒 fd。
+    std::atomic<bool> polling_{false};
+    alignas(64) std::atomic<std::uint64_t> diagnosticWakeups_{0};
     std::atomic<std::uint64_t> diagnosticWakeWrites_{0};
 #ifdef __linux__
     int wakeupFd_;

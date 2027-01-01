@@ -37,6 +37,25 @@ class Poller : NonCopyable
         ownerLoop_->assertInLoopThread();
     }
     virtual void poll(int timeoutMs, PooledChannelList *activeChannels) = 0;
+    virtual void pollNs(int64_t timeoutNs, PooledChannelList *activeChannels)
+    {
+        int timeoutMs = 0;
+        if (timeoutNs > 0)
+        {
+            const int64_t ms = (timeoutNs + 999999) / 1000000;
+            timeoutMs = ms > std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max()
+                            : static_cast<int>(ms);
+        }
+        else if (timeoutNs < 0)
+        {
+            timeoutMs = -1;
+        }
+        poll(timeoutMs, activeChannels);
+    }
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    virtual void setAdaptiveReadyBatch(bool) {}
+#endif
     virtual void setReadyBatchLimit(size_t) {}
     virtual void updateChannel(Channel *channel) = 0;
     virtual void removeChannel(Channel *channel) = 0;

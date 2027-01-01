@@ -1,8 +1,8 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "CancellableStream.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 
 #include <atomic>
-#include <barrier>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -63,7 +63,7 @@ void testConcurrentRegistration() {
         std::atomic<int> calls{0};
     };
     auto trials = std::make_unique<Trial[]>(rounds);
-    std::barrier sync(3);
+    SmartBarrier sync(3);
     auto disconnect = [&] {
         for (int i = 0; i < rounds; ++i) {
             sync.arrive_and_wait();

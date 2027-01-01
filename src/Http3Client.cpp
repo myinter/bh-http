@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "Http3Client.hpp"
 #include "ProtocolMemory.hpp"
@@ -29,7 +30,6 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -683,7 +683,7 @@ struct H3ClientSession : std::enable_shared_from_this<H3ClientSession> {
 }  // namespace
 
 struct Http3ClientPool::Impl : std::enable_shared_from_this<Impl> {
-    std::mutex mu;
+    SmartLock mu;
     PooledHashMap<PooledString, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> sessions{BlockMemPool::global()};
     std::atomic<bool> closed{false};
 };
@@ -729,7 +729,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
     std::shared_ptr<H3ClientSession> session;
     bool isNew = false;
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        SmartLock::Guard lock(impl_->mu);
         if (impl_->closed.load()) {
             loop->queueInLoop([req] {
                 req->state->tryComplete(bh_net::ClientResult<Response>::fail(bh_net::ClientError::Cancelled));
@@ -749,7 +749,7 @@ void Http3ClientPool::execute(trantor::EventLoop* loop,
             std::weak_ptr<Impl> weakImpl = impl_;
             session->onEvict = [weakImpl, identity = session.get()](std::string_view k) {
                 if (auto s = weakImpl.lock()) {
-                    std::lock_guard<std::mutex> g(s->mu);
+                    SmartLock::Guard g(s->mu);
                     auto it = s->sessions.find(k);
                     if (it != s->sessions.end() && it->second.get() == identity) s->sessions.erase(it);
                 }
@@ -798,7 +798,7 @@ void Http3ClientPool::close() {
     if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
     PooledHashMap<PooledString, std::shared_ptr<H3ClientSession>, PooledStringHash, PooledStringEqual> copy{BlockMemPool::global()};
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        SmartLock::Guard lock(impl_->mu);
         copy.swap(impl_->sessions);
     }
     for (auto& [_, s] : copy) {

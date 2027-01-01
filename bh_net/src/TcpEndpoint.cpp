@@ -1,13 +1,12 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "bh_net/TcpEndpoint.hpp"
 
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <trantor/net/TcpConnection.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <trantor/net/EventLoop.h>
 #include <stdexcept>
 
@@ -23,19 +22,19 @@ std::atomic<std::uint64_t> nextTcpChannelId{1};
 void drainEventLoop(trantor::EventLoop* loop) {
     if (!loop || loop->isInLoopThread()) return;
     struct State {
-        std::mutex mu;
-        std::condition_variable cv;
+        SmartLock mu;
+        SmartCondition cv;
         bool done = false;
     } state;
     loop->queueInLoop([&state] {
         {
-            std::lock_guard<std::mutex> lock(state.mu);
+            SmartLock::Guard lock(state.mu);
             state.done = true;
+            // Keep the stack state alive until notification has finished.
+            state.cv.notify_one();
         }
-        // 持锁通知，避免等待方返回后提前销毁 state。
-        state.cv.notify_one();
     });
-    std::unique_lock<std::mutex> lock(state.mu);
+    SmartLock::UniqueLock lock(state.mu);
     state.cv.wait(lock, [&state] { return state.done; });
 }
 

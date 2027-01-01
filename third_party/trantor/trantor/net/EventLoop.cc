@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/inner/TlsDiagnostics.h>
 #include <trantor/net/inner/IoDiagnostics.h>
 // Copyright 2010, Shuo Chen.  All rights reserved.
@@ -40,6 +41,12 @@ using ssize_t = long long;
 #include <iostream>
 #ifdef __linux__
 #include <sys/eventfd.h>
+#ifdef BH_TRANTOR_DIRECT_EPOLL
+#include "inner/poller/EpollPoller.h"
+#if BH_TRANTOR_PREFETCH_DISTANCE > 0
+#include "inner/TcpConnectionImpl.h"
+#endif
+#endif
 #endif
 #include <functional>
 #ifndef _WIN32
@@ -67,7 +74,7 @@ int createEventfd()
 }
 #endif
 // 通知通道持续失败时，限制已入队任务等待下一次轮询的时间。
-constexpr int kPollTimeMs = 1000;
+constexpr int64_t kPollTimeNs = 1000LL * 1000 * 1000;
 thread_local EventLoop *t_loopInThisThread = nullptr;
 
 EventLoop::EventLoop()
@@ -91,6 +98,10 @@ EventLoop::EventLoop()
     }
     t_loopInThisThread = this;
     activeChannels_.reserve(256);
+#if defined(__linux__) && defined(BH_TRANTOR_BENCH_READY_LIMIT)
+    scheduling_.readyBatchLimit = BH_TRANTOR_BENCH_READY_LIMIT;
+    poller_->setReadyBatchLimit(scheduling_.readyBatchLimit);
+#endif
 #ifdef __linux__
     wakeupChannelPtr_->setRawCallbacks(
         this, [](void *owner) { static_cast<EventLoop *>(owner)->wakeupRead(); },
@@ -114,7 +125,7 @@ EventLoop::EventLoop()
     poller_->setEventCallback([this](uint64_t event) {
         assert(event == 1);
         // Windows 没有单独的唤醒 fd，通知在 poll 阶段消费，消费后立即允许下一次写入。
-        wakeupPending_.exchange(false, std::memory_order_acq_rel);
+        wakeupPending_.exchange(false, std::memory_order_seq_cst);
     });
 #endif
 }
@@ -219,6 +230,15 @@ void EventLoop::clearRemoved() noexcept
     removedCount_ = 0;
 }
 
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+void EventLoop::setAdaptiveReadyBatch(bool enabled)
+{
+    assertInLoopThread();
+    scheduling_.adaptiveReadyBatch = enabled;
+    poller_->setAdaptiveReadyBatch(enabled);
+}
+
+#endif
 bool EventLoop::setSchedulingOptions(const SchedulingOptions &options)
 {
     if (!isInLoopThread() || looping_.load(std::memory_order_acquire) ||
@@ -227,6 +247,9 @@ bool EventLoop::setSchedulingOptions(const SchedulingOptions &options)
         return false;
     scheduling_ = options;
     poller_->setReadyBatchLimit(options.readyBatchLimit);
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    poller_->setAdaptiveReadyBatch(options.adaptiveReadyBatch);
+#endif
     return true;
 }
 void EventLoop::quit()
@@ -303,21 +326,53 @@ void EventLoop::loop()
         while (!quit_.load(std::memory_order_acquire))
         {
             activeChannels_.clear();
-#ifdef __linux__
-            poller_->poll(pendingFunctions ? 0 : kPollTimeMs, &activeChannels_);
+            int64_t pollTimeoutNs = pendingFunctions
+                                        ? 0
+                                        : std::min<int64_t>(timerQueue_->getTimeoutNs(), kPollTimeNs);
+            // 事件循环忙时不写唤醒 fd：阻塞前发布 polling_ 并消费 pending，
+            // 生产者入队后看到 polling_ 才写 fd，避免高并发下每次回包一次 eventfd 往返。
+            bool blockingPoll = false;
+            if (!pendingFunctions && pollTimeoutNs > 0)
+            {
+                if (quit_.load(std::memory_order_acquire) ||
+                    !localFuncs_.empty() || hasRemoteTasks())
+                {
+                    pollTimeoutNs = 0;
+                }
+                else
+                {
+                    polling_.store(true, std::memory_order_seq_cst);
+                    if (wakeupPending_.exchange(false, std::memory_order_seq_cst) ||
+                        quit_.load(std::memory_order_acquire) ||
+                        !localFuncs_.empty() || hasRemoteTasks())
+                    {
+                        polling_.store(false, std::memory_order_relaxed);
+                        pollTimeoutNs = 0;
+                    }
+                    else
+                    {
+                        blockingPoll = true;
+                    }
+                }
+            }
+            poller_->pollNs(pollTimeoutNs, &activeChannels_);
+            if (blockingPoll)
+                polling_.store(false, std::memory_order_relaxed);
+            loopNow_ = std::chrono::steady_clock::now();
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+            auto *epoll = static_cast<EpollPoller *>(poller_.get());
+            const size_t readyCount = static_cast<size_t>(epoll->readyCount());
 #else
-            poller_->poll(pendingFunctions ? 0 :
-                              static_cast<int>(std::min<int64_t>(timerQueue_->getTimeout(), kPollTimeMs)),
-                          &activeChannels_);
+            const size_t readyCount = activeChannels_.size();
 #endif
             if (scheduling_.adaptiveIoBudgets)
             {
-                ioReadyCount_ = activeChannels_.size();
+                ioReadyCount_ = readyCount;
                 ioTaskPressure_ = !localFuncs_.empty() || hasRemoteTasks();
             }
             { // Timers and queued tasks can remove channels from this poll.
                 eventHandling_ = true;
-                if (activeChannels_.size() >= 32)
+                if (readyCount >= 32)
                     dispatchStart_ = std::chrono::steady_clock::now();
                 dispatchedSinceYield_ = 0;
                 auto dispatchCleanup = makeScopeExit([this] {
@@ -325,14 +380,38 @@ void EventLoop::loop()
                     eventHandling_ = false;
                     clearRemoved();
                 });
-#ifndef __linux__
                 timerQueue_->processTimers();
-#endif
                 BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
-                for (auto *channel : activeChannels_)
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+                const auto *events = epoll->readyEvents();
+                for (size_t i = 0; i < readyCount; ++i)
                 {
-                    if (!dispatchChannel(channel)) break;
+#if BH_TRANTOR_PREFETCH_DISTANCE > 0
+                    constexpr size_t distance = BH_TRANTOR_PREFETCH_DISTANCE;
+                    if (i + distance < readyCount)
+                    {
+                        auto *next = static_cast<Channel *>(events[i + distance].data.ptr);
+                        // The address may have been removed by an earlier callback.
+                        if (!removedCount_ || !wasRemoved(next))
+                        {
+                            __builtin_prefetch(next, 0, 1);
+                            if (const void *owner = next->tcpRawOwner())
+                                TcpConnectionImpl::prefetchHot(owner);
+                        }
+                    }
+#endif
+                    auto *channel = static_cast<Channel *>(events[i].data.ptr);
+                    if (!dispatchChannel(channel, static_cast<int>(events[i].events))) break;
                 }
+#else
+                for (const auto &ready : activeChannels_)
+                {
+                    // Do not read revents from a removed channel.
+                    if (removedCount_ && wasRemoved(ready.channel)) continue;
+                    const int revents = ready.revents < 0 ? ready.channel->revents() : ready.revents;
+                    if (!dispatchChannel(ready.channel, revents)) break;
+                }
+#endif
                 BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
             }
             // std::cout << "looping" << endl;
@@ -358,7 +437,6 @@ void EventLoop::loop()
     {
         f();
     }
-    t_loopInThisThread = nullptr;
     // Throw the exception from the end
     if (loopException)
     {
@@ -366,13 +444,13 @@ void EventLoop::loop()
         std::rethrow_exception(loopException);
     }
 }
-bool EventLoop::dispatchChannel(Channel *channel)
+bool EventLoop::dispatchChannel(Channel *channel, int revents)
 {
     if (quit_.load(std::memory_order_relaxed)) return false;
     if (removedCount_ && wasRemoved(channel))
         return true;
     currentActiveChannel_ = channel;
-    channel->handleEvent();
+    channel->handleEvent(revents);
     currentActiveChannel_ = nullptr;
     // Sample the clock and queue only every 32 callbacks on the hot path.
     if (++dispatchedSinceYield_ < 32) return true;
@@ -384,9 +462,7 @@ bool EventLoop::dispatchChannel(Channel *channel)
         // Removals remain tracked for the whole batch, including tasks run
         // between slices.
         doRunInLoopFuncs();
-#ifndef __linux__
         timerQueue_->processTimers();
-#endif
         dispatchStart_ = std::chrono::steady_clock::now();
     }
     dispatchedSinceYield_ = 0;
@@ -405,12 +481,11 @@ void EventLoop::queueInLoop(const Func &cb)
     task.enqueued = std::chrono::steady_clock::now();
     diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (isInLoopThread()) localFuncs_.push_back(std::move(task));
+    const bool inLoop = isInLoopThread();
+    if (inLoop) localFuncs_.push_back(std::move(task));
     else funcs_.enqueue(std::move(task));
-    if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
-    {
+    if (!inLoop)
         wakeup();
-    }
 }
 void EventLoop::queueInLoop(Func &&cb)
 {
@@ -419,17 +494,34 @@ void EventLoop::queueInLoop(Func &&cb)
     task.enqueued = std::chrono::steady_clock::now();
     diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (isInLoopThread()) localFuncs_.push_back(std::move(task));
+    const bool inLoop = isInLoopThread();
+    if (inLoop) localFuncs_.push_back(std::move(task));
     else funcs_.enqueue(std::move(task));
-    if (!isInLoopThread() || !looping_.load(std::memory_order_acquire))
-    {
+    if (!inLoop)
         wakeup();
-    }
 }
 
 void EventLoop::queueConnectionDestruction(const TcpConnectionPtr &connection)
 {
-    std::lock_guard lock(destructionMutex_);
+    if (isInLoopThread())
+    {
+        localDestructions_.push_back(connection);
+        if (!localDestructionScheduled_)
+        {
+            try
+            {
+                queueInLoop([this] { drainLocalDestructions(); });
+                localDestructionScheduled_ = true;
+            }
+            catch (...)
+            {
+                localDestructions_.pop_back();
+                throw;
+            }
+        }
+        return;
+    }
+    SmartLock::Guard lock(destructionMutex_);
     pendingDestructions_.push_back(connection);
     if (!destructionScheduled_)
     {
@@ -446,12 +538,29 @@ void EventLoop::queueConnectionDestruction(const TcpConnectionPtr &connection)
     }
 }
 
+void EventLoop::drainLocalDestructions()
+{
+    std::array<TcpConnectionPtr, 64> batch;
+    size_t count = 0;
+    while (count < batch.size() && localDestructionIndex_ < localDestructions_.size())
+        batch[count++] = std::move(localDestructions_[localDestructionIndex_++]);
+    if (localDestructionIndex_ == localDestructions_.size())
+    {
+        localDestructions_.clear();
+        localDestructionIndex_ = 0;
+        localDestructionScheduled_ = false;
+    }
+    else
+        queueInLoop([this] { drainLocalDestructions(); });
+    for (size_t i = 0; i < count; ++i) batch[i]->connectDestroyed();
+}
+
 void EventLoop::drainConnectionDestructions()
 {
     std::array<TcpConnectionPtr, 64> batch;
     size_t count = 0;
     {
-        std::lock_guard lock(destructionMutex_);
+        SmartLock::Guard lock(destructionMutex_);
         while (count < batch.size() && destructionIndex_ < pendingDestructions_.size())
             batch[count++] = std::move(pendingDestructions_[destructionIndex_++]);
         if (destructionIndex_ == pendingDestructions_.size())
@@ -550,7 +659,9 @@ bool EventLoop::doRunInLoopFuncs(bool drainAll)
     // follows a full batch even if the queue becomes empty at the boundary.
     static constexpr size_t kMaxTasksPerTurn = 1024;
     size_t processed = 0;
-    const auto start = std::chrono::steady_clock::now();
+    // 单任务批次常见于跨线程回包：只有确认还有后续任务时才采样预算时钟。
+    bool budgetStarted = false;
+    std::chrono::steady_clock::time_point budgetStart{};
     callingFuncs_ = true;
     {
         // Assure the flag is cleared even if func throws
@@ -603,12 +714,27 @@ bool EventLoop::doRunInLoopFuncs(bool drainAll)
 #ifdef BH_TRANTOR_IO_DIAGNOSTICS
             ++batch;
 #endif
-            if (!drainAll && (processed == kMaxTasksPerTurn ||
-                ((processed == 1 || processed % 16 == 0) &&
-                 std::chrono::steady_clock::now() - start >= scheduling_.taskBudget)))
+            if (!drainAll)
             {
-                TRANTOR_IO_MAX(maxTaskBatch, batch);
-                return true;
+                if (processed == kMaxTasksPerTurn)
+                {
+                    TRANTOR_IO_MAX(maxTaskBatch, batch);
+                    return true;
+                }
+                if (localRemaining > 0 || remoteIndex_ < remoteCount_ || hasRemoteTasks())
+                {
+                    if (!budgetStarted)
+                    {
+                        budgetStart = std::chrono::steady_clock::now();
+                        budgetStarted = true;
+                    }
+                    else if (processed % 16 == 0 &&
+                             std::chrono::steady_clock::now() - budgetStart >= scheduling_.taskBudget)
+                    {
+                        TRANTOR_IO_MAX(maxTaskBatch, batch);
+                        return true;
+                    }
+                }
             }
         }
         TRANTOR_IO_MAX(maxTaskBatch, batch);
@@ -622,7 +748,13 @@ void EventLoop::wakeup()
 #ifdef BH_TRANTOR_IO_DIAGNOSTICS
     diagnosticWakeups_.fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (wakeupPending_.exchange(true, std::memory_order_acq_rel))
+    if (wakeupPending_.exchange(true, std::memory_order_seq_cst))
+    {
+        return;
+    }
+    // 事件循环正在分发事件/执行任务（未阻塞 poll）时无需系统调用：
+    // pending 已置位，循环下一次阻塞前会消费它并用 0 超时 poll 处理任务。
+    if (!polling_.load(std::memory_order_seq_cst))
     {
         return;
     }
@@ -684,7 +816,7 @@ void EventLoop::wakeupRead()
     // 先清除标记再交给调用方处理队列：
     // 清除前入队的任务会在本轮 doRunInLoopFuncs 中排空；
     // 清除后入队的任务会看到 false 并重新写入唤醒 fd，因此不会丢失唤醒。
-    wakeupPending_.exchange(false, std::memory_order_acq_rel);
+    wakeupPending_.exchange(false, std::memory_order_seq_cst);
     if (ret < 0)
         LOG_SYSERR << "wakeup read error";
 }

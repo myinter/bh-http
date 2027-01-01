@@ -57,7 +57,11 @@ void Channel::update()
 
 void Channel::handleEvent()
 {
-    // LOG_TRACE<<"revents_="<<revents_;
+    handleEvent(revents_);
+}
+void Channel::handleEvent(int revents)
+{
+    // LOG_TRACE<<"revents="<<revents;
     if (events_ == kNoneEvent)
         return;
     if (tied_)
@@ -65,41 +69,54 @@ void Channel::handleEvent()
         std::shared_ptr<void> guard = tie_.lock();
         if (guard)
         {
-            handleEventSafely();
+            handleEventSafely(revents);
         }
     }
     else
     {
-        handleEventSafely();
+        handleEventSafely(revents);
     }
 }
 void Channel::handleEventSafely()
 {
+    handleEventSafely(revents_);
+}
+void Channel::handleEventSafely(int revents)
+{
+#ifdef BH_TRANTOR_PURE_READ_DISPATCH
+    // Exact match only: error, hangup, half close and writable events must
+    // still run through the ordered generic dispatch below.
+    if (revents == POLLIN && rawOwner_ && rawRead_) [[likely]]
+    {
+        rawRead_(rawOwner_);
+        return;
+    }
+#endif
     if (rawOwner_)
     {
-        if ((revents_ & POLLHUP) && !(revents_ & POLLIN))
+        if ((revents & POLLHUP) && !(revents & POLLIN))
         {
             if (rawClose_)
                 rawClose_(rawOwner_);
         }
-        if (revents_ & (POLLNVAL | POLLERR))
+        if (revents & (POLLNVAL | POLLERR))
         {
             if (rawError_)
                 rawError_(rawOwner_);
         }
 #ifdef __linux__
-        if (revents_ & (POLLIN | POLLPRI | POLLRDHUP))
+        if (revents & (POLLIN | POLLPRI | POLLRDHUP))
 #else
-        if (revents_ & (POLLIN | POLLPRI))
+        if (revents & (POLLIN | POLLPRI))
 #endif
         {
             if (rawRead_)
                 rawRead_(rawOwner_);
         }
 #ifdef _WIN32
-        if ((revents_ & POLLOUT) && !(revents_ & POLLHUP))
+        if ((revents & POLLOUT) && !(revents & POLLHUP))
 #else
-        if (revents_ & POLLOUT)
+        if (revents & POLLOUT)
 #endif
         {
             if (rawWrite_)
@@ -115,29 +132,29 @@ void Channel::handleEventSafely()
         generic.event();
         return;
     }
-    if ((revents_ & POLLHUP) && !(revents_ & POLLIN))
+    if ((revents & POLLHUP) && !(revents & POLLIN))
     {
         if (generic.close)
             generic.close();
     }
-    if (revents_ & (POLLNVAL | POLLERR))
+    if (revents & (POLLNVAL | POLLERR))
     {
         if (generic.error)
             generic.error();
     }
 #ifdef __linux__
-    if (revents_ & (POLLIN | POLLPRI | POLLRDHUP))
+    if (revents & (POLLIN | POLLPRI | POLLRDHUP))
 #else
-    if (revents_ & (POLLIN | POLLPRI))
+    if (revents & (POLLIN | POLLPRI))
 #endif
     {
         if (generic.read)
             generic.read();
     }
 #ifdef _WIN32
-    if ((revents_ & POLLOUT) && !(revents_ & POLLHUP))
+    if ((revents & POLLOUT) && !(revents & POLLHUP))
 #else
-    if (revents_ & POLLOUT)
+    if (revents & POLLOUT)
 #endif
     {
         if (generic.write)

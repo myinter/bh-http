@@ -87,9 +87,7 @@ void PollPoller::fillActiveChannels(int numEvents,
             assert(ch != channels_.end());
             Channel* channel = ch->second;
             assert(channel->fd() == pfd.fd);
-            channel->setRevents(pfd.revents);
-            // pfd.revents = 0;
-            activeChannels->push_back(channel);
+            activeChannels->push_back(ReadyEvent{channel, pfd.revents});
 
             processedEvents++;
             if (processedEvents == numEvents)

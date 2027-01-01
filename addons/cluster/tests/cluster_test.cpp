@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "bh_cluster/ClusterFrame.hpp"
 #include "bh_cluster/ClusterRpc.hpp"
 #include "bh_cluster/ConsistentHashRing.hpp"
@@ -13,7 +14,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,12 +60,12 @@ public:
 
     void sendShared(const std::shared_ptr<const PooledString>& payload, bool) override {
         if (!payload) return;
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         received.emplace_back(payload->view());
     }
 
     void send(std::string_view payload, bool) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         received.emplace_back(payload);
     }
 
@@ -77,7 +77,7 @@ public:
     // Check whether this mock client has received an exact message payload.
     // 检查该模拟客户端是否已经收到了指定内容的推送消息。
     bool hasMessage(std::string_view msg) const {
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         for (const auto& r : received) {
             if (r == msg) return true;
         }
@@ -87,7 +87,7 @@ public:
 private:
     std::uint64_t id_;
     std::atomic<bool> open_{true};
-    mutable std::mutex mu_;
+    mutable SmartLock mu_;
     std::vector<std::string> received;
 };
 

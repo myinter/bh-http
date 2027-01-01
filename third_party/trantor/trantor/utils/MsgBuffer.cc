@@ -34,7 +34,7 @@ namespace
 // Connection settings and capacity_ include the prefix. initCap_ and the
 // constructor argument count only writable bytes.
 constexpr size_t kRetainMinPayload = 512 - MsgBuffer::kBufferOffset;
-constexpr size_t kRetainBytes = 16 * 1024;
+constexpr size_t kRetainBytes = 64 * 1024;
 constexpr size_t kRetainPayload = kRetainBytes - MsgBuffer::kBufferOffset;
 }  // namespace
 
@@ -268,7 +268,7 @@ void MsgBuffer::retrieve(size_t len)
     }
     head_ += len;
 }
-void MsgBuffer::retrieveAll()
+void MsgBuffer::shrinkOversized()
 {
     const size_t baseThreshold = initCap_ * 2 + kBufferOffset;
     const size_t shrinkThreshold = initCap_ >= kRetainMinPayload
@@ -287,9 +287,34 @@ void MsgBuffer::retrieveAll()
         {
         }
     }
-    tail_ = head_ = capacity_ == 0 ? 0 : kBufferOffset;
 }
-ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t maxBytes)
+ssize_t MsgBuffer::readIntoPreparedBuffer(int fd, size_t maxBytes,
+                                            size_t *offered, int *error)
+{
+    // This entry point never allocates, compacts, or consumes existing input.
+    if (!isPreparedForRead() || !maxBytes)
+    {
+        *offered = 0;
+        return 0;
+    }
+    const size_t count = std::min({writableBytes(), maxBytes,
+                                   static_cast<size_t>(std::numeric_limits<int>::max())});
+    *offered = count;
+#ifdef _WIN32
+    const int n = ::recv(fd, begin() + tail_,
+                         static_cast<int>(count), 0);
+    if (n < 0) *error = ::WSAGetLastError();
+#else
+    const ssize_t n = ::read(fd, begin() + tail_, count);
+    if (n < 0) *error = errno;
+#endif
+    TRANTOR_IO_READ(n, count, n < 0 ? *error : 0);
+    if (n > 0) tail_ += static_cast<size_t>(n);
+    return n;
+}
+
+ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t maxBytes,
+                          size_t firstPayloadCapacity)
 {
     // 直接把数据读进 MsgBuffer 自身的连续空间，不再先读到 8 KiB 栈缓冲再 append：
     // 既消除溢出部分的二次拷贝，也避免普通请求每次都要先分配一块临时缓冲区的思路。
@@ -312,7 +337,14 @@ ssize_t MsgBuffer::readFd(int fd, int *retErrno, size_t *offeredBytes, size_t ma
         const size_t configuredTotal =
             (initCap_ > 0 ? initCap_ : (MsgBuffer::kDefaultInitialReadBufferBytes - kBufferOffset)) +
             kBufferOffset;
-        const size_t firstTotal = std::min(configuredTotal, MsgBuffer::kFirstReadCapacity);
+        size_t firstTotal = std::min(configuredTotal, MsgBuffer::kFirstReadCapacity);
+        if (firstPayloadCapacity > 0)
+        {
+            // 有持续读满历史的连接直接按目标容量首读，避免先小块再溢出拷贝/扩容。
+            const size_t hintTotal =
+                std::min(firstPayloadCapacity, kRetainPayload) + kBufferOffset;
+            firstTotal = std::max(firstTotal, hintTotal);
+        }
         allocateStorage(firstTotal);
         head_ = kBufferOffset;
         tail_ = kBufferOffset;

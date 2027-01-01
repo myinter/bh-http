@@ -152,12 +152,26 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
      * @param cb The callback is called when some data is received on a
      * connection to the server.
      */
+    // Configure before start. Borrowed callbacks may acquire an owningHandle()
+    // when handing the connection to asynchronous or user code.
+    void setBorrowedReceiveCallback(std::function<void(TcpConnection &, MsgBuffer *)> cb)
+    {
+        borrowedReceiveCallback_ = std::move(cb);
+        connectionCallbacks_->borrowedContext = this;
+        connectionCallbacks_->borrowedRecv = [](void *p, TcpConnection &c, MsgBuffer *b) {
+            static_cast<TcpServer *>(p)->borrowedReceiveCallback_(c, b);
+        };
+    }
     void setRecvMessageCallback(const RecvMessageCallback &cb)
     {
+        connectionCallbacks_->borrowedRecv = nullptr;
+        connectionCallbacks_->borrowedContext = nullptr;
         recvMessageCallback_ = cb;
     }
     void setRecvMessageCallback(RecvMessageCallback &&cb)
     {
+        connectionCallbacks_->borrowedRecv = nullptr;
+        connectionCallbacks_->borrowedContext = nullptr;
         recvMessageCallback_ = std::move(cb);
     }
 
@@ -310,6 +324,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     PooledHashMap<TcpConnectionPtr, uint8_t> connSet_{BlockMemPool::global()};
     std::shared_ptr<TcpCallbacks> connectionCallbacks_;
     RecvMessageCallback recvMessageCallback_;
+    std::function<void(TcpConnection &, MsgBuffer *)> borrowedReceiveCallback_;
     ConnectionCallback connectionCallback_;
     WriteCompleteCallback writeCompleteCallback_;
 

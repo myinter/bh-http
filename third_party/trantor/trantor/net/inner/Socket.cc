@@ -262,13 +262,21 @@ int Socket::getSocketError()
     }
 }
 
-Socket::~Socket()
+void Socket::closeFd()
 {
-    LOG_TRACE << "Socket deconstructed:" << sockFd_;
     if (sockFd_ >= 0)
+    {
 #ifndef _WIN32
-        close(sockFd_);
+        ::close(sockFd_);
 #else
         closesocket(sockFd_);
 #endif
+        sockFd_ = -1;
+    }
+}
+
+Socket::~Socket()
+{
+    LOG_TRACE << "Socket deconstructed:" << sockFd_;
+    closeFd();
 }

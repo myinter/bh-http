@@ -69,6 +69,9 @@ public:
 private:
     friend class Server;
     static void withWriteBatch(trantor::TcpConnection *socket, const std::function<void()> &read);
+    // 裸函数版本：供 TLS 读作用域等热路径复用，不构造 std::function。
+    static void withWriteBatchRaw(trantor::TcpConnection *socket,
+                                  void (*read)(void *), void *context);
     bool onOwnedData(trantor::MsgBuffer& buffer, const bh_net::ChannelPtr& owner);
     bool drainFrames(trantor::MsgBuffer& buffer, const bh_net::ChannelPtr& owner);
     std::atomic<std::size_t> posted_{0};

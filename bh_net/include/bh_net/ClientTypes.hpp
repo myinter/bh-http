@@ -1,5 +1,6 @@
 #pragma once
 
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "bh_net/Runtime.hpp"
 #include <trantor/net/EventLoop.h>
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
@@ -13,7 +14,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <thread>
 #include <type_traits>
@@ -195,7 +195,7 @@ public:
             if (self->isCompleted()) return;
             const auto id = loop->runAtSteady(when, std::move(cb));
             {
-                std::lock_guard lock(self->mu_);
+                SmartLock::Guard lock(self->mu_);
                 if (!self->completed_) {
                     self->deadlineLoop_ = loop;
                     self->deadline_ = id;
@@ -212,7 +212,7 @@ public:
         detail::CoroutineContext resumeContext{};
         bool hasResumeContext = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            SmartLock::Guard lock(mu_);
             if (completed_) return false;
             completed_ = true;
             result_ = std::move(res);
@@ -239,13 +239,13 @@ public:
     }
 
     bool isCompleted() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         return completed_;
     }
 
     // Returns true if suspended (not yet completed); false if already completed synchronously.
     bool suspend(std::coroutine_handle<> h, EventLoop* originLoop) {
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         if (completed_) return false;
         waiter_ = h;
         originLoop_ = originLoop;
@@ -260,12 +260,12 @@ public:
     }
 
     Result takeResult() {
-        std::lock_guard<std::mutex> lock(mu_);
+        SmartLock::Guard lock(mu_);
         return std::move(result_);
     }
 
 private:
-    mutable std::mutex mu_;
+    mutable SmartLock mu_;
     trantor::EventLoop* deadlineLoop_ = nullptr;
     trantor::TimerId deadline_ = 0;
     bool completed_ = false;
@@ -426,7 +426,7 @@ public:
         }
         // A worker may request shutdown, but a different thread must join it.
         if (onWorkerThread()) return;
-        std::lock_guard<std::mutex> joinGuard(joinMutex_);
+        SmartLock::Guard joinGuard(joinMutex_);
         for (auto& worker : workers_)
             if (worker.joinable()) worker.join();
     }
@@ -434,7 +434,7 @@ public:
 private:
     bool pinned_;
     std::size_t maxQueuedJobs_, maxQueuedBytes_;
-    std::mutex joinMutex_;
+    SmartLock joinMutex_;
     PooledVector<SegmentedUniquePtr<Queue>> queues_{BlockMemPool::global()};
     PooledVector<std::thread> workers_{BlockMemPool::global()};
 };

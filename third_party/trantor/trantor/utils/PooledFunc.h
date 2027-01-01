@@ -13,7 +13,7 @@ namespace trantor
 // Copyable void() callable with configurable inline storage and
 // SegmentedObjectPool fallback via make_segmented_shared for larger callables
 // (avoids BlockMemPool::global()).
-template <std::size_t InlineBytes = 32>
+template <std::size_t InlineBytes = 64>
 class BasicPooledFunc
 {
     static constexpr std::size_t kInlineBytes = InlineBytes;

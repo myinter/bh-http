@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "bh_net/UdpClient.hpp"
@@ -6,7 +7,6 @@
 
 #include <atomic>
 #include <deque>
-#include <mutex>
 #include <vector>
 
 #ifdef _WIN32
@@ -48,7 +48,7 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
     PooledVector<char> recvBuf{BlockMemPool::global()};
     std::atomic<bool> closed{false};
 
-    std::mutex mu;
+    SmartLock mu;
     PooledDeque<std::shared_ptr<ClientOpState<PooledString>>> waiters;
 
     Impl(trantor::EventLoop* l, std::string_view host, std::uint16_t port, std::size_t maxBytes)
@@ -82,7 +82,7 @@ struct UdpClient::Impl : std::enable_shared_from_this<Impl> {
                                   BlockMemPool::global());
                 std::shared_ptr<ClientOpState<PooledString>> waiter;
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     while (!self->waiters.empty()) {
                         auto candidate = std::move(self->waiters.front());
                         self->waiters.pop_front();
@@ -140,12 +140,12 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                     return;
                 }
                 {
-                    std::lock_guard<std::mutex> lock(self->mu);
+                    SmartLock::Guard lock(self->mu);
                     self->waiters.push_back(st);
                 }
                 if (!self->sendOnLoop(data.view())) {
                     {
-                        std::lock_guard lock(self->mu);
+                        SmartLock::Guard lock(self->mu);
                         self->waiters.eraseValue(st);
                     }
                     st->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectFailed));
@@ -155,7 +155,7 @@ ClientAwaitable<PooledString> UdpClient::request(std::string_view datagram,
                     const double sec = std::chrono::duration<double>(timeout).count();
                     st->armDeadline(self->loop, sec, [st, weak = self->weak_from_this()]() {
                         if (auto owner = weak.lock()) {
-                            std::lock_guard lock(owner->mu);
+                            SmartLock::Guard lock(owner->mu);
                             if (!owner->waiters.eraseValue(st)) return;
                         }
                         st->tryComplete(ClientResult<PooledString>::fail(ClientError::Timeout));
@@ -169,7 +169,7 @@ void UdpClient::close() {
     if (impl_->closed.exchange(true, std::memory_order_acq_rel)) return;
     PooledDeque<std::shared_ptr<ClientOpState<PooledString>>> pending;
     {
-        std::lock_guard<std::mutex> lock(impl_->mu);
+        SmartLock::Guard lock(impl_->mu);
         pending.swap(impl_->waiters);
     }
     for (auto& w : pending) w->tryComplete(ClientResult<PooledString>::fail(ClientError::ConnectionClosed));

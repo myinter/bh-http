@@ -299,6 +299,13 @@ namespace bh_http
         read();
     }
 
+    void WebSocketConnection::withWriteBatchRaw(trantor::TcpConnection *socket,
+                                                 void (*read)(void *), void *context)
+    {
+        WriteBatch batch(socket);
+        read(context);
+    }
+
     WebSocketConnection::WebSocketConnection(std::uint64_t id,
                                              trantor::TcpConnectionPtr conn,
                                              WebSocketHandlers handlers,
@@ -431,9 +438,8 @@ namespace bh_http
                 if (!binary && handlers_.onJson) {
                     bh_net::ChannelPtr fallback;
                     if (!owner) fallback = shared_from_this();
-                    std::optional<WriteBatch> batch;
-                    if (!WriteBatch::active || WriteBatch::active->socket != conn_.get())
-                        batch.emplace(conn_.get());
+                    if (WriteBatch::active && WriteBatch::active->socket != conn_.get())
+                        WriteBatch::active->flush();
                     handlers_.onJson(owner ? owner : fallback, bh_net::json::parse({payload, len}));
                     return true;
                 }
@@ -475,8 +481,9 @@ namespace bh_http
         // A callback may retain its own copy or close the connection.
         bh_net::ChannelPtr channel;
         std::optional<WriteBatch> batch;
-        if (!WriteBatch::active || WriteBatch::active->socket != conn_.get())
-            batch.emplace(conn_.get());
+        if (WriteBatch::active && WriteBatch::active->socket != conn_.get())
+            WriteBatch::active->flush();
+        bool firstFrame = true;
         // retrieveAll() may release an oversized block. Mark the last frame
         // consumed immediately, but keep its decoded view alive through dispatch.
         struct DeferredReset {
@@ -499,6 +506,10 @@ namespace bh_http
         };
         while (buffer.readableBytes() >= 2)
         {
+            if (!firstFrame && !batch &&
+                (!WriteBatch::active || WriteBatch::active->socket != conn_.get()))
+                batch.emplace(conn_.get());
+            firstFrame = false;
             const auto *data = reinterpret_cast<const unsigned char *>(buffer.peek());
             const std::size_t readable = buffer.readableBytes();
             ParsedFrameHeader frame;
@@ -696,8 +707,11 @@ namespace bh_http
 
     void WebSocketConnection::sendFrame(std::uint8_t opcode, std::string_view payload)
     {
-        if (!conn_ || !conn_->connected())
+        if (!conn_)
             return;
+#ifdef BH_HTTP_LEGACY_SEND_CHECKS
+        if (!conn_->connected()) return;
+#endif
         const auto len = payload.size();
         const std::size_t headerLen = frameHeaderSize(len);
         auto *batch = WriteBatch::active;
@@ -707,39 +721,83 @@ namespace bh_http
             batch->flush();
             batch = nullptr;
         }
+#ifdef BH_HTTP_LEGACY_SEND_CHECKS
         if (!batch && !conn_->getLoop()->isInLoopThread()) {
             postFrame(opcode, payload);
             return;
         }
-        // No batch for a single short message. The transport copies any
-        // unsent tail (and takes its own copy when called from a Worker).
-        if (!batch && len <= 125)
-        {
-            if (maxPendingWriteBytes_ && pendingBytes(conn_.get()) + 2 + len > maxPendingWriteBytes_)
-            {
+        if (!batch && len <= 125) {
+            if (maxPendingWriteBytes_ && pendingBytes(conn_.get()) + 2 + len > maxPendingWriteBytes_) {
                 conn_->forceClose();
                 return;
             }
 #if defined(BH_HTTP_WS_ECHO_HEADROOM) && !defined(BH_HTTP_WS_DISABLE_ECHO_HEADROOM)
-            if ((opcode == 1 || opcode == 2) && (EchoView::active) &&
+            if ((opcode == 1 || opcode == 2) && EchoView::active &&
                 EchoView::active->socket == conn_.get() &&
                 EchoView::active->payload.data() == payload.data() &&
-                EchoView::active->payload.size() == len)
-            {
-                char *frame = EchoView::active->frame;
-                frame[0] = static_cast<char>(0x80 | opcode);
-                frame[1] = static_cast<char>(len);
-                conn_->send(frame, 2 + len);
+                EchoView::active->payload.size() == len) {
+                char *head = EchoView::active->frame;
+                head[0] = static_cast<char>(0x80 | opcode);
+                head[1] = static_cast<char>(len);
+                conn_->send(head, 2 + len);
                 return;
             }
 #endif
             char frame[127];
             frame[0] = static_cast<char>(0x80 | opcode);
             frame[1] = static_cast<char>(len);
-            if (len)
-                std::memcpy(frame + 2, payload.data(), len);
+            if (len) std::memcpy(frame + 2, payload.data(), len);
             BH_TRAFFIC_ADD(copiedBytes, len);
             conn_->send(frame, 2 + len);
+            return;
+        }
+#else
+        if ((!batch || batch->socket != conn_.get()) && len <= 125)
+        {
+            // The checked send owns the thread and connection checks. An
+            // off-loop frame must still use the posted ownership path.
+            if (maxPendingWriteBytes_)
+            {
+                if (!conn_->getLoop()->isInLoopThread())
+                {
+                    if (conn_->connected()) postFrame(opcode, payload);
+                    return;
+                }
+                if (pendingBytes(conn_.get()) + 2 + len > maxPendingWriteBytes_)
+                {
+                    conn_->forceClose();
+                    return;
+                }
+            }
+            char frame[127];
+            frame[0] = static_cast<char>(0x80 | opcode);
+            frame[1] = static_cast<char>(len);
+#if defined(BH_HTTP_WS_ECHO_HEADROOM) && !defined(BH_HTTP_WS_DISABLE_ECHO_HEADROOM)
+            if ((opcode == 1 || opcode == 2) && EchoView::active &&
+                EchoView::active->socket == conn_.get() &&
+                EchoView::active->payload.data() == payload.data() &&
+                EchoView::active->payload.size() == len)
+            {
+                char *head = EchoView::active->frame;
+                head[0] = frame[0];
+                head[1] = frame[1];
+                if (conn_->sendInLoopChecked(head, 2 + len) == trantor::SendResult::WrongThread)
+                    postFrame(opcode, payload);
+                return;
+            }
+#endif
+            if (len) std::memcpy(frame + 2, payload.data(), len);
+            BH_TRAFFIC_ADD(copiedBytes, len);
+            if (conn_->sendInLoopChecked(frame, 2 + len) == trantor::SendResult::WrongThread)
+            {
+                if (conn_->connected()) postFrame(opcode, payload);
+            }
+            return;
+        }
+#endif
+        if (!conn_->connected()) return;
+        if (!batch && !conn_->getLoop()->isInLoopThread()) {
+            postFrame(opcode, payload);
             return;
         }
         if (batch && headerLen + len > WriteBatch::kCapacity - batch->used)

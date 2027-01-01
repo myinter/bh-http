@@ -48,7 +48,7 @@ private:
         return actual == NodeRole::Both || wanted == NodeRole::Both || actual == wanted;
     }
 
-    mutable RWSmartLock lock_;
+    mutable RWSmartLock lock_{true, 20};
     PooledHashMap<PooledString, NodeInfo, std::hash<std::string_view>> nodes_{
         BlockMemPool::global()};
     HealthCallback onHealthChange_;

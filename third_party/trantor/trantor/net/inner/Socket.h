@@ -102,6 +102,8 @@ class Socket : NonCopyable
     {
         return sockFd_;
     }
+    /// Close the underlying descriptor early (idempotent).
+    void closeFd();
     static struct sockaddr_in6 getLocalAddr(int sockfd);
     static struct sockaddr_in6 getPeerAddr(int sockfd);
 

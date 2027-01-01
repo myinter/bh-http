@@ -146,7 +146,7 @@ public:
     static std::string formatPrometheus(const MetricsSnapshot& snap);
 
 private:
-    mutable SmartLock mu_;
+    mutable SmartLock mu_{true, 100};
     std::vector<std::shared_ptr<TlsMetricsSlot>> slots_;
 };
 

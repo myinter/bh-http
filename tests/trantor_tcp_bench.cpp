@@ -1,4 +1,5 @@
 // Linux loopback transport comparison. This executable is never part of a server build.
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/EventLoop.h>
 #include <trantor/net/IoDiagnostics.h>
 #include <trantor/net/TcpServer.h>
@@ -16,9 +17,7 @@
 #include <iostream>
 #include <fstream>
 #include <iterator>
-#include <latch>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,7 +35,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 std::atomic<bool> stopping{false};
-std::mutex printLock;
+SmartLock printLock;
 constexpr size_t kTurnBytes = 64 * 1024;
 constexpr size_t kQueueLimit = 1024 * 1024;
 
@@ -65,11 +64,17 @@ std::string responseFor(const char *data, size_t req, size_t res) {
 }
 void printStats(size_t loop, uint64_t requests, uint64_t accepted, uint64_t peak,
                 const trantor::io_diagnostics::Counters &c) {
-    std::lock_guard lock(printLock);
+    SmartLock::Guard lock(printLock);
     std::cout << "STATS {\"loop\":" << loop << ",\"requests\":" << requests
               << ",\"accepted\":" << accepted << ",\"peak_connections\":" << peak
               << ",\"diagnostics\":" << (trantor::io_diagnostics::enabled() ? "true" : "false")
               << ",\"polls\":" << c.polls << ",\"ready\":" << c.ready << ",\"max_ready\":" << c.maxReady
+              << ",\"ready_pairs\":" << c.readyPairs
+              << ",\"ready_near_1k\":" << c.readyNear1K
+              << ",\"ready_same_4k\":" << c.readySamePage
+              << ",\"plain_receives\":" << c.plainReceives
+              << ",\"direct_attempts\":" << c.directWriteAttempts
+              << ",\"direct_complete\":" << c.directWriteComplete
               << ",\"epoll_add\":" << c.epollAdd << ",\"epoll_mod\":" << c.epollMod
               << ",\"epoll_del\":" << c.epollDel << ",\"epoll_errors\":" << c.epollErrors
               << ",\"reads\":" << c.reads << ",\"read_bytes\":" << c.readBytes
@@ -93,7 +98,7 @@ void printStats(size_t loop, uint64_t requests, uint64_t accepted, uint64_t peak
 }
 
 void trantorLoop(size_t index, uint16_t port, size_t req, size_t res,
-                 std::latch &ready, std::vector<trantor::EventLoop *> &loops,
+                 SmartLatch &ready, std::vector<trantor::EventLoop *> &loops,
                  std::vector<trantor::TcpServer *> &servers) {
     pinLoop(index);
     trantor::EventLoop loop;
@@ -152,7 +157,7 @@ struct NativeConnection {
     bool eof = false;
     uint32_t interest = EPOLLIN | EPOLLRDHUP;
 };
-void nativeLoop(size_t index, uint16_t port, size_t req, size_t res, std::latch &ready) {
+void nativeLoop(size_t index, uint16_t port, size_t req, size_t res, SmartLatch &ready) {
     pinLoop(index);
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     check(listener >= 0, "socket");
@@ -312,7 +317,7 @@ void nativeLoop(size_t index, uint16_t port, size_t req, size_t res, std::latch 
 void serve(bool native, uint16_t port, size_t nloops, size_t req, size_t res) {
     sigset_t signals; sigemptyset(&signals); sigaddset(&signals, SIGTERM); sigaddset(&signals, SIGINT);
     check(pthread_sigmask(SIG_BLOCK, &signals, nullptr) == 0, "block signals");
-    std::latch ready(nloops);
+    SmartLatch ready(nloops);
     std::vector<trantor::EventLoop *> loops(nloops);
     std::vector<trantor::TcpServer *> servers(nloops);
     std::vector<std::thread> threads;

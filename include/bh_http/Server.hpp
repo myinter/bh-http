@@ -65,6 +65,7 @@ namespace bh_http
         unsigned blockingIoThreads = 0;                                          // 0 -> auto-sized dedicated BlockingIo threads (scales with workers)
         unsigned workerCoresPerIoThread = 0;                                     // 0 -> default 6-8 worker physical cores per I/O thread
         std::size_t coroutinesPerWorker = 4;                                     // Default 4 coroutines per worker thread | 默认每线程 4 个协程
+        std::size_t maxInlineCoroutinesPerIoLoop = 0;                            // 0 = unlimited; >0 caps active Dispatch::Inline coroutines per I/O loop | 单 I/O 线程内联协程并发上限（0 表示不限）
         unsigned workerIdleSpinCount = bh_net::EventLoop::kDefaultIdleSpinCount; // Idle spin iterations before parking (0 disables) | 空闲自旋次数，0 表示直接休眠
         RolePoolConfig httpPool;                                                 // Dedicated HTTP/1.1+2+3 worker pool | HTTP 专用工作池
         RolePoolConfig wsPool;                                                   // Dedicated WebSocket worker pool    | WebSocket 专用工作池
@@ -89,6 +90,9 @@ namespace bh_http
         // Automatically falls back to a single Acceptor on platforms without SO_REUSEPORT.
         // 为每个 I/O 线程创建独立的 SO_REUSEPORT Acceptor（零跨线程建连分发，显著提升短连接吞吐）。
         bool perIoThreadAcceptor = true;
+        // Linux: attach a SO_ATTACH_REUSEPORT_CBPF filter routing incoming SYNs by SKF_AD_CPU
+        // to the same-CPU / same-CCX I/O listener, eliminating cross-CCX sk_buff bouncing.
+        bool reusePortCpuAffinity = true;
         std::string allowedOrigin;
         std::string tlsCertPath;
         std::string tlsKeyPath;
@@ -145,6 +149,10 @@ namespace bh_http
         DispatchLocality dispatchLocality = DispatchLocality::ClusterStrict;
         // Remote or unavailable choices fall back only to the source cluster.
         WorkerDispatchSelector workerDispatchSelector;
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+        // Experimental Linux epoll maxevents policy, independent of byte budgets.
+        bool adaptiveReadyBatch = false;
+#endif
     };
 
     // Cumulative diagnostics for Dispatch::Inline coroutine timers on I/O loops.

@@ -7243,6 +7243,10 @@ PTLS_THREADLOCAL ptls_log_conn_state_t *ptls_log_conn_state_override = NULL;
 
 #if PTLS_HAVE_LOG
 
+/* The embedded build supplies a SmartLock through this C interface. */
+extern void bh_http_picotls_log_lock(void);
+extern void bh_http_picotls_log_unlock(void);
+
 static struct {
     /**
      * list of connections; the slot is connected if points != NULL
@@ -7281,11 +7285,7 @@ static struct {
      * anchor of the single-linked list of log points; the tail refers to itself (i.e., point->next == point)
      */
     struct st_ptls_log_point_t *points;
-    /**
-     *
-     */
-    pthread_mutex_t mutex;
-} logctx = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+} logctx;
 
 static PTLS_THREADLOCAL struct {
     ptls_buffer_t buf; /* buf.base == NULL upon failre */
@@ -7367,7 +7367,7 @@ static int is_in_addresslist(const struct in6_addr *list, const struct in6_addr 
 void ptls_log__recalc_point(int caller_locked, struct st_ptls_log_point_t *point)
 {
     if (!caller_locked)
-        pthread_mutex_lock(&logctx.mutex);
+        bh_http_picotls_log_lock();
 
     if (point->state.generation != ptls_log._generation) {
         /* update active bitmap */
@@ -7380,13 +7380,13 @@ void ptls_log__recalc_point(int caller_locked, struct st_ptls_log_point_t *point
     }
 
     if (!caller_locked)
-        pthread_mutex_unlock(&logctx.mutex);
+        bh_http_picotls_log_unlock();
 }
 
 void ptls_log__recalc_conn(int caller_locked, struct st_ptls_log_conn_state_t *conn, ptls_log_getsni_t getsni)
 {
     if (!caller_locked)
-        pthread_mutex_lock(&logctx.mutex);
+        bh_http_picotls_log_lock();
 
     if (conn->state.generation != ptls_log._generation) {
         /* update active bitmap */
@@ -7404,7 +7404,7 @@ void ptls_log__recalc_conn(int caller_locked, struct st_ptls_log_conn_state_t *c
     }
 
     if (!caller_locked)
-        pthread_mutex_unlock(&logctx.mutex);
+        bh_http_picotls_log_unlock();
 }
 
 static int expand_logbuf_or_invalidate(const char *prefix, size_t prefix_len, size_t capacity)
@@ -7558,7 +7558,7 @@ int ptls_log__do_write_end(struct st_ptls_log_point_t *point, struct st_ptls_log
 
     int needs_appdata = 0;
 
-    pthread_mutex_lock(&logctx.mutex);
+    bh_http_picotls_log_lock();
 
     /* calc the active conn bits, updating stale information if necessary */
     if (point->state.generation != ptls_log._generation)
@@ -7598,7 +7598,7 @@ int ptls_log__do_write_end(struct st_ptls_log_point_t *point, struct st_ptls_log
         }
     }
 
-    pthread_mutex_unlock(&logctx.mutex);
+    bh_http_picotls_log_unlock();
 
     if (includes_appdata)
         assert(!needs_appdata);
@@ -7652,7 +7652,7 @@ int ptls_log_add_fd(int fd, float sample_ratio, const char *_points, const char 
     struct in6_addr *addresses = NULL;
     int ret;
 
-    pthread_mutex_lock(&logctx.mutex);
+    bh_http_picotls_log_lock();
 
     if ((points = duplicate_stringlist(_points)) == NULL) {
         ret = PTLS_ERROR_NO_MEMORY;
@@ -7709,7 +7709,7 @@ int ptls_log_add_fd(int fd, float sample_ratio, const char *_points, const char 
     ret = 0; /* success */
 
 Exit:
-    pthread_mutex_unlock(&logctx.mutex);
+    bh_http_picotls_log_unlock();
     if (ret != 0) {
         free(points);
         free(snis);

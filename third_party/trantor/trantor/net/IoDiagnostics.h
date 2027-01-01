@@ -11,6 +11,9 @@ namespace trantor::io_diagnostics
 struct Counters
 {
     std::uint64_t polls{}, ready{}, maxReady{};
+    // Consecutive returned Channel addresses, sampled before dispatch.
+    std::uint64_t readyPairs{}, readyNear1K{}, readySamePage{};
+    std::uint64_t plainReceives{}, directWriteAttempts{}, directWriteComplete{};
     std::uint64_t epollAdd{}, epollMod{}, epollDel{}, epollErrors{};
     std::uint64_t reads{}, readBytes{}, readFull{}, readShort{}, readAgain{}, readEof{}, readErrors{};
     std::uint64_t writes{}, writeBytes{}, writePartial{}, writeAgain{}, writeErrors{}, writevCalls{};

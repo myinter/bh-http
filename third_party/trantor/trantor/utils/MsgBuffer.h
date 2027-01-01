@@ -179,6 +179,13 @@ class TRANTOR_EXPORT MsgBuffer
      *
      * @return size_t
      */
+    // Only for an already allocated, empty receive buffer. A zero return means
+    // no syscall was made; callers must use readFd() for allocation or growth.
+    bool isPreparedForRead() const noexcept
+    {
+        return capacity_ != 0 && head_ == tail_ && tail_ < capacity_;
+    }
+    ssize_t readIntoPreparedBuffer(int fd, size_t maxBytes, size_t *offered, int *error);
     size_t writableBytes() const
     {
         return capacity_ - tail_;
@@ -275,7 +282,13 @@ class TRANTOR_EXPORT MsgBuffer
      * @brief Remove all data in the buffer.
      *
      */
-    void retrieveAll();
+    void retrieveAll()
+    {
+        // Most buffers are already within the retention threshold.
+        if (capacity_ > initCap_ * 2 + kBufferOffset)
+            shrinkOversized();
+        tail_ = head_ = capacity_ == 0 ? 0 : kBufferOffset;
+    }
     // 将底层块归还内存池并恢复为未分配状态（保留 initCap_ 供下次按需重建）。
     void releaseStorage() noexcept;
 
@@ -299,7 +312,8 @@ class TRANTOR_EXPORT MsgBuffer
      * returned when an error occurs.
      */
     ssize_t readFd(int fd, int *retErrno, size_t *offeredBytes = nullptr,
-                   size_t maxBytes = static_cast<size_t>(-1));
+                   size_t maxBytes = static_cast<size_t>(-1),
+                   size_t firstPayloadCapacity = 0);
 
     /**
      * @brief Remove the data before a certain position from the buffer.
@@ -394,6 +408,7 @@ class TRANTOR_EXPORT MsgBuffer
     // and reference-counted inside the pool segment, so MsgBuffer keeps move pointer
     // stability while eliminating per-buffer heap allocation.
     void allocateStorage(size_t bytes);
+    void shrinkOversized();
     size_t head_ = 0;
     size_t initCap_ = 0;
     size_t tail_ = 0;

@@ -1,3 +1,4 @@
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledDeque.hpp>
 #include "ProtocolMemory.hpp"
 #include "Scratch.hpp"
@@ -21,7 +22,6 @@
 #include <atomic>
 #include <charconv>
 #include <deque>
-#include <mutex>
 #include <string>
 #include <algorithm>
 
@@ -361,19 +361,19 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         PooledString key{BlockMemPool::global()};
         ~Slot() {
             if (auto p = owner.lock()) {
-                std::lock_guard lock(p->slotsMu);
+                SmartLock::Guard lock(p->slotsMu);
                 auto it = p->slots.find(key);
                 if (it != p->slots.end() && --it->second == 0) p->slots.erase(it);
             }
         }
     };
-    std::mutex slotsMu;
+    SmartLock slotsMu;
     PooledHashMap<PooledString, std::size_t, PooledStringHash, PooledStringEqual> slots{BlockMemPool::global()};
     PooledVector<std::weak_ptr<PooledConn>> connections{BlockMemPool::global()};
     std::shared_ptr<Slot> reserveSlot(std::string_view key) {
         auto slot = make_segmented_shared<Slot>();
         slot->key = key;
-        std::lock_guard lock(slotsMu);
+        SmartLock::Guard lock(slotsMu);
         auto it = slots.find(key);
         if (it == slots.end()) {
             it = slots.try_emplace(PooledString(key, BlockMemPool::global()), 0).first;
@@ -420,7 +420,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     HttpClientConfig config;
     std::atomic<bool> closed{false};
 
-    std::mutex poolMu;
+    SmartLock poolMu;
     PooledHashMap<PooledString, PooledDeque<std::shared_ptr<PooledConn>>, PooledStringHash, PooledStringEqual> idlePools{BlockMemPool::global()};
 #ifdef BH_HTTP_ENABLE_H2
     PooledHashMap<PooledString, std::shared_ptr<PooledConn>, PooledStringHash, PooledStringEqual> h2Sessions{BlockMemPool::global()};
@@ -454,7 +454,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
     std::shared_ptr<PooledConn> findActiveH2(std::string_view key) {
-        std::lock_guard<std::mutex> lock(poolMu);
+        SmartLock::Guard lock(poolMu);
         auto it = h2Sessions.find(key);
         if (it != h2Sessions.end() && it->second) {
             return it->second;
@@ -542,7 +542,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
 #endif
 
     std::shared_ptr<PooledConn> borrowIdle(std::string_view key) {
-        std::lock_guard<std::mutex> lock(poolMu);
+        SmartLock::Guard lock(poolMu);
         auto it = idlePools.find(key);
         if (it == idlePools.end()) return nullptr;
         while (!it->second.empty()) {
@@ -560,7 +560,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             if (pc && pc->client) pc->client->disconnect();
             return;
         }
-        std::lock_guard<std::mutex> lock(poolMu);
+        SmartLock::Guard lock(poolMu);
         auto it = idlePools.find(pc->key);
         if (it == idlePools.end()) {
             it = idlePools.try_emplace(PooledString(pc->key.view(), BlockMemPool::global()), PooledDeque<std::shared_ptr<PooledConn>>{}).first;
@@ -704,7 +704,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             }
             bool cancelled = false;
             {
-                std::lock_guard lock(self->slotsMu);
+                SmartLock::Guard lock(self->slotsMu);
                 cancelled = self->closed.load();
                 if (!cancelled) {
                     auto& list = self->connections;
@@ -835,7 +835,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                             nghttp2_submit_settings(pc->h2, NGHTTP2_FLAG_NONE, nullptr, 0);
                             std::shared_ptr<PooledConn> existing;
                             {
-                                std::lock_guard<std::mutex> lock(self->poolMu);
+                                SmartLock::Guard lock(self->poolMu);
                                 auto [it, inserted] = self->h2Sessions.try_emplace(pc->key, pc);
                                 if (!inserted) existing = it->second;
                             }
@@ -863,7 +863,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                         pc->conn.reset();
 #ifdef BH_HTTP_ENABLE_H2
                         {
-                            std::lock_guard<std::mutex> lock(self->poolMu);
+                            SmartLock::Guard lock(self->poolMu);
                             auto it = self->h2Sessions.find(pc->key);
                             if (it != self->h2Sessions.end() && it->second == pc) {
                                 self->h2Sessions.erase(it);
@@ -1014,13 +1014,13 @@ void HttpClient::close() {
     // Include active and connecting H1 requests, not only idle connections.
     PooledVector<std::shared_ptr<Impl::PooledConn>> connections{BlockMemPool::threadLocal()};
     {
-        std::lock_guard lock(impl_->slotsMu);
+        SmartLock::Guard lock(impl_->slotsMu);
         for (auto& weak : impl_->connections)
             if (auto pc = weak.lock()) connections.push_back(std::move(pc));
         impl_->connections.clear();
     }
     {
-        std::lock_guard lock(impl_->poolMu);
+        SmartLock::Guard lock(impl_->poolMu);
         impl_->idlePools.clear();
 #ifdef BH_HTTP_ENABLE_H2
         impl_->h2Sessions.clear();

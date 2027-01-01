@@ -54,6 +54,14 @@ Acceptor::~Acceptor()
 void Acceptor::listen()
 {
     loop_->assertInLoopThread();
+#ifdef __linux__
+    // On Linux, accepted sockets inherit SO_KEEPALIVE and TCP_NODELAY from the
+    // listening socket, avoiding two setsockopt() calls per accepted connection.
+    if (tcpKeepAlive_)
+        sock_.setKeepAlive(true);
+    if (tcpNoDelay_)
+        sock_.setTcpNoDelay(true);
+#endif
     if (beforeListenSetSockOptCallback_)
         beforeListenSetSockOptCallback_(sock_.fd());
     sock_.listen();
@@ -63,12 +71,15 @@ void Acceptor::listen()
 void Acceptor::readCallback()
 {
     // 每次可读事件最多接受 kMaxAcceptPerTurn 个连接，避免突发建连长时间占用事件循环。
-    // 达到预算后剩余已完成握手的连接仍处于可读状态，
-    // 水平触发的 kqueue/epoll 会在下一轮 poll 继续唤醒监听 fd。
+    // 串行建连（上一轮仅接到 1 个连接且遇到 EAGAIN）时进入单次 accept 模式，
+    // 省去每个连接一次失败的 accept4()；连续 4 次后放开一次批量探测以应对突发。
     static constexpr int kMaxAcceptPerTurn = 64;
-    for (int accepted = 0; accepted < kMaxAcceptPerTurn; ++accepted)
+    static constexpr std::uint8_t kSingleAcceptProbeInterval = 4;
+    const int acceptLimit = singleAcceptMode_ ? 1 : kMaxAcceptPerTurn;
+    int accepted = 0;
+    InetAddress peer;
+    for (; accepted < acceptLimit; ++accepted)
     {
-        InetAddress peer;
         int newsock = sock_.accept(&peer);
         if (newsock >= 0)
         {
@@ -93,6 +104,16 @@ void Acceptor::readCallback()
         if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
             // 监听队列已经取空，这是最常见的情况。
+            if (accepted == 1)
+            {
+                singleAcceptMode_ = true;
+                singleAcceptStreak_ = 0;
+            }
+            else if (accepted > 1)
+            {
+                singleAcceptMode_ = false;
+                singleAcceptStreak_ = 0;
+            }
             return;
         }
         if (errno == EINTR)
@@ -113,5 +134,18 @@ void Acceptor::readCallback()
 #endif
         LOG_SYSERR << "Acceptor::readCallback";
         return;
+    }
+    if (acceptLimit == 1)
+    {
+        if (++singleAcceptStreak_ >= kSingleAcceptProbeInterval)
+        {
+            singleAcceptMode_ = false;
+            singleAcceptStreak_ = 0;
+        }
+    }
+    else if (accepted >= 2)
+    {
+        singleAcceptMode_ = false;
+        singleAcceptStreak_ = 0;
     }
 }

@@ -1,7 +1,10 @@
 #include "bh_http/Server.hpp"
 #include "bh_http/WebSocket.hpp"
+#include <trantor/net/EventLoop.h>
+#include <trantor/net/inner/TcpConnectionImpl.h>
 #include <openssl/ssl.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
@@ -12,10 +15,79 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 void require(bool value, const char *message) {
     if (!value) throw std::runtime_error(message);
+}
+
+void exerciseStartTls() {
+    trantor::EventLoop loop;
+    int fd[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0, "STARTTLS socketpair");
+    require(fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0, "STARTTLS nonblocking");
+    timeval timeout{5, 0};
+    setsockopt(fd[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+        &loop, fd[0], trantor::InetAddress(), nullptr, nullptr, 512, false, false);
+    auto policy = trantor::TLSPolicy::defaultServerPolicy(
+        BH_TEST_CERT_DIR "/server.crt", BH_TEST_CERT_DIR "/server.key");
+    bool requested = false, upgraded = false, echoed = false;
+    conn->setCloseCallback([&](const auto &) { loop.quit(); });
+    conn->setRecvMsgCallback([&](const auto &connection, auto *buffer) {
+        std::string message(buffer->peek(), buffer->readableBytes());
+        buffer->retrieveAll();
+        if (!requested && message == "START\n") {
+            requested = true;
+            connection->send("READY\n");
+            connection->startEncryption(policy, true, [&](const auto &) { upgraded = true; });
+        } else if (upgraded && message == "ping") {
+            echoed = true;
+            connection->send("pong");
+        } else {
+            connection->forceClose();
+        }
+    });
+    conn->connectEstablished();
+    std::exception_ptr error;
+    std::thread client([&] {
+        try {
+            require(write(fd[1], "START\n", 6) == 6, "STARTTLS request");
+            char ready[6];
+            size_t received = 0;
+            while (received < sizeof(ready)) {
+                auto n = read(fd[1], ready + received, sizeof(ready) - received);
+                require(n > 0, "STARTTLS ready read");
+                received += static_cast<size_t>(n);
+            }
+            require(std::string(ready, sizeof(ready)) == "READY\n", "STARTTLS ready");
+            std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(
+                SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+            require(bool(ctx), "STARTTLS client context");
+            std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(ctx.get()), SSL_free);
+            require(bool(ssl) && SSL_set_fd(ssl.get(), fd[1]) == 1 &&
+                    SSL_connect(ssl.get()) == 1, "STARTTLS handshake");
+            require(SSL_write(ssl.get(), "ping", 4) == 4, "STARTTLS write");
+            char reply[4];
+            received = 0;
+            while (received < sizeof(reply)) {
+                int n = SSL_read(ssl.get(), reply + received, sizeof(reply) - received);
+                require(n > 0, "STARTTLS read");
+                received += static_cast<size_t>(n);
+            }
+            require(std::string(reply, sizeof(reply)) == "pong", "STARTTLS echo");
+            SSL_shutdown(ssl.get());
+        } catch (...) { error = std::current_exception(); }
+        close(fd[1]);
+    });
+    loop.runAfter(7.0, [&] { loop.quit(); });
+    loop.loop();
+    client.join();
+    conn->connectDestroyed();
+    if (error) std::rethrow_exception(error);
+    require(requested && upgraded && echoed, "STARTTLS callback path");
 }
 
 struct Client {
@@ -202,6 +274,7 @@ void exercise(bh_net::TlsBackend backend, int version) {
 }
 
 int main() {
+    exerciseStartTls();
     for (auto backend : {bh_net::TlsBackend::OpenSSL, bh_net::TlsBackend::PicoTLS}) {
         exercise(backend, TLS1_3_VERSION);
         exercise(backend, TLS1_2_VERSION);

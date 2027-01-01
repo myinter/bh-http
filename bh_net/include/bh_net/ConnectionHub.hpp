@@ -257,12 +257,12 @@ private:
     };
 
     struct alignas(64) UserShard {
-        mutable RWSmartLock lock;
+        mutable RWSmartLock lock{true, 20};
         PooledHashMap<std::uint64_t, WeakList> users{BlockMemPool::global()};
     };
 
     struct alignas(64) RoomShard {
-        mutable RWSmartLock lock;
+        mutable RWSmartLock lock{true, 20};
         PooledHashMap<std::string_view, RoomEntry> rooms{BlockMemPool::global()};
     };
 

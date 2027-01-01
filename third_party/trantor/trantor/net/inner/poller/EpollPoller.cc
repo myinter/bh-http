@@ -20,10 +20,12 @@
 #ifdef __linux__
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <assert.h>
 #include <strings.h>
 #include <iostream>
+#include <atomic>
 #if (defined(__sparc__) || defined(__sparc))
 #define TRANTOR_RDHUP 0x2800 /* EPOLLRDHUP | POLLRDHUP */
 #endif
@@ -87,27 +89,100 @@ bool EpollPoller::postEvent(uint64_t event)
 #endif
 void EpollPoller::poll(int timeoutMs, PooledChannelList *activeChannels)
 {
-    int numEvents = ::epoll_wait(epollfd_,
-                                 &*events_.begin(),
-                                 static_cast<int>(std::min(events_.size(), readyBatchLimit_)),
-                                 timeoutMs);
+    const int64_t timeoutNs =
+        timeoutMs < 0 ? -1 : static_cast<int64_t>(timeoutMs) * 1000000LL;
+    pollNs(timeoutNs, activeChannels);
+}
+
+void EpollPoller::pollNs(int64_t timeoutNs, PooledChannelList *activeChannels)
+{
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+    (void)activeChannels;
+    // Grow only after the previous batch has been consumed.
+    if (growOnNextPoll_)
+    {
+        events_.resize(std::min(events_.size() * 2, readyBatchLimit_));
+        growOnNextPoll_ = false;
+    }
+    readyCount_ = 0;
+#endif
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    const int maxEvents = static_cast<int>(batch_.limit(std::min(events_.size(), readyBatchLimit_)));
+#else
+    const int maxEvents = static_cast<int>(std::min(events_.size(), readyBatchLimit_));
+#endif
+    int numEvents = -1;
+#if defined(__linux__) && defined(SYS_epoll_pwait2)
+    static std::atomic<bool> usePwait2{true};
+    if (timeoutNs > 0 && usePwait2.load(std::memory_order_relaxed))
+    {
+        struct timespec ts;
+        ts.tv_sec = static_cast<time_t>(timeoutNs / 1000000000LL);
+        ts.tv_nsec = static_cast<long>(timeoutNs % 1000000000LL);
+        numEvents = static_cast<int>(
+            ::syscall(SYS_epoll_pwait2, epollfd_, events_.data(), maxEvents, &ts, nullptr, size_t{0}));
+        if (numEvents < 0 && errno == ENOSYS)
+        {
+            usePwait2.store(false, std::memory_order_relaxed);
+            const int timeoutMs = static_cast<int>(std::min<int64_t>(
+                (timeoutNs + 999999) / 1000000, std::numeric_limits<int>::max()));
+            numEvents = ::epoll_wait(epollfd_, events_.data(), maxEvents, timeoutMs);
+        }
+    }
+    else
+#endif
+    {
+        int timeoutMs = 0;
+        if (timeoutNs > 0)
+        {
+            const int64_t ms = (timeoutNs + 999999) / 1000000;
+            timeoutMs = ms > std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max()
+                            : static_cast<int>(ms);
+        }
+        else if (timeoutNs < 0)
+        {
+            timeoutMs = -1;
+        }
+        numEvents = ::epoll_wait(epollfd_, events_.data(), maxEvents, timeoutMs);
+    }
     int savedErrno = errno;
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    batch_.observe(numEvents, [] { return ReadyBatchController::Clock::now(); });
+#endif
     TRANTOR_IO_ADD(polls, 1);
     if (numEvents > 0)
     {
         TRANTOR_IO_ADD(ready, numEvents);
         TRANTOR_IO_MAX(maxReady, numEvents);
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+        // Numeric addresses only. Never inspect a returned pointer after a callback.
+        for (int i = 1; i < numEvents; ++i)
+        {
+            const auto a = reinterpret_cast<std::uintptr_t>(events_[i - 1].data.ptr);
+            const auto b = reinterpret_cast<std::uintptr_t>(events_[i].data.ptr);
+            TRANTOR_IO_ADD(readyPairs, 1);
+            TRANTOR_IO_ADD(readyNear1K, (a > b ? a - b : b - a) <= 1024);
+            TRANTOR_IO_ADD(readySamePage, (a >> 12) == (b >> 12));
+        }
+#endif
     }
     // Timestamp now(Timestamp::now());
     if (numEvents > 0)
     {
         // LOG_TRACE << numEvents << " events happened";
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+        readyCount_ = numEvents;
+        growOnNextPoll_ = static_cast<size_t>(numEvents) == events_.size() &&
+                          events_.size() < readyBatchLimit_;
+#else
         fillActiveChannels(numEvents, activeChannels);
         if (static_cast<size_t>(numEvents) == events_.size() &&
             events_.size() < readyBatchLimit_)
         {
             events_.resize(std::min(events_.size() * 2, readyBatchLimit_));
         }
+#endif
     }
     else if (numEvents == 0)
     {
@@ -152,8 +227,7 @@ void EpollPoller::fillActiveChannels(int numEvents,
             revents |= POLLRDHUP;
         }
 #endif
-        channel->setRevents(revents);
-        activeChannels->push_back(channel);
+        activeChannels->push_back(ReadyEvent{channel, revents});
     }
     // LOG_TRACE<<"active Channels num:"<<activeChannels->size();
 }
@@ -180,6 +254,10 @@ void EpollPoller::updateChannel(Channel *channel)
             assert(channels_.find(fd) != channels_.end());
             assert(channels_[fd] == channel);
         }
+#endif
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+        if (index == kNew && channel->tcpConnection_)
+            batch_.opened();
 #endif
         channel->setIndex(kAdded);
         update(EPOLL_CTL_ADD, channel);
@@ -222,10 +300,14 @@ void EpollPoller::removeChannel(Channel *channel)
     assert(channel->isNoneEvent());
     int index = channel->index();
     assert(index == kAdded || index == kDeleted);
-    if (index == kAdded)
+    if (index == kAdded && !channel->isFdClosed())
     {
         update(EPOLL_CTL_DEL, channel);
     }
+#ifdef BH_TRANTOR_ADAPTIVE_READY
+    if (channel->tcpConnection_)
+        batch_.closed();
+#endif
     channel->setIndex(kNew);
     channel->setRegisteredEvents(-1);
 }
@@ -278,6 +360,9 @@ EpollPoller::~EpollPoller()
 {
 }
 void EpollPoller::poll(int, PooledChannelList *)
+{
+}
+void EpollPoller::pollNs(int64_t, PooledChannelList *)
 {
 }
 void EpollPoller::updateChannel(Channel *)

@@ -3,6 +3,7 @@
 #ifndef BH_DISABLE_GLOBAL_QUEUES
 #define BH_DISABLE_GLOBAL_QUEUES
 #endif
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledArray.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
@@ -14,7 +15,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +25,6 @@
 #include <limits>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -46,9 +45,9 @@
 // Default short idle spin iterations before a worker parks. ARM64's YIELD hint is
 // much weaker than x86 PAUSE, so use a larger iteration budget on ARM.
 #if defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64) || defined(_M_ARM)
-#define BH_WORKER_IDLE_SPIN_DEFAULT 150u
+#define BH_WORKER_IDLE_SPIN_DEFAULT 300u
 #else
-#define BH_WORKER_IDLE_SPIN_DEFAULT 50u
+#define BH_WORKER_IDLE_SPIN_DEFAULT 120u
 #endif
 
 namespace bh_net
@@ -476,7 +475,8 @@ namespace bh_net
                 else
                 {
                     d.primary.push_back(c.primary);
-                    for (auto sibling : c.siblings) d.smt.push_back(sibling);
+                    for (auto sibling : c.siblings)
+                        d.smt.push_back(sibling);
                 }
             }
         }
@@ -533,8 +533,10 @@ namespace bh_net
         // 4 KiB and 16 KiB page kernels; larger frames stay on the shared global pool
         // so rarely used large frame sizes do not reserve dedicated segments.
         inline constexpr std::size_t kTaskFrameSmallMax = 1024;
-        inline BlockMemPool& taskFramePool() {
-            static auto* const pool = [] {
+        inline BlockMemPool &taskFramePool()
+        {
+            static auto *const pool = []
+            {
                 const std::size_t pageSize = BlockMemPool::global().pageSize();
                 const std::size_t pages = std::max<std::size_t>(1, (64 * 1024) / pageSize);
                 return new BlockMemPool(64, 1024, pages, true);
@@ -565,8 +567,8 @@ namespace bh_net
                 // back to the global pool. Block handles keep cross-thread release
                 // valid because the referenced Segment tracks atomic refcounts.
                 BlockMemPool::ByteBlock block = total <= detail::kTaskFrameSmallMax
-                    ? detail::taskFramePool().allocate(total)
-                    : BlockMemPool::global().allocate(total);
+                                                    ? detail::taskFramePool().allocate(total)
+                                                    : BlockMemPool::global().allocate(total);
                 auto *header = reinterpret_cast<detail::TaskFrameHeader *>(block.data());
                 new (header) detail::TaskFrameHeader{std::move(block), detail::kTaskFrameMagic};
                 return static_cast<void *>(header + 1);
@@ -596,7 +598,8 @@ namespace bh_net
             void unhandled_exception() noexcept
             {
                 error = std::current_exception();
-                if (failureHandler) failureHandler(failureOwner.get());
+                if (failureHandler)
+                    failureHandler(failureOwner.get());
             }
         };
 
@@ -639,7 +642,7 @@ namespace bh_net
         struct CoroutineContext
         {
             void *owner = nullptr;
-            void (*start)(void *owner, Task::Handle handle) noexcept = nullptr;
+            bool (*start)(void *owner, Task::Handle handle) noexcept = nullptr;
             void (*resume)(void *owner, Task::Handle handle) noexcept = nullptr;
             void (*timer)(void *owner, Task::Handle handle,
                           std::chrono::steady_clock::time_point deadline) noexcept = nullptr;
@@ -670,13 +673,18 @@ namespace bh_net
         }
 
         // Transfer ownership of `task` to the current host context. Returns false when no
-        // context is installed; in that case `task` keeps ownership.
+        // context is installed or when the host rejects the task (e.g. backpressure/stopping).
         inline bool startCoroutineOnCurrentContext(Task &task) noexcept
         {
             auto *ctx = currentCoroutineContext;
             if (!ctx || !ctx->start || !task.valid())
                 return false;
-            ctx->start(ctx->owner, task.release());
+            auto handle = task.release();
+            if (!ctx->start(ctx->owner, handle))
+            {
+                handle.destroy();
+                return false;
+            }
             return true;
         }
     } // namespace detail
@@ -812,7 +820,7 @@ namespace bh_net
                 pendingAtomic_.fetch_sub(1, std::memory_order_acq_rel);
                 // A stop() may have already checked pending before our rollback;
                 // wake the worker so it can re-check the exit condition.
-                wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+                wakeEpoch_.fetch_add(1, std::memory_order_seq_cst);
                 notifyWorker();
                 return false;
             }
@@ -860,7 +868,7 @@ namespace bh_net
                 if (waiting_.load(std::memory_order_seq_cst) &&
                     waiting_.exchange(false, std::memory_order_seq_cst))
                 {
-                    wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+                    wakeEpoch_.fetch_add(1, std::memory_order_seq_cst);
                     needWake = true;
                 }
             }
@@ -884,7 +892,7 @@ namespace bh_net
                 while (!timers_.empty())
                     pushLocked(timerPopLocked().handle);
                 waiting_.store(false, std::memory_order_seq_cst);
-                wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+                wakeEpoch_.fetch_add(1, std::memory_order_seq_cst);
             }
             notifyWorker();
             if (worker_.joinable() && !onThread())
@@ -998,7 +1006,7 @@ namespace bh_net
             if (waiting_.load(std::memory_order_seq_cst) &&
                 waiting_.exchange(false, std::memory_order_seq_cst))
             {
-                wakeEpoch_.fetch_add(1, std::memory_order_relaxed);
+                wakeEpoch_.fetch_add(1, std::memory_order_seq_cst);
                 notifyWorker();
             }
         }
@@ -1010,7 +1018,7 @@ namespace bh_net
 
         void notifyWorker() noexcept
         {
-            std::lock_guard<std::mutex> lock(waitMutex_);
+            // SmartCondition 自带原子 epoch，无需外部互斥锁，避免唤醒路径锁争用。
             waitCv_.notify_one();
         }
 
@@ -1074,15 +1082,14 @@ namespace bh_net
         void waitForWork(std::uint64_t observed, bool hasDeadline,
                          std::chrono::steady_clock::time_point deadline) noexcept
         {
-            std::unique_lock<std::mutex> lock(waitMutex_);
             const auto ready = [&]
             {
-                return wakeEpoch_.load(std::memory_order_relaxed) != observed;
+                return wakeEpoch_.load(std::memory_order_seq_cst) != observed;
             };
             if (hasDeadline)
-                waitCv_.wait_until(lock, deadline, ready);
+                waitCv_.wait_until(deadline, ready);
             else
-                waitCv_.wait(lock, ready);
+                waitCv_.wait(ready);
         }
 
         static inline void idlePause() noexcept
@@ -1132,14 +1139,18 @@ namespace bh_net
                     while (count < kBatchMax && overflowCount_ != 0)
                     {
                         batch[count++] = overflow_[overflowHead_++];
-                        if (--overflowCount_ == 0) {
+                        if (--overflowCount_ == 0)
+                        {
                             overflow_.clear();
                             overflowHead_ = 0;
                             overflowFlag_.store(false, std::memory_order_release);
-                        } else if (overflowHead_ >= 64 && overflowHead_ >= overflowCount_) {
+                        }
+                        else if (overflowHead_ >= 64 && overflowHead_ >= overflowCount_)
+                        {
                             for (std::size_t i = 0; i < overflowCount_; ++i)
                                 overflow_[i] = overflow_[overflowHead_ + i];
-                            while (overflow_.size() > overflowCount_) overflow_.pop_back();
+                            while (overflow_.size() > overflowCount_)
+                                overflow_.pop_back();
                             overflowHead_ = 0;
                         }
                     }
@@ -1162,6 +1173,28 @@ namespace bh_net
                         {
                             lock.unlock();
                             bool foundWork = false;
+                            // 默认按 idleSpinCount_ 做固定次数的轻量自旋，不读取时钟；
+                            // 仅在显式启用时钟预算时（编译期定义 BH_NET_IDLE_SPIN_TIME_BUDGET_NS>0）
+                            // 才使用墙钟预算，并放大了时钟采样间隔。
+                            // Default: fixed lightweight pause count, no clock reads. An opt-in
+                            // wall-clock budget is only used when BH_NET_IDLE_SPIN_TIME_BUDGET_NS > 0.
+#if defined(BH_NET_IDLE_SPIN_TIME_BUDGET_NS) && (BH_NET_IDLE_SPIN_TIME_BUDGET_NS > 0)
+                            constexpr auto kSpinBudget =
+                                std::chrono::nanoseconds(BH_NET_IDLE_SPIN_TIME_BUDGET_NS);
+                            constexpr unsigned kMaxSpinIters = 4096;
+                            const auto spinStart = Clock::now();
+                            for (unsigned i = 1; i <= kMaxSpinIters; ++i)
+                            {
+                                if (hasWork_.load(std::memory_order_acquire))
+                                {
+                                    foundWork = true;
+                                    break;
+                                }
+                                idlePause();
+                                if ((i & 63u) == 0 && (Clock::now() - spinStart) >= kSpinBudget)
+                                    break;
+                            }
+#else
                             for (unsigned i = 0; i < spins; ++i)
                             {
                                 if (hasWork_.load(std::memory_order_acquire))
@@ -1171,6 +1204,7 @@ namespace bh_net
                                 }
                                 idlePause();
                             }
+#endif
                             if (foundWork)
                                 continue;
                             SmartLock::Guard relock(queueLock_);
@@ -1183,7 +1217,7 @@ namespace bh_net
                             // Snapshot epoch BEFORE announcing waiting, then re-check
                             // the lock-free ring: a producer that enqueues after the
                             // re-check must observe waiting_ and bump the epoch.
-                            observedEpoch = wakeEpoch_.load(std::memory_order_relaxed);
+                            observedEpoch = wakeEpoch_.load(std::memory_order_seq_cst);
                             waiting_.store(true, std::memory_order_seq_cst);
                             if (overflowCount_ != 0 || ringHasPending())
                             {
@@ -1198,7 +1232,7 @@ namespace bh_net
                             continue;
                         }
                         hasWork_.store(false, std::memory_order_relaxed);
-                        observedEpoch = wakeEpoch_.load(std::memory_order_relaxed);
+                        observedEpoch = wakeEpoch_.load(std::memory_order_seq_cst);
                         waiting_.store(true, std::memory_order_seq_cst);
                         if (overflowCount_ != 0 || ringHasPending())
                         {
@@ -1250,14 +1284,13 @@ namespace bh_net
         alignas(64) std::atomic<std::size_t> dequeuePos_{0};
         alignas(64) std::atomic<std::size_t> pendingAtomic_{0};
         std::atomic<bool> acceptingAtomic_{true};
-        alignas(64) SmartLock queueLock_{false};
+        alignas(64) SmartLock queueLock_{false, 20};
         alignas(64) std::atomic<std::uint32_t> loadAtomic_{0};
         alignas(64) std::atomic<bool> hasWork_{false};
         alignas(64) std::atomic<bool> waiting_{false};
         std::atomic<bool> overflowFlag_{false};
         std::atomic<std::uint64_t> wakeEpoch_{0};
-        std::mutex waitMutex_;
-        std::condition_variable waitCv_;
+        SmartCondition waitCv_;
         PooledVector<TimerEntry> timers_{BlockMemPool::global()};
         PooledVector<Task::Handle> overflow_{BlockMemPool::global()};
         std::size_t overflowHead_ = 0;
@@ -1509,7 +1542,7 @@ namespace bh_net
             if (dispatchSelector_)
             {
                 const auto chosen = dispatchSelector_(cluster, pinned_ ? multi_platforms::getCurrentCPUNumaNode() : 0,
-                    {workerTopologies_.data(), workerTopologies_.size()});
+                                                      {workerTopologies_.data(), workerTopologies_.size()});
                 if (chosen < none && workerTopologies_[chosen].clusterId == cluster &&
                     loops_[chosen]->hasCapacity())
                     return chosen;

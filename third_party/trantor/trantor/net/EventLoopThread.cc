@@ -20,10 +20,19 @@
 #endif
 
 using namespace trantor;
-EventLoopThread::EventLoopThread(const std::string &threadName)
-    : loopThreadName_(threadName), thread_([this]() { loopFuncs(); })
+EventLoopThread::EventLoopThread(const std::string &threadName,
+                                 ThreadInitCallback initCallback)
+    : loopThreadName_(threadName),
+      initCallback_(std::move(initCallback)),
+      thread_([this]() { loopFuncs(); })
 {
     loopPointerReady_.wait();
+    if (initException_)
+    {
+        if (thread_.joinable())
+            thread_.join();
+        std::rethrow_exception(initException_);
+    }
     // Convert shared_ptr to weak_ptr
     loop_ = loopPointer_;
     loopPointer_.reset();
@@ -58,6 +67,19 @@ void EventLoopThread::loopFuncs()
 #ifdef __linux__
     ::prctl(PR_SET_NAME, loopThreadName_.c_str());
 #endif
+    if (initCallback_)
+    {
+        try
+        {
+            initCallback_();
+        }
+        catch (...)
+        {
+            initException_ = std::current_exception();
+            loopPointerReady_.set();
+            return;
+        }
+    }
     thread_local static std::shared_ptr<EventLoop> loop =
         make_segmented_shared<EventLoop>();
     loop->queueInLoop([this]() { loopStarted_.set(); });

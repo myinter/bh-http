@@ -20,6 +20,79 @@
 #include <vector>
 #include "Acceptor.h"
 #include "inner/TcpConnectionImpl.h"
+#ifdef BH_TRANTOR_ORDERED_SLOTS
+#include <algorithm>
+#include <array>
+#include <type_traits>
+
+namespace
+{
+// Only unused storage is sorted. Never relocate a live connection or change
+// epoll callback order. allocate_shared rebinds this to its control-block type.
+template <class T>
+struct OrderedSlots
+{
+    using value_type = T;
+    using is_always_equal = std::true_type;
+    using Pool = bh_pool_detail::SharedAllocator<T>;
+
+    OrderedSlots() = default;
+    template <class U>
+    OrderedSlots(const OrderedSlots<U> &) noexcept {}
+    template <class U>
+    bool operator==(const OrderedSlots<U> &) const noexcept { return true; }
+
+    struct Batch
+    {
+        std::array<T *, 32> slots{};
+        size_t count = 0;
+
+        Batch()
+        {
+            // Initialize the underlying thread cache first so it outlives us.
+            slots[0] = Pool{}.allocate(1);
+            count = 1;
+        }
+        ~Batch()
+        {
+            while (count) Pool{}.deallocate(slots[--count], 1);
+        }
+        void refill()
+        {
+            while (count < slots.size())
+            {
+                try
+                {
+                    T *slot = Pool{}.allocate(1);
+                    slots[count++] = slot;
+                }
+                catch (const std::bad_alloc &)
+                {
+                    // Speculative reservations must not reject a valid accept.
+                    if (!count) throw;
+                    break;
+                }
+            }
+            std::sort(slots.begin(), slots.begin() + count, std::less<T *>{});
+        }
+    };
+
+    T *allocate(size_t n)
+    {
+        if (n != 1) return Pool{}.allocate(n);
+        static thread_local Batch batch;
+        if (!batch.count) batch.refill();
+        return batch.slots[--batch.count];
+    }
+    void deallocate(T *p, size_t n) noexcept
+    {
+        // Last release can occur on a Worker after the accept thread exits.
+        Pool{}.deallocate(p, n);
+    }
+};
+}  // namespace
+#endif
+
 using namespace trantor;
 using namespace std::placeholders;
 
@@ -97,13 +170,29 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
         assert(sslContextPtr_);
         newPtr = make_segmented_shared<TcpConnectionImpl>(
             ioLoop, sockfd, peer, policyPtr_, sslContextPtr_, initialReadBufferBytes_,
-            tcpNoDelay_, tcpKeepAlive_);
+            tcpNoDelay_, tcpKeepAlive_,
+#ifdef __linux__
+            true
+#else
+            false
+#endif
+        );
     }
     else
     {
+#ifdef BH_TRANTOR_ORDERED_SLOTS
+        newPtr = std::allocate_shared<TcpConnectionImpl>(OrderedSlots<TcpConnectionImpl>{},
+#else
         newPtr = make_segmented_shared<TcpConnectionImpl>(
+#endif
             ioLoop, sockfd, peer, nullptr, nullptr, initialReadBufferBytes_,
-            tcpNoDelay_, tcpKeepAlive_);
+            tcpNoDelay_, tcpKeepAlive_,
+#ifdef __linux__
+            true
+#else
+            false
+#endif
+        );
     }
 
     newPtr->setCallbacks(connectionCallbacks_);
@@ -136,6 +225,7 @@ void TcpServer::start()
             }
         }
         LOG_TRACE << "map size=" << timingWheelMap_.size();
+        acceptorPtr_->setListenSocketOptions(tcpNoDelay_, tcpKeepAlive_);
         acceptorPtr_->listen();
         started_ = true;
     });

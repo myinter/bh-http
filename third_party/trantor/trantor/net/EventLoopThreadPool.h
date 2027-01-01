@@ -31,6 +31,8 @@ namespace trantor
 class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
 {
   public:
+    using ThreadInitCallback = std::function<void(size_t)>;
+
     EventLoopThreadPool() = delete;
 
     /**
@@ -38,9 +40,12 @@ class TRANTOR_EXPORT EventLoopThreadPool : NonCopyable
      *
      * @param threadNum The number of threads
      * @param name The name of the EventLoopThreadPool object.
+     * @param initCallback Optional callback invoked on each thread before
+     *        constructing its EventLoop (e.g. CPU pinning / nice).
      */
     EventLoopThreadPool(size_t threadNum,
-                        const std::string &name = "EventLoopThreadPool");
+                        const std::string &name = "EventLoopThreadPool",
+                        ThreadInitCallback initCallback = nullptr);
 
     /**
      * @brief Run all event loops in the pool.

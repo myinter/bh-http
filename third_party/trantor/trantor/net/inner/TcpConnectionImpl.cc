@@ -27,7 +27,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #ifdef __linux__
 #include <sys/sendfile.h>
 #include <poll.h>
@@ -90,8 +89,12 @@ class ActivityScope
   public:
     ActivityScope(const void *owner,
                   std::chrono::steady_clock::time_point &stamp,
-                  bool enabled) noexcept
-        : stamp_(stamp), enabled_(enabled)
+                  EventLoop *loop,
+                  std::size_t idleTimeoutSeconds) noexcept
+        : stamp_(stamp),
+          loop_(loop),
+          enabled_(idleTimeoutSeconds != 0),
+          useLoopNow_(idleTimeoutSeconds >= 5)
     {
         if (enabled_)
         {
@@ -104,22 +107,29 @@ class ActivityScope
     ~ActivityScope()
     {
         if (!enabled_) return;
-        if (currentActive_) stamp_ = std::chrono::steady_clock::now();
+        // For typical timeouts (>= 5s) the 1s timing wheel does not need a
+        // fresh clock read per callback; keep exact completion time for very
+        // short timeouts so a slow callback cannot cause an early idle close.
+        if (currentActive_)
+            stamp_ = useLoopNow_ ? loop_->steadyNow() : std::chrono::steady_clock::now();
         currentOwner_ = previousOwner_;
         currentActive_ = previousActive_;
     }
     static void mark(const void *owner,
-                     std::chrono::steady_clock::time_point &stamp) noexcept
+                     std::chrono::steady_clock::time_point &stamp,
+                     std::chrono::steady_clock::time_point now) noexcept
     {
         if (currentOwner_ == owner)
             currentActive_ = true;
         else
-            stamp = std::chrono::steady_clock::now();
+            stamp = now;
     }
 
   private:
     std::chrono::steady_clock::time_point &stamp_;
+    EventLoop *loop_;
     bool enabled_;
+    bool useLoopNow_;
     const void *previousOwner_ = nullptr;
     bool previousActive_ = false;
     static thread_local const void *currentOwner_;
@@ -127,6 +137,48 @@ class ActivityScope
 };
 thread_local const void *ActivityScope::currentOwner_ = nullptr;
 thread_local bool ActivityScope::currentActive_ = false;
+
+// 单线程直写用的临时节点：不分配对象池节点、不复制 shared_ptr；
+// 仅在完整写出时零开销，未写完后半部再转为真正的 SharedBufferNode 入队。
+class BorrowedHeaderBodyNode final : public BufferNode
+{
+  public:
+    BorrowedHeaderBodyNode(MsgBuffer &header, std::string_view body) noexcept
+        : header_(header), body_(body) {}
+
+    void getData(const char *&data, size_t &len) override
+    {
+        if (header_.readableBytes() != 0)
+        {
+            data = header_.peek();
+            len = header_.readableBytes();
+        }
+        else
+        {
+            data = body_.data();
+            len = body_.size();
+        }
+    }
+    std::string_view nextData() const override
+    {
+        return header_.readableBytes() != 0 ? body_ : std::string_view{};
+    }
+    void retrieve(size_t len) override
+    {
+        const size_t head = std::min(len, header_.readableBytes());
+        header_.retrieve(head);
+        body_.remove_prefix(len - head);
+    }
+    long long remainingBytes() const override
+    {
+        return static_cast<long long>(header_.readableBytes() + body_.size());
+    }
+    std::string_view bodyView() const noexcept { return body_; }
+
+  private:
+    MsgBuffer &header_;
+    std::string_view body_;
+};
 }  // namespace
 
 #ifdef _WIN32
@@ -233,34 +285,42 @@ TcpConnectionImpl::TcpConnectionImpl(EventLoop *loop,
                                      SSLContextPtr ctx,
                                      size_t initialReadBufferBytes,
                                      bool tcpNoDelay,
-                                     bool tcpKeepAlive)
+                                     bool tcpKeepAlive,
+                                     bool optionsInherited)
     : loop_(loop),
-      ioChannel_(loop, socketfd),
       socket_(socketfd),
       readBuffer_(initialReadBufferBytes > MsgBuffer::kBufferOffset
                       ? initialReadBufferBytes - MsgBuffer::kBufferOffset
                       : size_t{0},
                   MsgBuffer::LazyInit{}),
+      ioChannel_(loop, socketfd),
       peerAddr_(peerAddr)
 {
     LOG_TRACE << "new connection:" << peerAddr.toIpPort();
+    ioChannel_.tcpConnection_ = true;
     ioChannel_.setRawCallbacks(
         this,
-        [](void *p) { static_cast<TcpConnectionImpl *>(p)->readCallback(); },
+        [](void *p) { static_cast<TcpConnectionImpl *>(p)->readPlainCallback(); },
         [](void *p) { static_cast<TcpConnectionImpl *>(p)->writeCallback(); },
         [](void *p) { static_cast<TcpConnectionImpl *>(p)->handleClose(); },
         [](void *p) { static_cast<TcpConnectionImpl *>(p)->handleError(); });
-    // 连接级 socket 选项可由监听接口配置：CON-1M 等长连接场景可关闭
-    // 内核 keepalive 以省去 1M socket 的定时器与 setsockopt 开销。
-    if (tcpKeepAlive)
-        socket_.setKeepAlive(true);
-    // HTTP/1.1 短响应、TLS 记录和 WebSocket 小帧经常需要多次 write；
-    // 默认关闭 Nagle，避免等待对端 ACK / delayed ACK 造成的延迟抖动。
-    if (tcpNoDelay)
-        socket_.setTcpNoDelay(true);
+    // 连接级 socket 选项可由监听接口配置：Linux 上由监听 socket 继承，
+    // 省去每个已接受连接两次 setsockopt() 系统调用。
+    if (!optionsInherited)
+    {
+        if (tcpKeepAlive)
+            socket_.setKeepAlive(true);
+        // HTTP/1.1 短响应、TLS 记录和 WebSocket 小帧经常需要多次 write；
+        // 默认关闭 Nagle，避免等待对端 ACK / delayed ACK 造成的延迟抖动。
+        if (tcpNoDelay)
+            socket_.setTcpNoDelay(true);
+    }
 
     if (policy != nullptr)
     {
+        ioChannel_.setRawReadCallback([](void *p) {
+            static_cast<TcpConnectionImpl *>(p)->readCallback();
+        });
         tlsHandshakePending_ = true;
         tlsProviderPtr_ =
             newTLSProvider(this, std::move(policy), std::move(ctx));
@@ -280,12 +340,17 @@ const InetAddress &TcpConnectionImpl::localAddr() const
     // 本地地址只在真正被读取时通过 getsockname 解析一次。
     // 大多数连接从不调用 localAddr()，延迟解析既省去 connect 时的系统调用，
     // 也把 36B 的缓存状态移出每个连接对象（仅首次访问时池化分配）。
-    if (!localAddrState_)
-        localAddrState_ = make_segmented_raw_local<LocalAddrState>();
-    std::call_once(localAddrState_->once, [this]() {
-        localAddrState_->addr = InetAddress(Socket::getLocalAddr(socket_.fd()));
-    });
-    return localAddrState_->addr;
+    auto *state = localAddrState_.load(std::memory_order_acquire);
+    if (!state)
+    {
+        auto *fresh = make_segmented_raw<LocalAddrState>(InetAddress(Socket::getLocalAddr(socket_.fd())));
+        if (localAddrState_.compare_exchange_strong(state, fresh,
+                    std::memory_order_acq_rel, std::memory_order_acquire))
+            state = fresh;
+        else
+            reset_segmented_raw(fresh);
+    }
+    return state->addr;
 }
 
 TcpConnectionImpl::~TcpConnectionImpl()
@@ -316,19 +381,64 @@ TcpConnectionImpl::~TcpConnectionImpl()
     if (tlsProviderPtr_ && status_ == ConnStatus::Connected)
         tlsProviderPtr_->close();
     releaseTlsPendingState();
-    reset_segmented_raw_local(localAddrState_);
+    auto *localState = localAddrState_.load(std::memory_order_relaxed);
+    reset_segmented_raw(localState);
 }
 
 void TcpConnectionImpl::readCallback()
 {
-    // LOG_TRACE<<"read Callback";
     loop_->assertInLoopThread();
     // A readiness event may have been returned before reading was paused.
     if (applicationReadPaused_ ||
         (backpressure_ && backpressure_->paused && !tlsProviderPtr_ &&
          !encryptionPending_ && !tlsHandshakePending_))
         return;
-    ActivityScope activity(this, lastActiveTime_, idleTimeout_.load(std::memory_order_relaxed) != 0);
+    ActivityScope activity(this, lastActiveTime_, loop_, idleTimeout_.load(std::memory_order_relaxed));
+    readGeneric();
+}
+
+void TcpConnectionImpl::dispatchPlainRead(size_t bytes)
+{
+    extendLife();
+    bytesReceived_ += bytes;
+    TRANTOR_IO_ADD(plainReceives, 1);
+    if (hasBorrowedReceive())
+        invokeBorrowedReceive(*this, &readBuffer_);
+    else
+        invokeRecvMsgCallback(shared_from_this(), &readBuffer_);
+}
+
+void TcpConnectionImpl::readPlainCallback()
+{
+    loop_->assertInLoopThread();
+    if (applicationReadPaused_ || (backpressure_ && backpressure_->paused))
+        return;
+    ActivityScope activity(this, lastActiveTime_, loop_, idleTimeout_.load(std::memory_order_relaxed));
+    // A filled buffer or an error is passed to the generic reader together
+    // with the actual syscall result. It must never read the prefix twice.
+    if (fullReadStreak_ == 0 && readBuffer_.isPreparedForRead())
+    {
+        size_t offered = 0;
+        int error = 0;
+        const auto n = readBuffer_.readIntoPreparedBuffer(socket_.fd(),
+                                    loop_->ioByteBudget(false), &offered, &error);
+        if (n > 0 && static_cast<size_t>(n) < offered)
+        {
+            dispatchPlainRead(static_cast<size_t>(n));
+            return;
+        }
+        if (offered)
+        {
+            readGeneric(true, n, offered, error);
+            return;
+        }
+    }
+    readGeneric();
+}
+
+void TcpConnectionImpl::readGeneric(bool haveFirstRead, ssize_t firstRead,
+                                    size_t firstOffered, int firstError)
+{
     // 单次事件循环最多读取 64 KiB，与发送侧的每轮预算保持一致，
     // 防止持续有数据的连接独占事件循环，让同一循环上的其它连接有机会被处理。
     if (tlsProviderPtr_ && tlsProviderPtr_->direct)
@@ -350,7 +460,7 @@ void TcpConnectionImpl::readCallback()
         return;
     }
     const size_t kMaxReadBytesPerLoopTurn = loop_->ioByteBudget(fullReadStreak_ >= 3);
-    constexpr size_t bulkPayload = 16 * 1024 - MsgBuffer::kBufferOffset;
+    constexpr size_t bulkPayload = 64 * 1024 - MsgBuffer::kBufferOffset;
     // A connection that recently filled large reads can reuse the bounded
     // bulk size at the start of its next burst.
     if (fullReadStreak_ >= 2 && !readBuffer_.readableBytes() &&
@@ -366,6 +476,14 @@ void TcpConnectionImpl::readCallback()
     {
         size_t offered = 0;
         ssize_t n;
+        if (haveFirstRead)
+        {
+            haveFirstRead = false;
+            n = firstRead;
+            offered = firstOffered;
+            ret = firstError;
+        }
+        else
 #ifdef BH_NET_PICOTLS
         // A warm picotls connection usually receives a complete small request
         // in one contiguous read. Keep the existing drain, fairness budget and
@@ -383,7 +501,8 @@ void TcpConnectionImpl::readCallback()
 #endif
         {
             n = readBuffer_.readFd(socket_.fd(), &ret, &offered,
-                                   kMaxReadBytesPerLoopTurn - totalRead);
+                                   kMaxReadBytesPerLoopTurn - totalRead,
+                                   fullReadStreak_ >= 1 ? bulkPayload : 0);
         }
         // LOG_TRACE<<"read "<<n<<" bytes from socket";
         if (n == 0)
@@ -447,7 +566,7 @@ void TcpConnectionImpl::readCallback()
             ++fullReadStreak_;
         const size_t have = readBuffer_.readableBytes();
         if (totalRead < kMaxReadBytesPerLoopTurn &&
-            fullReadStreak_ >= 2 && have >= 1024 && have < bulkPayload / 2)
+            fullReadStreak_ >= 1 && have >= 1024 && have < bulkPayload / 2)
             readBuffer_.reserveWritableBytes(bulkPayload - have);
     }
 
@@ -467,7 +586,11 @@ void TcpConnectionImpl::readCallback()
         }
         else
         {
-            invokeRecvMsgCallback(shared_from_this(), &readBuffer_);
+            TRANTOR_IO_ADD(plainReceives, 1);
+            if (hasBorrowedReceive())
+                invokeBorrowedReceive(*this, &readBuffer_);
+            else
+                invokeRecvMsgCallback(shared_from_this(), &readBuffer_);
         }
     }
 
@@ -523,7 +646,7 @@ void TcpConnectionImpl::keepAlive()
 void TcpConnectionImpl::extendLife()
 {
     if (idleTimeout_.load(std::memory_order_relaxed))
-        ActivityScope::mark(this, lastActiveTime_);
+        ActivityScope::mark(this, lastActiveTime_, loop_->steadyNow());
 }
 
 void TcpConnectionImpl::onKickoffExpired()
@@ -707,12 +830,22 @@ void TcpConnectionImpl::dispatchTlsRead(MsgBuffer *buffer)
 {
     BH_TRAFFIC_ADD(tlsReads, 1);
     TlsReadDispatch dispatch(this);
-    if (const auto *scope = tlsReadScope())
+    const auto *rare = rareCallbacksForRead();
+    if (rare && rare->tlsReadScope)
     {
-        // Copy the callable because a synchronous close can release the
-        // connection's rare callbacks during the read.
-        auto callback = *scope;
-        callback([this, buffer] { tlsProviderPtr_->recvData(buffer); });
+        // Copy the raw function/context before dispatch: a synchronous close
+        // may release the connection's rare callbacks during the read.
+        const auto scope = rare->tlsReadScope;
+        void *scopeContext = rare->tlsReadScopeContext;
+        struct ReadContext
+        {
+            TcpConnectionImpl *self;
+            MsgBuffer *buffer;
+        } readContext{this, buffer};
+        scope(scopeContext, [](void *p) {
+            auto *ctx = static_cast<ReadContext *>(p);
+            ctx->self->tlsProviderPtr_->recvData(ctx->buffer);
+        }, &readContext);
     }
     else
         tlsProviderPtr_->recvData(buffer);
@@ -733,7 +866,7 @@ void TcpConnectionImpl::resumeTlsRead()
 void TcpConnectionImpl::writeCallback()
 {
     loop_->assertInLoopThread();
-    ActivityScope activity(this, lastActiveTime_, idleTimeout_.load(std::memory_order_relaxed) != 0);
+    ActivityScope activity(this, lastActiveTime_, loop_, idleTimeout_.load(std::memory_order_relaxed));
     if (ioChannel_.isWriting())
     {
         if (tlsProviderPtr_)
@@ -873,7 +1006,13 @@ void TcpConnectionImpl::handleClose()
     loop_->assertInLoopThread();
     cancelIdle();
     status_ = ConnStatus::Disconnected;
+#if defined(__linux__) || defined(__APPLE__)
+    // Defer kernel epoll/kqueue removal to close(fd) in connectDestroyed() when
+    // the connection is removed from the loop, avoiding EPOLL_CTL_DEL / EV_DELETE.
+    ioChannel_.disableAllNoUpdate();
+#else
     ioChannel_.disableAll();
+#endif
     //  ioChannel_.remove();
     auto guardThis = shared_from_this();
     invokeConnectionCallback(guardThis);
@@ -883,7 +1022,6 @@ void TcpConnectionImpl::handleClose()
         invokeCloseCallback(guardThis);
     }
     releaseTlsPendingState();
-    reset_segmented_raw_local(localAddrState_);
     releaseThreadLocalResources();
 }
 void TcpConnectionImpl::handleError()
@@ -919,11 +1057,24 @@ void TcpConnectionImpl::connectDestroyed()
     if (status_ == ConnStatus::Connected)
     {
         status_ = ConnStatus::Disconnected;
+#if defined(__linux__) || defined(__APPLE__)
+        ioChannel_.disableAllNoUpdate();
+#else
         ioChannel_.disableAll();
+#endif
 
         invokeConnectionCallback(shared_from_this());
     }
     clearWriteBackpressure();
+#if defined(__linux__) || defined(__APPLE__)
+    // Closing the socket removes an un-dup'd fd from epoll/kqueue automatically,
+    // allowing removeChannel() to skip EPOLL_CTL_DEL / EV_DELETE.
+    if (ioChannel_.isNoneEvent() && socket_.fd() >= 0)
+    {
+        socket_.closeFd();
+        ioChannel_.markFdClosed();
+    }
+#endif
     ioChannel_.remove();
 }
 void TcpConnectionImpl::shutdown()
@@ -982,20 +1133,21 @@ void TcpConnectionImpl::forceClose()
     });
 }
 #ifndef _WIN32
-void TcpConnectionImpl::sendInLoop(const void *buffer, size_t length)
+SendResult TcpConnectionImpl::sendInLoop(const void *buffer, size_t length)
 #else
-void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
+SendResult TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
 #endif
 {
     loop_->assertInLoopThread();
     if (status_ != ConnStatus::Connected)
     {
         LOG_DEBUG << "Connection is not connected,give up sending";
-        return;
+        return SendResult::Closed;
     }
+    if (!length) return SendResult::Sent;
     if (encryptionPending_ || tlsHandshakePending_)
     {
-        if (!reserveQueuedBytes(length)) return;
+        if (!reserveQueuedBytes(length)) return SendResult::Rejected;
         auto &pending = ensureTlsPendingState().pendingTlsWriteBufferList;
         if (pending.empty() || !pending.back()->canAppend())
         {
@@ -1009,23 +1161,33 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
             notifyHighWaterMark(shared_from_this(),
                                 pending.back()->remainingBytes());
         }
-        return;
+        return SendResult::Queued;
     }
     ssize_t sendLen = 0;
     if (!ioChannel_.isWriting() && writeBufferList_.empty())
     {
         // send directly
-        sendLen = writeInLoop(buffer, std::min(length, kMaxDirectMemoryBytes));
+        TRANTOR_IO_ADD(directWriteAttempts, 1);
+        const auto offered = std::min(length, kMaxDirectMemoryBytes);
+        // Plain sockets bypass the TLS dispatch. writeRaw handles EINTR,
+        // EAGAIN, byte accounting, activity and write readiness.
+#ifdef BH_TRANTOR_LEGACY_WRITE_DISPATCH
+        sendLen = writeInLoop(buffer, offered);
+#else
+        sendLen = tlsProviderPtr_ ? writeInLoop(buffer, offered)
+                                  : writeRaw(static_cast<const char *>(buffer), offered);
+#endif
+        TRANTOR_IO_ADD(directWriteComplete, sendLen >= 0 && static_cast<size_t>(sendLen) == length);
         if (sendLen < 0)
         {
             LOG_TRACE << "write error";
-            return;
+            return SendResult::Rejected;
         }
         length -= sendLen;
     }
     if (length > 0 && status_ == ConnStatus::Connected)
     {
-        if (!reserveQueuedBytes(length)) return;
+        if (!reserveQueuedBytes(length)) return SendResult::Rejected;
         // A budget-limited direct write can finish its offered prefix in
         // full. The remaining bytes still need a writable notification.
         if (!ioChannel_.isWriting()) ioChannel_.enableWriting();
@@ -1053,7 +1215,15 @@ void TcpConnectionImpl::sendInLoop(const char *buffer, size_t length)
                 shared_from_this(),
                 tlsProviderPtr_->getBufferedData().readableBytes());
         }
+        return SendResult::Queued;
     }
+    return length ? SendResult::Closed : SendResult::Sent;
+}
+
+SendResult TcpConnectionImpl::sendInLoopChecked(const char *data, size_t length)
+{
+    if (!loop_->isInLoopThread()) return SendResult::WrongThread;
+    return sendInLoop(data, length);
 }
 // The order of data sending should be same as the order of calls of send()
 void TcpConnectionImpl::send(const std::shared_ptr<std::string> &msgPtr)
@@ -1290,6 +1460,25 @@ void TcpConnectionImpl::sendBuffers(std::shared_ptr<MsgBuffer> header,
 {
     if (loop_->isInLoopThread())
     {
+        // 空闲连接且非 TLS：先用栈上借用节点 writev 直写，避免为每个响应
+        // 构造/回收 BufferNode 以及复制 bodyOwner 的原子引用计数。
+        if (!tlsProviderPtr_ && !encryptionPending_ && !tlsHandshakePending_ &&
+            writeBufferList_.empty() && !ioChannel_.isWriting() &&
+            status_ == ConnStatus::Connected && header && !body.empty() &&
+            header->readableBytes() + body.size() <= kMaxDirectMemoryBytes)
+        {
+            BorrowedHeaderBodyNode node(*header, body);
+            if (sendNodeInLoop(&node, kMaxDirectMemoryBytes) < 0)
+                return;
+            if (node.remainingBytes() == 0)
+                return;
+            if (status_ == ConnStatus::Connected)
+            {
+                sendRawNode(BufferNode::newSharedBufferNodeRaw(
+                    std::move(header), std::move(bodyOwner), node.bodyView()), false);
+            }
+            return;
+        }
         sendRawNode(BufferNode::newSharedBufferNodeRaw(
             std::move(header), std::move(bodyOwner), body));
         return;
@@ -1743,6 +1932,11 @@ void TcpConnectionImpl::startEncryption(
     pendingTlsIsServer_ = isServer;
     pendingState.pendingUpgradeCallback = std::move(upgradeCallback);
     encryptionPending_ = true;
+    // Switch before any plaintext writes drain; pipelined TLS records must
+    // remain in the generic STARTTLS path even while the upgrade is pending.
+    ioChannel_.setRawReadCallback([](void *p) {
+        static_cast<TcpConnectionImpl *>(p)->readCallback();
+    });
 
     // writeBufferList_ contains plaintext accepted before startEncryption().
     // Its partial write already enabled the channel's write notification, so
@@ -1820,6 +2014,11 @@ void TcpConnectionImpl::onSslMessage(TcpConnection *self, MsgBuffer *buffer)
 {
     BH_TRAFFIC_ADD(plaintextCallbacks, 1);
     auto *connection = static_cast<TcpConnectionImpl *>(self);
+    if (connection->hasBorrowedReceive())
+    {
+        connection->invokeBorrowedReceive(*self, buffer);
+        return;
+    }
     if (const auto *owner = TlsReadDispatch::ownerFor(connection))
         self->invokeRecvMsgCallback(*owner, buffer);
     else

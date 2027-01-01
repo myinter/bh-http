@@ -42,17 +42,12 @@ class TimerQueue : NonCopyable
     void invalidateTimer(TimerId id);
 #ifdef __linux__
     void reset();
-#else
-    int64_t getTimeout() const;
-    void processTimers();
 #endif
+    int64_t getTimeout() const;
+    int64_t getTimeoutNs() const;
+    void processTimers();
   protected:
     EventLoop *loop_;
-#ifdef __linux__
-    int timerfd_;
-    std::shared_ptr<Channel> timerfdChannelPtr_;
-    void handleRead();
-#endif
     // Timer 对象由 TimerQueue 独占；使用对象池裸指针 create/recycle，避免每定时器
     // 一份 shared_ptr 控制块和原子引用计数。
     PooledVector<Timer*> timers_{BlockMemPool::global()};

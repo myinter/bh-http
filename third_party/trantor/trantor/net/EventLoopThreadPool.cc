@@ -16,12 +16,17 @@
 #include <trantor/net/EventLoopThreadPool.h>
 using namespace trantor;
 EventLoopThreadPool::EventLoopThreadPool(size_t threadNum,
-                                         const std::string &name)
+                                         const std::string &name,
+                                         ThreadInitCallback initCallback)
     : loopIndex_(0)
 {
     for (size_t i = 0; i < threadNum; ++i)
     {
-        loopThreadVector_.emplace_back(make_segmented_shared<EventLoopThread>(name));
+        EventLoopThread::ThreadInitCallback cb;
+        if (initCallback)
+            cb = [initCallback, i]() { initCallback(i); };
+        loopThreadVector_.emplace_back(
+            make_segmented_shared<EventLoopThread>(name, std::move(cb)));
     }
 }
 void EventLoopThreadPool::start()

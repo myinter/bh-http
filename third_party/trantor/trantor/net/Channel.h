@@ -136,6 +136,12 @@ class TRANTOR_EXPORT Channel : NonCopyable
         reset_segmented_raw(genericCallbacks_);
     }
 
+    // Change only the read handler; STARTTLS switches it before accepting
+    // further socket events. Must be called on the owning loop.
+    void setRawReadCallback(RawCallback read) noexcept { rawRead_ = read; }
+    // Used only after the event loop has checked batch removal.
+    const void *tcpRawOwner() const noexcept { return tcpConnection_ ? rawOwner_ : nullptr; }
+
     ~Channel();
 
     /**
@@ -189,6 +195,20 @@ class TRANTOR_EXPORT Channel : NonCopyable
             return;
         events_ = kNoneEvent;
         update();
+    }
+    // Clear local interest without issuing EPOLL_CTL_DEL; the caller guarantees
+    // close(fd) runs before the Channel is removed/destroyed.
+    void disableAllNoUpdate() noexcept
+    {
+        events_ = kNoneEvent;
+    }
+    void markFdClosed() noexcept
+    {
+        fdClosed_ = true;
+    }
+    bool isFdClosed() const noexcept
+    {
+        return fdClosed_;
     }
 
     /**
@@ -320,7 +340,9 @@ class TRANTOR_EXPORT Channel : NonCopyable
     friend class PollPoller;
     void update();
     void handleEvent();
+    void handleEvent(int revents);
     void handleEventSafely();
+    void handleEventSafely(int revents);
     int setRevents(int revt)
     {
         // LOG_TRACE<<"revents="<<revt;
@@ -354,6 +376,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
     GenericCallbacks &ensureGeneric()
     {
         rawOwner_ = nullptr;
+        tcpConnection_ = false;
         if (!genericCallbacks_)
             genericCallbacks_ = make_segmented_raw<GenericCallbacks>();
         return *genericCallbacks_;
@@ -369,7 +392,10 @@ class TRANTOR_EXPORT Channel : NonCopyable
 #endif
     int index_;
     int registeredEvents_{-1};
+    friend class TcpConnectionImpl;
+    bool tcpConnection_{false};
     bool addedToLoop_{false};
+    bool fdClosed_{false};
     void *rawOwner_ = nullptr;
     RawCallback rawRead_ = nullptr;
     RawCallback rawWrite_ = nullptr;
