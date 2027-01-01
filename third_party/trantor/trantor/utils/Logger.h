@@ -98,12 +98,14 @@ class TRANTOR_EXPORT Logger : public NonCopyable
     Logger(SourceFile file, int line);
     Logger(SourceFile file, int line, LogLevel level);
     Logger(SourceFile file, int line, bool isSysErr);
+    Logger(SourceFile file, int line, bool isSysErr, int savedErrno);
     Logger(SourceFile file, int line, LogLevel level, const char *func);
 
     // LOG_COMPACT only <time><ThreadID><Level>
     Logger();
     Logger(LogLevel level);
     Logger(bool isSysErr);
+    Logger(bool isSysErr, int savedErrno);
 
     ~Logger();
     Logger &setIndex(int index)

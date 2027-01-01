@@ -149,6 +149,11 @@ void TcpServer::setBeforeListenSockOptCallback(SockOptCallback cb)
     acceptorPtr_->setBeforeListenSockOptCallback(std::move(cb));
 }
 
+void TcpServer::setAfterListenSockOptCallback(SockOptCallback cb)
+{
+    acceptorPtr_->setAfterListenSockOptCallback(std::move(cb));
+}
+
 void TcpServer::setAfterAcceptSockOptCallback(SockOptCallback cb)
 {
     acceptorPtr_->setAfterAcceptSockOptCallback(std::move(cb));

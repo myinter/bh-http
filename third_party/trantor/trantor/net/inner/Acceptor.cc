@@ -65,6 +65,8 @@ void Acceptor::listen()
     if (beforeListenSetSockOptCallback_)
         beforeListenSetSockOptCallback_(sock_.fd());
     sock_.listen();
+    if (afterListenSetSockOptCallback_)
+        afterListenSetSockOptCallback_(sock_.fd());
     acceptChannel_.enableReading();
 }
 

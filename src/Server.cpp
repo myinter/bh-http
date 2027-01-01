@@ -2231,7 +2231,10 @@ namespace bh_http
 #if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
                         if (usePerIoAcceptor && config.reusePortCpuAffinity && i + 1 == count)
                         {
-                            result->setBeforeListenSockOptCallback([this, count](int fd) {
+                            // A reuseport filter on a bound but not yet listening
+                            // socket prevents it joining the existing group.
+                            // Earlier starts complete synchronously via onLoop.
+                            result->setAfterListenSockOptCallback([this, count](int fd) {
                                 attachReusePortCpuCbpf(fd, count);
                             });
                         }

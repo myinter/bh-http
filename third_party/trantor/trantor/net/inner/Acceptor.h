@@ -48,6 +48,11 @@ class Acceptor : NonCopyable
         beforeListenSetSockOptCallback_ = std::move(cb);
     }
 
+    void setAfterListenSockOptCallback(AcceptorSockOptCallback cb)
+    {
+        afterListenSetSockOptCallback_ = std::move(cb);
+    }
+
     void setAfterAcceptSockOptCallback(AcceptorSockOptCallback cb)
     {
         afterAcceptSetSockOptCallback_ = std::move(cb);
@@ -70,6 +75,7 @@ class Acceptor : NonCopyable
     Channel acceptChannel_;
     void readCallback();
     AcceptorSockOptCallback beforeListenSetSockOptCallback_;
+    AcceptorSockOptCallback afterListenSetSockOptCallback_;
     AcceptorSockOptCallback afterAcceptSetSockOptCallback_;
     bool tcpNoDelay_ = false;
     bool tcpKeepAlive_ = false;

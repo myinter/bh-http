@@ -233,7 +233,13 @@ Logger::Logger(SourceFile file, int line, LogLevel level, const char *func)
     spdLogMessageOffset_ = logStream_.bufferLength();
 #endif
 }
-Logger::Logger(SourceFile file, int line, bool)
+// Capture errno before member initialization and timestamp formatting can change it.
+Logger::Logger(SourceFile file, int line, bool isSysErr)
+    : Logger(file, line, isSysErr, errno)
+{
+}
+
+Logger::Logger(SourceFile file, int line, bool, int savedErrno)
     : sourceFile_(file), fileLine_(line), level_(kFatal)
 {
     formatTime();
@@ -241,9 +247,9 @@ Logger::Logger(SourceFile file, int line, bool)
 #ifdef TRANTOR_SPDLOG_SUPPORT
     spdLogMessageOffset_ = logStream_.bufferLength();
 #endif
-    if (errno != 0)
+    if (savedErrno != 0)
     {
-        logStream_ << strerror_tl(errno) << " (errno=" << errno << ") ";
+        logStream_ << strerror_tl(savedErrno) << " (errno=" << savedErrno << ") ";
     }
 }
 
@@ -264,16 +270,20 @@ Logger::Logger(LogLevel level) : level_(std::clamp(level, kTrace, kFatal))
     spdLogMessageOffset_ = logStream_.bufferLength();
 #endif
 }
-Logger::Logger(bool) : level_(kFatal)
+Logger::Logger(bool isSysErr) : Logger(isSysErr, errno)
+{
+}
+
+Logger::Logger(bool, int savedErrno) : level_(kFatal)
 {
     formatTime();
     logStream_ << T(logLevelStr[level_], 7);
 #ifdef TRANTOR_SPDLOG_SUPPORT
     spdLogMessageOffset_ = logStream_.bufferLength();
 #endif
-    if (errno != 0)
+    if (savedErrno != 0)
     {
-        logStream_ << strerror_tl(errno) << " (errno=" << errno << ") ";
+        logStream_ << strerror_tl(savedErrno) << " (errno=" << savedErrno << ") ";
     }
 }
 

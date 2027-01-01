@@ -70,10 +70,13 @@ void Socket::bindAddress(const InetAddress &localaddr)
 #else
         const int error = errno;
 #endif
-        LOG_SYSERR << ", Bind address failed at " << localaddr.toIpPort();
 #ifdef _WIN32
+        LOG_ERROR << "bind failed at " << localaddr.toIpPort() << " (error=" << error
+                  << ", " << std::error_code(error, std::system_category()).message() << ")";
         throw std::system_error(error, std::system_category(), "bind " + localaddr.toIpPort());
 #else
+        Logger(__FILE__, __LINE__, true, error).stream()
+            << "bind failed at " << localaddr.toIpPort();
         throw std::system_error(error, std::generic_category(), "bind " + localaddr.toIpPort());
 #endif
     }
@@ -89,10 +92,12 @@ void Socket::listen()
 #else
         const int error = errno;
 #endif
-        LOG_SYSERR << "listen failed";
 #ifdef _WIN32
+        LOG_ERROR << "listen failed (error=" << error << ", "
+                  << std::error_code(error, std::system_category()).message() << ")";
         throw std::system_error(error, std::system_category(), "listen");
 #else
+        Logger(__FILE__, __LINE__, true, error).stream() << "listen failed";
         throw std::system_error(error, std::generic_category(), "listen");
 #endif
     }

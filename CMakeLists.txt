@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bh-http VERSION 0.1.60 LANGUAGES C CXX)
+project(bh-http VERSION 0.1.61 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -227,6 +227,10 @@ if(BH_HTTP_BUILD_TESTS OR (BH_HTTP_IN_TREE AND BUILD_TESTING))
     target_link_libraries(trantor-io-test PRIVATE bh-http)
     add_test(NAME trantor-io COMMAND trantor-io-test)
     set_tests_properties(trantor-io PROPERTIES TIMEOUT 15)
+    add_executable(reuseport-listen-test tests/reuseport_listen.cpp)
+    target_link_libraries(reuseport-listen-test PRIVATE bh-http)
+    add_test(NAME reuseport-listen COMMAND reuseport-listen-test)
+    set_tests_properties(reuseport-listen PROPERTIES TIMEOUT 15)
     add_executable(tls-fairness-test tests/tls_fairness.cpp)
     target_link_libraries(tls-fairness-test PRIVATE bh-http OpenSSL::SSL OpenSSL::Crypto)
     target_compile_definitions(tls-fairness-test PRIVATE

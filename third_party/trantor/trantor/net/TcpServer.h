@@ -212,6 +212,11 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
      */
     void setBeforeListenSockOptCallback(SockOptCallback cb);
     /**
+     * @brief Set a callback invoked after listen succeeds, on the acceptor loop.
+     * Configure before start. The socket remains owned by the server.
+     */
+    void setAfterListenSockOptCallback(SockOptCallback cb);
+    /**
      * @brief Set the after accept setsockopt callback.
      *
      * @param cb This callback will be called after accept
