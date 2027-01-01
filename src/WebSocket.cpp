@@ -311,11 +311,28 @@ namespace bh_http
                                              WebSocketHandlers handlers,
                                              std::size_t maxMessageBytes,
                                              std::size_t maxPendingWriteBytes)
+        : WebSocketConnection(id,
+                              std::move(conn),
+                              make_segmented_shared<WebSocketHandlers>(std::move(handlers)),
+                              maxMessageBytes,
+                              maxPendingWriteBytes) {}
+
+    WebSocketConnection::WebSocketConnection(std::uint64_t id,
+                                             trantor::TcpConnectionPtr conn,
+                                             std::shared_ptr<const WebSocketHandlers> handlers,
+                                             std::size_t maxMessageBytes,
+                                             std::size_t maxPendingWriteBytes)
         : id_(id),
           conn_(std::move(conn)),
           handlers_(std::move(handlers)),
           maxMessageBytes_(maxMessageBytes),
           maxPendingWriteBytes_(maxPendingWriteBytes) {}
+
+    WebSocketConnection::~WebSocketConnection()
+    {
+        if (fragmentBuffer_ && conn_ && conn_->getLoop()->isInLoopThread())
+            releaseFragmentBuffer();
+    }
 
     std::string WebSocketConnection::computeAcceptKey(std::string_view clientKey)
     {
@@ -435,16 +452,16 @@ namespace bh_http
                 buffer.retrieveAll();
                 if (!binary && !ascii && !text_.consume({payload, len}, true)) return rejectText();
 #ifdef BH_HTTP_ENABLE_JSON
-                if (!binary && handlers_.onJson) {
+                if (!binary && handlers_ && handlers_->onJson) {
                     bh_net::ChannelPtr fallback;
                     if (!owner) fallback = shared_from_this();
                     if (WriteBatch::active && WriteBatch::active->socket != conn_.get())
                         WriteBatch::active->flush();
-                    handlers_.onJson(owner ? owner : fallback, bh_net::json::parse({payload, len}));
+                    handlers_->onJson(owner ? owner : fallback, bh_net::json::parse({payload, len}));
                     return true;
                 }
 #endif
-                if (handlers_.onMessage)
+                if (handlers_ && handlers_->onMessage)
                 {
 #if defined(BH_HTTP_WS_ECHO_HEADROOM) && !defined(BH_HTTP_WS_DISABLE_ECHO_HEADROOM)
                     EchoView echo(conn_.get(), decoded, {payload, len});
@@ -452,9 +469,9 @@ namespace bh_http
                     // The server holds the context throughout dispatch. Borrow its
                     // channel instead of upgrading a weak_ptr for every small frame.
                     if (owner)
-                        handlers_.onMessage(owner, {payload, len}, binary);
+                        handlers_->onMessage(owner, {payload, len}, binary);
                     else
-                        handlers_.onMessage(shared_from_this(), {payload, len}, binary);
+                        handlers_->onMessage(shared_from_this(), {payload, len}, binary);
                 }
                 return true;
             }
@@ -498,11 +515,11 @@ namespace bh_http
                 channel = shared_from_this();
             const auto &recipient = owner ? owner : channel;
 #ifdef BH_HTTP_ENABLE_JSON
-            if (!binary && handlers_.onJson)
-                return handlers_.onJson(recipient, bh_net::json::parse(payload));
+            if (!binary && handlers_ && handlers_->onJson)
+                return handlers_->onJson(recipient, bh_net::json::parse(payload));
 #endif
-            if (handlers_.onMessage)
-                handlers_.onMessage(recipient, payload, binary);
+            if (handlers_ && handlers_->onMessage)
+                handlers_->onMessage(recipient, payload, binary);
         };
         while (buffer.readableBytes() >= 2)
         {
@@ -521,7 +538,7 @@ namespace bh_http
             else
             {
                 const auto status = parseExtendedFrameHeader(
-                    data, readable, fragmented_, fragmentBuffer_.size(), maxMessageBytes_, frame);
+                    data, readable, fragmented_, fragmentBuffer_ ? fragmentBuffer_->size() : 0, maxMessageBytes_, frame);
                 if (status == FrameHeaderStatus::Invalid)
                     return false;
                 if (status == FrameHeaderStatus::NeedMore)
@@ -613,32 +630,26 @@ namespace bh_http
                 fragmentedBinary_ = (opcode == 0x2);
                 BH_TRAFFIC_ADD(copiedBytes, decoded.size());
                 BH_TRAFFIC_ADD(poolRequests, 1);
-                fragmentBuffer_.assign(decoded);
+                ensureFragmentBuffer().assign(decoded);
                 continue;
             }
             if (opcode == 0x0)
             {
                 if (!fragmented_)
                     return false;
-                if (decoded.size() > maxMessageBytes_ - fragmentBuffer_.size())
+                auto &fragBuf = ensureFragmentBuffer();
+                if (decoded.size() > maxMessageBytes_ - fragBuf.size())
                     return false;
                 BH_TRAFFIC_ADD(copiedBytes, decoded.size());
                 BH_TRAFFIC_ADD(poolRequests, 1);
-                fragmentBuffer_.append(decoded);
+                fragBuf.append(decoded);
                 if (fin)
                 {
                     fragmented_ = false;
-                    auto complete = std::move(fragmentBuffer_);
-                    fragmentBuffer_.clear();
+                    auto complete = std::move(fragBuf);
+                    releaseFragmentBuffer();
                     const bool binary = fragmentedBinary_;
                     deliver(complete.view(), binary);
-                    // A nested callback may have started another fragmented
-                    // message. Never overwrite its storage.
-                    if (!fragmented_ && fragmentBuffer_.empty() &&
-                        complete.capacity() <= 4096 && complete.capacity() > fragmentBuffer_.capacity()) {
-                        fragmentBuffer_ = std::move(complete);
-                        fragmentBuffer_.clear();
-                    }
                 }
                 continue;
             }
@@ -649,9 +660,14 @@ namespace bh_http
 
     void WebSocketConnection::onDisconnected()
     {
-        if (auto close = std::exchange(handlers_.onClose, {}))
+        releaseFragmentBuffer();
+        if (!closed_)
         {
-            try { close(shared_from_this()); } catch (...) {}
+            closed_ = true;
+            if (handlers_ && handlers_->onClose)
+            {
+                try { handlers_->onClose(shared_from_this()); } catch (...) {}
+            }
         }
     }
 

@@ -108,9 +108,9 @@ public:
                 if (slot) slot->retired.store(true, std::memory_order_release);
             }
         };
-        thread_local std::vector<std::pair<const MetricsRegistry*, LocalHandle>> bindings;
-        for (auto& [owner, handle] : bindings) {
-            if (owner == this) return *handle.slot;
+        thread_local std::vector<std::pair<std::uint64_t, LocalHandle>> bindings;
+        for (auto& [ownerId, handle] : bindings) {
+            if (ownerId == id_) return *handle.slot;
         }
         auto slot = make_segmented_shared<TlsMetricsSlot>();
         {
@@ -118,7 +118,7 @@ public:
             slots_.push_back(slot);
         }
         TlsMetricsSlot& ref = *slot;
-        bindings.emplace_back(this, LocalHandle{std::move(slot)});
+        bindings.emplace_back(id_, LocalHandle{std::move(slot)});
         return ref;
     }
 
@@ -146,6 +146,11 @@ public:
     static std::string formatPrometheus(const MetricsSnapshot& snap);
 
 private:
+    static std::uint64_t nextId() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint64_t id_ = nextId();
     mutable SmartLock mu_{true, 100};
     std::vector<std::shared_ptr<TlsMetricsSlot>> slots_;
 };

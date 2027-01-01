@@ -36,10 +36,16 @@ static int64_t howMuchTimeFromNowNs(const TimePoint &when)
 
 void TimerQueue::processTimers()
 {
+    if (timers_.empty())
+        return;
+    processTimers(std::chrono::steady_clock::now());
+}
+
+void TimerQueue::processTimers(const TimePoint &now)
+{
     loop_->assertInLoopThread();
     if (timers_.empty())
         return;
-    const auto now = std::chrono::steady_clock::now();
     if (timers_.front()->when() > now)
         return;
 

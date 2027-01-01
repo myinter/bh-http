@@ -238,10 +238,10 @@ namespace bh_http
             // Common small responses have no optional headers. Keep the
             // same dynamic body and length; all other cases use the full
             // serializer below.
-            const auto type = res.contentType();
-            const bool plainText = res.status() == Status::Ok && type == "text/plain; charset=utf-8";
+            const auto kind = res.contentTypeKind();
+            const bool plainText = res.status() == Status::Ok && kind == Response::ContentTypeKind::TextUtf8;
             const bool json = !plainText && res.status() == Status::Ok &&
-                              type == "application/json; charset=utf-8";
+                              kind == Response::ContentTypeKind::JsonUtf8;
             if (res.status() == Status::Ok && (plainText || json) &&
                 body.size() <= 512 && res.cacheControl().empty() &&
                 res.setCookieHeader().empty() && res.extraHeaders().empty() &&
@@ -651,9 +651,9 @@ namespace bh_http
             // HTTP state is released on WebSocket upgrade; HTTP/2 and
             // WebSocket-only connections never retain an HTTP/1 parser.
             std::shared_ptr<HttpParser> parser;
-            // Only touched on the connection's I/O loop. Format once on first use.
-            PooledString peerIp{BlockMemPool::global()};
-            bool peerIpInitialized = false;
+            // Only touched on the connection's I/O loop. Allocate lazily on first use.
+            PooledString *peerIp_ = nullptr;
+            ~ConnectionContext() { reset_segmented_raw(peerIp_); }
             // Yielded HTTP/1 input must outlive the receive callback. New
             // socket data is appended here until the continuation catches up.
             std::shared_ptr<trantor::MsgBuffer> deferredInput;
@@ -1550,176 +1550,6 @@ namespace bh_http
                           { return bindCurrentIoThread(role, index, count, pinned).cluster; });
         }
 
-#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
-        // Build a compact cBPF program mapping incoming SoftIRQ CPU (SKF_AD_CPU)
-        // to the best local SO_REUSEPORT listener index:
-        //   1) exact logical CPU match
-        //   2) same physical core (SMT sibling) match
-        //   3) same L3 cluster / CCX match (spread evenly across local listeners)
-        //   4) fallback: cpu % listenerCount
-        void attachReusePortCpuCbpf(int fd, std::size_t listenerCount) const noexcept
-        {
-            if (listenerCount <= 1)
-                return;
-            std::vector<sock_filter> prog;
-            auto emitSimpleMod = [&] {
-                prog.clear();
-                prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                                        static_cast<std::uint32_t>(SKF_AD_OFF + SKF_AD_CPU)));
-                prog.push_back(BPF_STMT(BPF_ALU | BPF_MOD | BPF_K,
-                                        static_cast<std::uint32_t>(listenerCount)));
-                prog.push_back(BPF_STMT(BPF_RET | BPF_A, 0));
-            };
-
-            bool allPinned = ioCpus.size() == listenerCount;
-            if (allPinned)
-            {
-                for (int c : ioCpus)
-                    if (c < 0) { allPinned = false; break; }
-            }
-            if (!allPinned)
-            {
-                emitSimpleMod();
-            }
-            else
-            {
-                const auto &topo = bh_net::availableCpus();
-                unsigned maxCpu = 0;
-                for (const auto &c : topo)
-                    if (c.index > maxCpu) maxCpu = c.index;
-                for (int c : ioCpus)
-                    if (static_cast<unsigned>(c) > maxCpu) maxCpu = static_cast<unsigned>(c);
-                const std::size_t tableSize = static_cast<std::size_t>(maxCpu) + 1;
-
-                std::vector<std::uint32_t> table(tableSize);
-                for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
-                {
-                    std::uint32_t chosen = static_cast<std::uint32_t>(cpu % listenerCount);
-                    // 1. Exact logical CPU match
-                    bool matched = false;
-                    for (std::size_t i = 0; i < listenerCount; ++i)
-                    {
-                        if (ioCpus[i] == static_cast<int>(cpu))
-                        {
-                            chosen = static_cast<std::uint32_t>(i);
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched)
-                    {
-                        const bh_net::CPUCoreInfo *info = nullptr;
-                        for (const auto &c : topo)
-                        {
-                            if (c.index == cpu) { info = &c; break; }
-                        }
-                        if (info)
-                        {
-                            // 2. Same physical core (SMT sibling)
-                            for (std::size_t i = 0; i < listenerCount; ++i)
-                            {
-                                const auto &ic = bh_net::allowedCpu(ioCpus[i]);
-                                if (ic.clusterId == info->clusterId &&
-                                    ic.physicalCoreId == info->physicalCoreId)
-                                {
-                                    chosen = static_cast<std::uint32_t>(i);
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                            // 3. Same L3 cluster / CCX
-                            if (!matched)
-                            {
-                                std::vector<std::uint32_t> clusterListeners;
-                                for (std::size_t i = 0; i < listenerCount; ++i)
-                                {
-                                    const auto &ic = bh_net::allowedCpu(ioCpus[i]);
-                                    if (ic.clusterId == info->clusterId)
-                                        clusterListeners.push_back(static_cast<std::uint32_t>(i));
-                                }
-                                if (!clusterListeners.empty())
-                                {
-                                    chosen = clusterListeners[cpu % clusterListeners.size()];
-                                }
-                            }
-                        }
-                    }
-                    table[cpu] = chosen;
-                }
-
-                // Check if table is equivalent to simple (cpu % listenerCount)
-                bool isSimpleMod = true;
-                for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
-                {
-                    if (table[cpu] != static_cast<std::uint32_t>(cpu % listenerCount))
-                    {
-                        isSimpleMod = false;
-                        break;
-                    }
-                }
-                if (isSimpleMod)
-                {
-                    emitSimpleMod();
-                }
-                else
-                {
-                    struct Run { std::uint32_t lo; std::uint32_t idx; };
-                    std::vector<Run> runs;
-                    runs.reserve(tableSize);
-                    for (std::size_t cpu = 0; cpu < tableSize; ++cpu)
-                    {
-                        if (runs.empty() || runs.back().idx != table[cpu])
-                            runs.push_back({static_cast<std::uint32_t>(cpu), table[cpu]});
-                    }
-                    if (runs.size() == 1)
-                    {
-                        prog.push_back(BPF_STMT(BPF_RET | BPF_K, runs[0].idx));
-                    }
-                    else
-                    {
-                        const std::size_t treeSize = runs.size() * 2 - 1;
-                        if (treeSize > 255)
-                        {
-                            emitSimpleMod();
-                        }
-                        else
-                        {
-                            prog.reserve(treeSize + 4);
-                            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                                                    static_cast<std::uint32_t>(SKF_AD_OFF + SKF_AD_CPU)));
-                            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
-                                                    static_cast<std::uint32_t>(tableSize),
-                                                    static_cast<std::uint8_t>(treeSize), 0));
-                            auto emitTree = [&](const auto &self, std::size_t l, std::size_t r) -> void {
-                                if (r - l == 1)
-                                {
-                                    prog.push_back(BPF_STMT(BPF_RET | BPF_K, runs[l].idx));
-                                    return;
-                                }
-                                const std::size_t mid = l + (r - l) / 2;
-                                const std::size_t leftSize = (mid - l) * 2 - 1;
-                                prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
-                                                        runs[mid].lo,
-                                                        static_cast<std::uint8_t>(leftSize), 0));
-                                self(self, l, mid);
-                                self(self, mid, r);
-                            };
-                            emitTree(emitTree, 0, runs.size());
-                            prog.push_back(BPF_STMT(BPF_ALU | BPF_MOD | BPF_K,
-                                                    static_cast<std::uint32_t>(listenerCount)));
-                            prog.push_back(BPF_STMT(BPF_RET | BPF_A, 0));
-                        }
-                    }
-                }
-            }
-
-            sock_fprog fprog{};
-            fprog.len = static_cast<unsigned short>(prog.size());
-            fprog.filter = prog.data();
-            // Best-effort: restricted containers or older kernels may reject cBPF.
-            (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &fprog, sizeof(fprog));
-        }
-#endif
         PooledVector<SegmentedUniquePtr<trantor::TcpServer>> httpServers{BlockMemPool::global()};
         PooledVector<trantor::EventLoop *> httpServerLoops{BlockMemPool::global()};
 
@@ -1803,7 +1633,7 @@ namespace bh_http
         std::shared_ptr<Http3Server> h3;
 #endif
         PooledList<PooledString> wsRouteKeys{BlockMemPool::global()};
-        PooledHashMap<std::string_view, WebSocketHandlers> wsRoutes{
+        PooledHashMap<std::string_view, std::shared_ptr<const WebSocketHandlers>> wsRoutes{
             BlockMemPool::global()};
         PooledVector<SegmentedUniquePtr<bh_net::TcpEndpoint>> tcpEndpoints{BlockMemPool::global()};
         PooledVector<SegmentedUniquePtr<bh_net::UdpEndpoint>> udpEndpoints{BlockMemPool::global()};
@@ -2047,14 +1877,22 @@ namespace bh_http
                     // Time the first handler too when more input is buffered.
                     // A single request with no trailing bytes needs no clock read.
                     if (requests == 1 && buf->readableBytes())
+                    {
+#ifdef BH_TRANTOR_IO_URING
+                        // A pipeline already batches its replies. Holding the
+                        // first response until a CQE would exhaust the bounded
+                        // pending-stream queue before this parsing turn ends.
+                        if (!item.isWebSocketUpgrade) conn->preferImmediateWrites();
+#endif
                         started = std::chrono::steady_clock::now();
+                    }
                     Request &request = *item.request;
                     auto attachPeer = [&] {
-                        if (!ctx->peerIpInitialized) {
-                            ctx->peerIp = detail::peerIp(conn->peerAddr(), BlockMemPool::global());
-                            ctx->peerIpInitialized = true;
+                        if (!ctx->peerIp_) {
+                            ctx->peerIp_ = make_segmented_raw<PooledString>(
+                                detail::peerIp(conn->peerAddr(), BlockMemPool::global()));
                         }
-                        request.setRemoteIp(ctx->peerIp.view());
+                        request.setRemoteIp(ctx->peerIp_->view());
                     };
 
                     if (item.isWebSocketUpgrade && request.method() == Method::Get)
@@ -2067,6 +1905,12 @@ namespace bh_http
                             const auto handshake = WebSocketConnection::buildHandshakeResponse(request, reply);
                             if (handshake.empty() || !ctx->pendingEmpty() || conn->outputPending())
                                 return fail(Status::BadRequest);
+#ifdef BH_TRANTOR_IO_URING
+                            // A capped WebSocket batch flush must be visible to
+                            // pendingWriteBytes() before charging the next frame.
+                            if (config.maxQueuedResponseBytes && config.maxQueuedResponseBytes <= 16 * 1024)
+                                conn->preferImmediateWrites();
+#endif
                             conn->send(handshake.data(), handshake.size());
                             auto wsConn = make_segmented_shared<WebSocketConnection>(
                                 nextWsChannelId.fetch_add(1, std::memory_order_relaxed),
@@ -2082,10 +1926,10 @@ namespace bh_http
                                         static_cast<trantor::TcpConnection *>(context), read, readContext);
                                 }, conn.get());
                             }
-                            if (wsIt->second.onOpen)
+                            if (wsIt->second->onOpen)
                             {
                                 attachPeer();
-                                try { wsIt->second.onOpen(wsConn, request); }
+                                try { wsIt->second->onOpen(wsConn, request); }
                                 catch (...) { conn->forceClose(); return; }
                             }
                             // Release idle HTTP parser/response state after upgrade.
@@ -2159,11 +2003,13 @@ namespace bh_http
             auto configureTcpServer = [&](trantor::EventLoop *acceptLoop,
                                           const trantor::InetAddress &bindAddr,
                                           const std::string &name,
-                                          bool attachIoPool)
+                                          bool attachIoPool,
+                                          bool reusePort)
             {
                 auto srv = make_segmented_unique<trantor::TcpServer>(
-                    acceptLoop, bindAddr, name, /*reUseAddr=*/true, /*reUsePort=*/true);
+                    acceptLoop, bindAddr, name, /*reUseAddr=*/true, reusePort);
                 srv->setInitialReadBufferBytes(readBufferBytes);
+                srv->setIoUring(config.ioBackend != IoBackend::Epoll);
                 srv->setTcpNoDelay(config.tcpNoDelay);
                 srv->setTcpKeepAlive(config.tcpKeepAlive);
                 if (attachIoPool)
@@ -2212,9 +2058,11 @@ namespace bh_http
             PooledVector<trantor::EventLoop *> createdLoops{BlockMemPool::global()};
             PooledVector<SegmentedUniquePtr<trantor::TcpServer>> owned{BlockMemPool::threadLocal()};
 #ifdef SO_REUSEPORT
-            const bool usePerIoAcceptor = config.perIoThreadAcceptor && ioLoops.size() > 1;
+            // 每个 I/O 线程独立监听；只有一个 I/O 线程时也把 acceptor 放到该线程，
+            // 避免主循环 accept 后再跨线程投递连接。
+            const bool usePerIoAcceptor = config.perIoThreadAcceptor && !ioLoops.empty();
 #else
-            const bool usePerIoAcceptor = false;
+            const bool usePerIoAcceptor = config.perIoThreadAcceptor && ioLoops.size() == 1;
 #endif
             const auto count = usePerIoAcceptor ? ioLoops.size() : std::size_t{1};
             owned.reserve(count);
@@ -2227,18 +2075,7 @@ namespace bh_http
                     auto srv = onLoop(loop, [&] {
                         auto result = configureTcpServer(loop, bindAddr,
                             (isDefault ? "bh-http-" : "bh-http-extra-") + std::to_string(i),
-                            !usePerIoAcceptor);
-#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
-                        if (usePerIoAcceptor && config.reusePortCpuAffinity && i + 1 == count)
-                        {
-                            // A reuseport filter on a bound but not yet listening
-                            // socket prevents it joining the existing group.
-                            // Earlier starts complete synchronously via onLoop.
-                            result->setAfterListenSockOptCallback([this, count](int fd) {
-                                attachReusePortCpuCbpf(fd, count);
-                            });
-                        }
-#endif
+                            !usePerIoAcceptor, usePerIoAcceptor && count > 1);
                         result->start();
                         return result;
                     });
@@ -2361,14 +2198,15 @@ namespace bh_http
                 }
             };
         }
+        auto sharedHandlers = make_segmented_shared<WebSocketHandlers>(std::move(handlers));
         if (auto existing = impl_->wsRoutes.find(path); existing != impl_->wsRoutes.end())
         {
-            existing->second = std::move(handlers);
+            existing->second = std::move(sharedHandlers);
         }
         else
         {
             impl_->wsRouteKeys.push_back(PooledString(path, BlockMemPool::global()));
-            impl_->wsRoutes.try_emplace(impl_->wsRouteKeys.back().view(), std::move(handlers));
+            impl_->wsRoutes.try_emplace(impl_->wsRouteKeys.back().view(), std::move(sharedHandlers));
         }
     }
 

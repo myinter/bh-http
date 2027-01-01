@@ -223,6 +223,11 @@ class TRANTOR_EXPORT TcpConnection
     // Configure on the owner loop before sending data.
     virtual bool setWriteBackpressure(const WriteBackpressureLimits &) { return false; }
 
+#ifdef BH_TRANTOR_IO_URING
+    // Call on the owner loop before a protocol begins enforcing a small
+    // aggregate write cap. Its next frame may depend on an immediate flush.
+    void preferImmediateWrites() noexcept { immediateWrites_ = true; }
+#endif
     // Owner loop only. A plaintext FIN may precede protocol continuations
     // and worker replies. The last producer releases the hold after sending.
     void deferPeerClose(bool pending)
@@ -234,6 +239,10 @@ class TRANTOR_EXPORT TcpConnection
   protected:
     bool peerReadClosed_{false};
     bool peerCloseDeferred_{false};
+#ifdef BH_TRANTOR_IO_URING
+    bool immediateWrites_{false};
+#endif
+
   public:
     // Approximate bytes queued in the transport write buffer; safe to read
     // from other threads (atomic counter, no loop affinity required).
@@ -526,6 +535,7 @@ class TRANTOR_EXPORT TcpConnection
     struct RareCallbacks
     {
         HighWaterMarkCallback highWaterMarkCallback;
+        size_t highWaterMarkLen = 0;
         TlsReadScope tlsReadScope = nullptr;
         void *tlsReadScopeContext = nullptr;
         SSLErrorCallback sslErrorCallback;
@@ -601,9 +611,15 @@ class TRANTOR_EXPORT TcpConnection
     {
         return rareCallbacks_ && static_cast<bool>(rareCallbacks_->highWaterMarkCallback);
     }
-    void storeHighWaterMarkCallback(const HighWaterMarkCallback &cb)
+    void storeHighWaterMarkCallback(const HighWaterMarkCallback &cb, size_t markLen)
     {
-        ensureRareCallbacks().highWaterMarkCallback = cb;
+        auto &rare = ensureRareCallbacks();
+        rare.highWaterMarkCallback = cb;
+        rare.highWaterMarkLen = markLen;
+    }
+    size_t highWaterMarkLen() const noexcept
+    {
+        return rareCallbacks_ ? rareCallbacks_->highWaterMarkLen : 0;
     }
     void notifyHighWaterMark(const TcpConnectionPtr &conn, size_t bytes) const
     {

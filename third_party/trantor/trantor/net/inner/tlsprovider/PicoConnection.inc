@@ -51,22 +51,29 @@
         if (writeBuffer_.readableBytes()) return 0;
         size_t done = 0;
         auto &scratch = picoOutput();
-        PicoBuffer out(scratch);
+        if (len > 16384 && scratch.writableBytes() < 64 * 1024 + 4 * 256)
+            scratch.ensureWritableBytes(64 * 1024 + 4 * 256);
         while (done < len && !writeBuffer_.readableBytes()) {
-            size_t n = std::min<size_t>(len-done, 16384);
-            out.off = 0;
-            BH_TRAFFIC_ADD(encryptCalls, 1);
-            if (ptls_send(pico_.get(), &out, data+done, n)) return -1;
+            PicoBuffer out(scratch);
+            size_t batch = 0;
+            while (done < len && batch < 4) {
+                size_t n = std::min<size_t>(len - done, 16384);
+                BH_TRAFFIC_ADD(encryptCalls, 1);
+                if (ptls_send(pico_.get(), &out, data + done, n)) return -1;
+                done += n;
+                ++batch;
+                if (out.is_allocated) break;
+                if (out.capacity - out.off < 16384 + 256) break;
+            }
 #ifdef BH_HTTP_WS_DIAGNOSTICS
             for (size_t pos = 0; pos + 5 <= out.off;) {
                 const auto *wire = static_cast<const unsigned char*>(out.base) + pos;
-                const size_t n = (size_t(wire[3]) << 8) | wire[4];
+                const size_t rec = (size_t(wire[3]) << 8) | wire[4];
                 if (wire[0] == 23) BH_TRAFFIC_ADD(tlsRecords, 1);
-                pos += 5 + n;
+                pos += 5 + rec;
             }
 #endif
             if (!emitPico(scratch, out)) return -1;
-            done += n;
         }
         return static_cast<ssize_t>(done);
     }

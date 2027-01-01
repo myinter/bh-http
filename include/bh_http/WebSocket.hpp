@@ -36,6 +36,12 @@ public:
                         WebSocketHandlers handlers,
                         std::size_t maxMessageBytes = 4 * 1024 * 1024,
                         std::size_t maxPendingWriteBytes = 0);
+    WebSocketConnection(std::uint64_t id,
+                        trantor::TcpConnectionPtr conn,
+                        std::shared_ptr<const WebSocketHandlers> handlers,
+                        std::size_t maxMessageBytes = 4 * 1024 * 1024,
+                        std::size_t maxPendingWriteBytes = 0);
+    ~WebSocketConnection() override;
 
     // Computes RFC 6455 Sec-WebSocket-Accept header value from Sec-WebSocket-Key.
     static std::string computeAcceptKey(std::string_view clientKey);
@@ -79,9 +85,18 @@ private:
     bool reservePost(std::size_t bytes);
     void sendFrame(std::uint8_t opcode, std::string_view payload);
 
+    PooledBuffer& ensureFragmentBuffer() {
+        if (!fragmentBuffer_)
+            fragmentBuffer_ = make_segmented_raw_local<PooledBuffer>(BlockMemPool::global());
+        return *fragmentBuffer_;
+    }
+    void releaseFragmentBuffer() noexcept {
+        reset_segmented_raw_local(fragmentBuffer_);
+    }
+
     std::uint64_t id_;
     trantor::TcpConnectionPtr conn_;
-    WebSocketHandlers handlers_;
+    std::shared_ptr<const WebSocketHandlers> handlers_;
     std::size_t maxMessageBytes_;
     std::size_t maxPendingWriteBytes_ = 0;
     bool rejectText();
@@ -89,7 +104,8 @@ private:
     bool invalidText_ = false;
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
-    PooledBuffer fragmentBuffer_{BlockMemPool::global()};
+    bool closed_ = false;
+    PooledBuffer *fragmentBuffer_ = nullptr;
 };
 
 }  // namespace bh_http

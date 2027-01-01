@@ -103,6 +103,7 @@ class Socket : NonCopyable
         return sockFd_;
     }
     /// Close the underlying descriptor early (idempotent).
+    int releaseFd() noexcept { int fd = sockFd_; sockFd_ = -1; return fd; }
     void closeFd();
     static struct sockaddr_in6 getLocalAddr(int sockfd);
     static struct sockaddr_in6 getPeerAddr(int sockfd);

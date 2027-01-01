@@ -66,37 +66,65 @@ enum class Dispatch : std::uint8_t {
     Inline   // Executed directly on the I/O thread (for ultra-fast static/health/preflight routes).
 };
 
-// Stack-allocated path parameter list (zero heap allocation per request).
+// Lazily pooled path parameter list: zero inline storage (8B on Request) so
+// static routes carry no 264B array overhead; entries are reused with RequestPool.
 class PathParams {
 public:
     static constexpr std::size_t kMaxParams = 8;
 
-    void clear() noexcept { count_ = 0; }
-    void truncate(std::size_t n) noexcept { if (n < count_) count_ = n; }
+    PathParams() = default;
+    ~PathParams() { reset_segmented_raw(storage_); }
+    PathParams(const PathParams& other) { *this = other; }
+    PathParams& operator=(const PathParams& other) {
+        if (this == &other) return *this;
+        if (!other.storage_ || other.storage_->count == 0) {
+            if (storage_) storage_->count = 0;
+            return *this;
+        }
+        ensureStorage() = *other.storage_;
+        return *this;
+    }
+    PathParams(PathParams&& other) noexcept
+        : storage_(std::exchange(other.storage_, nullptr)) {}
+    PathParams& operator=(PathParams&& other) noexcept {
+        if (this == &other) return *this;
+        reset_segmented_raw(storage_);
+        storage_ = std::exchange(other.storage_, nullptr);
+        return *this;
+    }
 
-    bool add(std::string_view name, std::string_view value) noexcept {
-        if (count_ >= kMaxParams) return false;
-        entries_[count_++] = {name, value};
+    void clear() noexcept {
+        if (storage_) storage_->count = 0;
+    }
+    void truncate(std::size_t n) noexcept {
+        if (storage_ && n < storage_->count) storage_->count = n;
+    }
+
+    bool add(std::string_view name, std::string_view value) {
+        auto& st = ensureStorage();
+        if (st.count >= kMaxParams) return false;
+        st.entries[st.count++] = {name, value};
         return true;
     }
 
     std::string_view get(std::string_view name) const noexcept {
-        for (std::size_t i = 0; i < count_; ++i) {
-            if (entries_[i].first == name) return entries_[i].second;
+        if (!storage_) return {};
+        for (std::size_t i = 0; i < storage_->count; ++i) {
+            if (storage_->entries[i].first == name) return storage_->entries[i].second;
         }
         return {};
     }
 
     std::string_view at(std::size_t index) const noexcept {
-        return index < count_ ? entries_[index].second : std::string_view{};
+        return (storage_ && index < storage_->count) ? storage_->entries[index].second
+                                                     : std::string_view{};
     }
 
-    std::size_t size() const noexcept { return count_; }
-    bool empty() const noexcept { return count_ == 0; }
+    std::size_t size() const noexcept { return storage_ ? storage_->count : 0; }
+    bool empty() const noexcept { return !storage_ || storage_->count == 0; }
 
-    // Route values may point into Request::target_. SSO moves change its
-    // address, so preserve offsets when a public by-value API moves a request.
     void rebind(std::string_view before, std::string_view after) noexcept {
+        if (!storage_ || storage_->count == 0) return;
         const auto begin = reinterpret_cast<std::uintptr_t>(before.data());
         const auto rebase = [&](std::string_view value) {
             const auto address = reinterpret_cast<std::uintptr_t>(value.data());
@@ -105,15 +133,22 @@ public:
                 return after.substr(address - begin, value.size());
             return value;
         };
-        for (std::size_t i = 0; i < count_; ++i) {
-            entries_[i].first = rebase(entries_[i].first);
-            entries_[i].second = rebase(entries_[i].second);
+        for (std::size_t i = 0; i < storage_->count; ++i) {
+            storage_->entries[i].first = rebase(storage_->entries[i].first);
+            storage_->entries[i].second = rebase(storage_->entries[i].second);
         }
     }
 
 private:
-    std::array<std::pair<std::string_view, std::string_view>, kMaxParams> entries_{};
-    std::size_t count_ = 0;
+    struct Storage {
+        std::array<std::pair<std::string_view, std::string_view>, kMaxParams> entries{};
+        std::size_t count = 0;
+    };
+    Storage& ensureStorage() {
+        if (!storage_) storage_ = make_segmented_raw<Storage>();
+        return *storage_;
+    }
+    Storage* storage_ = nullptr;
 };
 
 struct Cookie {
@@ -168,26 +203,43 @@ public:
     Request(Method method = Method::Get, std::string_view target = "/")
         : method_(method), target_(target, BlockMemPool::global()) {}
 
+    ~Request() {
+        reset_segmented_raw(extraBody_);
+        reset_segmented_raw(queryState_);
+        reset_segmented_raw(headersMap_);
+        reset_segmented_raw(remoteIp_);
+    }
     Request(const Request& other) : Request() { *this = other; }
     Request& operator=(const Request& other) {
         if (this == &other) return *this;
         method_ = other.method_;
         target_ = other.target_;
         body_ = other.body_;
-        binaryBody_ = other.binaryBody_;
-        borrowedBody_ = other.borrowedBody_;
-        borrowedBodyOwner_ = other.borrowedBodyOwner_;
-        remoteIp_ = other.remoteIp_;
+        if (other.extraBody_) {
+            ensureExtraBody() = *other.extraBody_;
+        } else {
+            reset_segmented_raw(extraBody_);
+        }
+        if (other.remoteIp_) {
+            if (!remoteIp_) remoteIp_ = make_segmented_raw<PooledString>(*other.remoteIp_);
+            else *remoteIp_ = *other.remoteIp_;
+        } else {
+            reset_segmented_raw(remoteIp_);
+        }
         headerArena_ = other.headerArena_;
         flatHeaders_ = other.flatHeaders_;
-        queryArena_ = other.queryArena_;
-        flatQueries_ = other.flatQueries_;
         flatHeaderCount_ = other.flatHeaderCount_;
-        flatQueryCount_ = other.flatQueryCount_;
         usingHeaderMap_ = other.usingHeaderMap_;
-        usingQueryMap_ = other.usingQueryMap_;
-        headers_ = other.headers_;
-        query_ = other.query_;
+        if (other.headersMap_) {
+            ensureHeadersMap() = *other.headersMap_;
+        } else {
+            reset_segmented_raw(headersMap_);
+        }
+        if (other.queryState_) {
+            ensureQueryState() = *other.queryState_;
+        } else {
+            reset_segmented_raw(queryState_);
+        }
         params_ = other.params_;
         params_.rebind(other.target_.view(), target_.view());
         return *this;
@@ -195,44 +247,39 @@ public:
     Request(Request&& other) noexcept
         : method_(other.method_),
           flatHeaderCount_(std::exchange(other.flatHeaderCount_, 0)),
-          flatQueryCount_(std::exchange(other.flatQueryCount_, 0)),
           usingHeaderMap_(std::exchange(other.usingHeaderMap_, false)),
-          usingQueryMap_(std::exchange(other.usingQueryMap_, false)),
-          target_(std::move(other.target_)), body_(std::move(other.body_)),
-          binaryBody_(std::move(other.binaryBody_)),
-          borrowedBody_(std::exchange(other.borrowedBody_, std::nullopt)),
-          borrowedBodyOwner_(std::move(other.borrowedBodyOwner_)),
-          remoteIp_(std::move(other.remoteIp_)), headerArena_(std::move(other.headerArena_)),
-          flatHeaders_(other.flatHeaders_), queryArena_(std::move(other.queryArena_)),
-          flatQueries_(other.flatQueries_), headers_(std::move(other.headers_)),
-          query_(std::move(other.query_)), params_(other.params_) {
-        // A heap target kept its address; an inline target moved from the
-        // source's inline storage and needs its views rebased.
+          target_(std::move(other.target_)),
+          body_(std::move(other.body_)),
+          extraBody_(std::exchange(other.extraBody_, nullptr)),
+          remoteIp_(std::exchange(other.remoteIp_, nullptr)),
+          headerArena_(std::move(other.headerArena_)),
+          flatHeaders_(other.flatHeaders_),
+          headersMap_(std::exchange(other.headersMap_, nullptr)),
+          queryState_(std::exchange(other.queryState_, nullptr)),
+          params_(std::move(other.params_)) {
         if (target_.isInline())
             params_.rebind(std::string_view(other.target_.data(), target_.size()), target_.view());
         other.params_.clear();
     }
-    Request& operator=(Request&& other) {
+    Request& operator=(Request&& other) noexcept {
         if (this == &other) return *this;
         const auto oldTarget = other.target_.view();
         method_ = other.method_;
         target_ = std::move(other.target_);
         body_ = std::move(other.body_);
-        binaryBody_ = std::move(other.binaryBody_);
-        borrowedBody_ = std::exchange(other.borrowedBody_, std::nullopt);
-        borrowedBodyOwner_ = std::move(other.borrowedBodyOwner_);
-        remoteIp_ = std::move(other.remoteIp_);
+        reset_segmented_raw(extraBody_);
+        extraBody_ = std::exchange(other.extraBody_, nullptr);
+        reset_segmented_raw(remoteIp_);
+        remoteIp_ = std::exchange(other.remoteIp_, nullptr);
         headerArena_ = std::move(other.headerArena_);
         flatHeaders_ = other.flatHeaders_;
-        queryArena_ = std::move(other.queryArena_);
-        flatQueries_ = other.flatQueries_;
         flatHeaderCount_ = std::exchange(other.flatHeaderCount_, 0);
-        flatQueryCount_ = std::exchange(other.flatQueryCount_, 0);
         usingHeaderMap_ = std::exchange(other.usingHeaderMap_, false);
-        usingQueryMap_ = std::exchange(other.usingQueryMap_, false);
-        headers_ = std::move(other.headers_);
-        query_ = std::move(other.query_);
-        params_ = other.params_;
+        reset_segmented_raw(headersMap_);
+        headersMap_ = std::exchange(other.headersMap_, nullptr);
+        reset_segmented_raw(queryState_);
+        queryState_ = std::exchange(other.queryState_, nullptr);
+        params_ = std::move(other.params_);
         params_.rebind(oldTarget, target_.view());
         other.params_.clear();
         return *this;
@@ -249,83 +296,83 @@ public:
     }
 
     std::string_view body() const noexcept {
-        if (borrowedBody_) return *borrowedBody_;
-        return binaryBody_ ? binaryBody_->view() : body_.view();
+        if (extraBody_) {
+            if (extraBody_->borrowedBody) return *extraBody_->borrowedBody;
+            if (extraBody_->binaryBody) return extraBody_->binaryBody->view();
+        }
+        return body_.view();
     }
     struct SharedBody {
         std::shared_ptr<const void> owner;
         std::string_view view;
     };
-    // Parser-owned and binary-buffer bytes can be shared without a copy.
-    // Inline, text-materialized and externally borrowed bytes need a snapshot.
     SharedBody shareBody() const {
-        if (borrowedBody_ && borrowedBodyOwner_)
-            return {borrowedBodyOwner_, *borrowedBody_};
-        if (!borrowedBody_ && binaryBody_ && !binaryBody_->empty())
-            return {binaryBody_, binaryBody_->view()};
+        if (extraBody_) {
+            if (extraBody_->borrowedBody && extraBody_->borrowedBodyOwner)
+                return {extraBody_->borrowedBodyOwner, *extraBody_->borrowedBody};
+            if (!extraBody_->borrowedBody && extraBody_->binaryBody && !extraBody_->binaryBody->empty())
+                return {extraBody_->binaryBody, extraBody_->binaryBody->view()};
+        }
         if (body().empty()) return {};
         auto owned = make_segmented_shared<PooledString>(body(), BlockMemPool::global());
         return {owned, owned->view()};
     }
-    void borrowBody(std::string_view bytes) noexcept {
-        // Preserve lifetime when middleware narrows an owned view. Unrelated
-        // borrows must not inherit the previous parser buffer's owner.
-        if (borrowedBodyOwner_ && borrowedBody_) {
+    void borrowBody(std::string_view bytes) {
+        auto &extra = ensureExtraBody();
+        if (extra.borrowedBodyOwner && extra.borrowedBody) {
             std::less<const char*> less;
-            const auto prev = *borrowedBody_;
+            const auto prev = *extra.borrowedBody;
             if (bytes.empty() || less(bytes.data(), prev.data()) ||
                 less(prev.data() + prev.size(), bytes.data() + bytes.size()))
-                borrowedBodyOwner_.reset();
+                extra.borrowedBodyOwner.reset();
         }
-        borrowedBody_ = bytes;
+        extra.borrowedBody = bytes;
     }
-    // Borrow body bytes backed by an externally owned block (e.g. the detached
-    // connection read buffer for large Content-Length requests): the owner keeps
-    // the storage alive until the Request is reused or destroyed, avoiding a copy.
-    void borrowBody(std::string_view bytes, std::shared_ptr<const void> owner) noexcept {
-        borrowedBody_ = bytes;
-        borrowedBodyOwner_ = std::move(owner);
+    void borrowBody(std::string_view bytes, std::shared_ptr<const void> owner) {
+        auto &extra = ensureExtraBody();
+        extra.borrowedBody = bytes;
+        extra.borrowedBodyOwner = std::move(owner);
     }
-    // Compatibility entry point: materialize NUL-terminated text on demand.
     PooledString& mutableBody() {
-        if (borrowedBody_) {
-            body_ = *borrowedBody_;
-            borrowedBody_.reset();
-            borrowedBodyOwner_.reset();
-            binaryBody_.reset();
-        } else if (binaryBody_) {
-            body_ = binaryBody_->view();
-            binaryBody_.reset();
+        if (extraBody_) {
+            if (extraBody_->borrowedBody) {
+                body_ = *extraBody_->borrowedBody;
+            } else if (extraBody_->binaryBody) {
+                body_ = extraBody_->binaryBody->view();
+            }
+            reset_segmented_raw(extraBody_);
         }
         return body_;
     }
-    // Incremental binary ingestion. Shared snapshots remain immutable.
     void appendBody(std::string_view bytes) {
         if (bytes.empty()) return;
-        // Keep tiny requests on the existing inline/text fast path.
-        if (!borrowedBody_ && (!binaryBody_ || binaryBody_->empty()) &&
+        const bool hasBorrowed = extraBody_ && extraBody_->borrowedBody.has_value();
+        const bool hasBinary = extraBody_ && extraBody_->binaryBody && !extraBody_->binaryBody->empty();
+        if (!hasBorrowed && !hasBinary &&
             body_.size() <= 128 && bytes.size() <= 128 - body_.size()) {
-            binaryBody_.reset();
+            if (extraBody_) extraBody_->binaryBody.reset();
             body_.append(bytes);
             return;
         }
-        if (borrowedBody_ || !binaryBody_) {
+        auto &extra = ensureExtraBody();
+        if (extra.borrowedBody || !extra.binaryBody) {
             auto next = make_segmented_shared<PooledBuffer>(BlockMemPool::global());
             next->append(body());
             next->append(bytes);
             body_.clear();
-            borrowedBody_.reset();
-            borrowedBodyOwner_.reset();
-            binaryBody_ = std::move(next);
+            extra.borrowedBody.reset();
+            extra.borrowedBodyOwner.reset();
+            extra.binaryBody = std::move(next);
         } else {
-            if (binaryBody_.use_count() != 1) binaryBody_ = make_segmented_shared<PooledBuffer>(*binaryBody_);
-            binaryBody_->append(bytes);
+            if (extra.binaryBody.use_count() != 1)
+                extra.binaryBody = make_segmented_shared<PooledBuffer>(*extra.binaryBody);
+            extra.binaryBody->append(bytes);
         }
     }
 
     void setHeader(std::string_view lowerName, std::string_view value) {
         if (usingHeaderMap_) {
-            headers_[PooledString(lowerName, BlockMemPool::global())] =
+            ensureHeadersMap()[PooledString(lowerName, BlockMemPool::global())] =
                 PooledString(value, BlockMemPool::global());
             return;
         }
@@ -349,7 +396,7 @@ public:
                 (s.nameLen == 0 || std::memcmp(base + s.nameOff, lowerName.data(), s.nameLen) == 0)) {
                 if (headerArena_.size() + value.size() > kFlatHeaderMaxBytes) {
                     promoteHeadersToMap();
-                    headers_[PooledString(lowerName, BlockMemPool::global())] =
+                    ensureHeadersMap()[PooledString(lowerName, BlockMemPool::global())] =
                         PooledString(value, BlockMemPool::global());
                     return;
                 }
@@ -363,7 +410,7 @@ public:
         if (flatHeaderCount_ >= kFlatHeaderMaxCount ||
             headerArena_.size() + lowerName.size() + value.size() > kFlatHeaderMaxBytes) {
             promoteHeadersToMap();
-            headers_[PooledString(lowerName, BlockMemPool::global())] =
+            ensureHeadersMap()[PooledString(lowerName, BlockMemPool::global())] =
                 PooledString(value, BlockMemPool::global());
             return;
         }
@@ -393,9 +440,10 @@ public:
             }
             return {};
         }
+        if (!headersMap_) return {};
         PooledString key(lowerName, BlockMemPool::threadLocal());
-        const auto it = headers_.find(key);
-        return it == headers_.end() ? std::string_view{} : it->second.view();
+        const auto it = headersMap_->find(key);
+        return it == headersMap_->end() ? std::string_view{} : it->second.view();
     }
 
     void forceHeaderMapMode() { promoteHeadersToMap(); }
@@ -406,24 +454,34 @@ public:
     // 重置请求状态以便保活复用：保留常规 headerArena_（≤ 4 KiB）容量，同时对超大 body/target 回缩防内存膨胀。
     void resetForReuse(Method m = Method::Get, std::string_view target = "/") {
         method_ = m;
-        borrowedBody_.reset();
-        borrowedBodyOwner_.reset();
-        if (binaryBody_) {
-            if (binaryBody_.use_count() != 1 || binaryBody_->capacity() > 8192) binaryBody_.reset();
-            else binaryBody_->clear();
+        if (extraBody_) {
+            extraBody_->borrowedBody.reset();
+            extraBody_->borrowedBodyOwner.reset();
+            if (extraBody_->binaryBody) {
+                if (extraBody_->binaryBody.use_count() != 1 || extraBody_->binaryBody->capacity() > 8192)
+                    extraBody_->binaryBody.reset();
+                else
+                    extraBody_->binaryBody->clear();
+            }
+            if (!extraBody_->binaryBody)
+                reset_segmented_raw(extraBody_);
         }
-        if (!remoteIp_.empty()) remoteIp_.clear();
+        if (remoteIp_) remoteIp_->clear();
         flatHeaderCount_ = 0;
-        flatQueryCount_ = 0;
         if (!params_.empty()) params_.clear();
-        if (usingQueryMap_ || !query_.empty()) {
-            query_.clear();
-            usingQueryMap_ = false;
-        }
-        if (queryArena_.capacity() > kFlatQueryMaxBytes) {
-            queryArena_ = PooledString(BlockMemPool::global());
-        } else if (!queryArena_.empty()) {
-            queryArena_.clear();
+        if (queryState_) {
+            // Retain the lazily allocated QueryState and its small arena across
+            // keep-alive reuse; freeing it here forced a segmented-pool
+            // allocation on every parsed request with query parameters.
+            auto &q = *queryState_;
+            q.usingMap = false;
+            if (!q.map.empty()) q.map.clear();
+            if (q.arena.capacity() > kFlatQueryMaxBytes) {
+                q.arena = PooledString(BlockMemPool::global());
+            } else {
+                q.arena.clear();
+            }
+            q.count = 0;
         }
 
         if (headerArena_.capacity() > kFlatHeaderMaxBytes) {
@@ -444,18 +502,19 @@ public:
         if (!target.empty()) target_ = target;
 
         if (usingHeaderMap_) {
-            headers_.clear();
+            if (headersMap_) headersMap_->clear();
             usingHeaderMap_ = false;
         }
     }
 
     void setQueryParam(std::string_view name, std::string_view value) {
-        if (usingQueryMap_) {
-            query_[PooledString(name, BlockMemPool::global())] =
+        auto &q = ensureQueryState();
+        if (q.usingMap) {
+            q.map[PooledString(name, BlockMemPool::global())] =
                 PooledString(value, BlockMemPool::global());
             return;
         }
-        const auto arena = queryArena_.view();
+        const auto arena = q.arena.view();
         const char* base = arena.data();
         const auto aliases = [&](std::string_view s) {
             const std::less<const char*> before;
@@ -466,38 +525,38 @@ public:
             const PooledString valueCopy(value, BlockMemPool::threadLocal());
             return setQueryParam(nameCopy.view(), valueCopy.view());
         }
-        for (std::size_t i = 0; i < flatQueryCount_; ++i) {
-            auto& s = flatQueries_[i];
+        for (std::size_t i = 0; i < q.count; ++i) {
+            auto& s = q.flat[i];
             if (s.nameLen == name.size() &&
                 (s.nameLen == 0 || std::memcmp(base + s.nameOff, name.data(), s.nameLen) == 0)) {
-                if (queryArena_.size() + value.size() > kFlatQueryMaxBytes) {
+                if (q.arena.size() + value.size() > kFlatQueryMaxBytes) {
                     promoteQueriesToMap();
-                    query_[PooledString(name, BlockMemPool::global())] =
+                    q.map[PooledString(name, BlockMemPool::global())] =
                         PooledString(value, BlockMemPool::global());
                     return;
                 }
-                const auto valOff = static_cast<std::uint16_t>(queryArena_.size());
-                queryArena_.append(value);
-                if (!query_.empty()) query_.clear();
+                const auto valOff = static_cast<std::uint16_t>(q.arena.size());
+                q.arena.append(value);
+                if (!q.map.empty()) q.map.clear();
                 s.valOff = valOff;
                 s.valLen = static_cast<std::uint16_t>(value.size());
                 return;
             }
         }
-        if (flatQueryCount_ >= kFlatQueryMaxCount ||
-            queryArena_.size() + name.size() + value.size() > kFlatQueryMaxBytes) {
+        if (q.count >= kFlatQueryMaxCount ||
+            q.arena.size() + name.size() + value.size() > kFlatQueryMaxBytes) {
             promoteQueriesToMap();
-            query_[PooledString(name, BlockMemPool::global())] =
+            q.map[PooledString(name, BlockMemPool::global())] =
                 PooledString(value, BlockMemPool::global());
             return;
         }
-        if (flatQueryCount_ == 0 && queryArena_.capacity() < 128) {
-            queryArena_.reserve(128);
+        if (q.count == 0 && q.arena.capacity() < 128) {
+            q.arena.reserve(128);
         }
-        const auto nameOff = static_cast<std::uint16_t>(queryArena_.size());
+        const auto nameOff = static_cast<std::uint16_t>(q.arena.size());
         const auto valOff = static_cast<std::uint16_t>(nameOff + name.size());
-        queryArena_.appendPair(name, value);
-        flatQueries_[flatQueryCount_++] = HeaderSlice{
+        q.arena.appendPair(name, value);
+        q.flat[q.count++] = HeaderSlice{
             nameOff,
             static_cast<std::uint16_t>(name.size()),
             valOff,
@@ -506,10 +565,12 @@ public:
     }
 
     std::string_view queryParam(std::string_view name, std::string_view fallback = {}) const {
-        if (!usingQueryMap_) {
-            const char* base = queryArena_.data();
-            for (std::size_t i = 0; i < flatQueryCount_; ++i) {
-                const auto& s = flatQueries_[i];
+        if (!queryState_) return fallback;
+        const auto &q = *queryState_;
+        if (!q.usingMap) {
+            const char* base = q.arena.data();
+            for (std::size_t i = 0; i < q.count; ++i) {
+                const auto& s = q.flat[i];
                 if (s.nameLen == name.size() &&
                     (s.nameLen == 0 || std::memcmp(base + s.nameOff, name.data(), s.nameLen) == 0)) {
                     return std::string_view(base + s.valOff, s.valLen);
@@ -518,53 +579,63 @@ public:
             return fallback;
         }
         PooledString key(name, BlockMemPool::threadLocal());
-        const auto it = query_.find(key);
-        return it == query_.end() ? fallback : it->second.view();
+        const auto it = q.map.find(key);
+        return it == q.map.end() ? fallback : it->second.view();
     }
 
     std::size_t queryCount() const noexcept {
-        return usingQueryMap_ ? query_.size() : flatQueryCount_;
+        if (!queryState_) return 0;
+        return queryState_->usingMap ? queryState_->map.size() : queryState_->count;
     }
 
     template <typename Fn>
     void forEachQueryParam(Fn&& fn) const {
-        if (!usingQueryMap_) {
-            const char* base = queryArena_.data();
-            for (std::size_t i = 0; i < flatQueryCount_; ++i) {
-                const auto& s = flatQueries_[i];
+        if (!queryState_) return;
+        const auto &q = *queryState_;
+        if (!q.usingMap) {
+            const char* base = q.arena.data();
+            for (std::size_t i = 0; i < q.count; ++i) {
+                const auto& s = q.flat[i];
                 fn(std::string_view(base + s.nameOff, s.nameLen),
                    std::string_view(base + s.valOff, s.valLen));
             }
             return;
         }
-        for (const auto& [k, v] : query_) {
+        for (const auto& [k, v] : q.map) {
             fn(k.view(), v.view());
         }
     }
 
     const PooledHashMap<PooledString, PooledString, std::hash<std::string_view>>&
     queryParams() const {
-        // Materialize only for callers requesting the legacy map. Keep existing flat views valid.
-        if (usingQueryMap_ || !flatQueryCount_) return query_;
-        // Concurrent read-only users may request the legacy map at the same time.
-        // No lock or map construction on queryParam()/forEachQueryParam().
+        static const HeaderMap kEmpty{BlockMemPool::global()};
+        if (!queryState_) return kEmpty;
+        const auto &q = *queryState_;
+        if (q.usingMap || !q.count) return q.map;
         static SmartLock materialization;
         SmartLock::Guard guard(materialization);
-        if (query_.size() != flatQueryCount_) {
-            query_.clear();
-            forEachQueryParam([this](auto key, auto value) {
-                query_[PooledString(key, BlockMemPool::global())] =
+        if (q.map.size() != q.count) {
+            q.map.clear();
+            forEachQueryParam([&q](auto key, auto value) {
+                q.map[PooledString(key, BlockMemPool::global())] =
                     PooledString(value, BlockMemPool::global());
             });
         }
-        return query_;
+        return q.map;
     }
 
     PathParams& params() noexcept { return params_; }
     const PathParams& params() const noexcept { return params_; }
 
-    std::string_view remoteIp() const noexcept { return remoteIp_.view(); }
-    void setRemoteIp(std::string_view ip) { remoteIp_ = ip; }
+    std::string_view remoteIp() const noexcept { return remoteIp_ ? remoteIp_->view() : std::string_view{}; }
+    void setRemoteIp(std::string_view ip) {
+        if (ip.empty()) {
+            if (remoteIp_) remoteIp_->clear();
+            return;
+        }
+        if (!remoteIp_) remoteIp_ = make_segmented_raw<PooledString>(ip, BlockMemPool::global());
+        else *remoteIp_ = ip;
+    }
 
 #ifdef BH_HTTP_ENABLE_JSON
     bh_net::json::Document parseJson() const {
@@ -583,13 +654,40 @@ private:
         std::uint16_t valLen = 0;
     };
 
+    using HeaderMap = PooledHashMap<PooledString, PooledString, std::hash<std::string_view>>;
+    struct ExtraBody {
+        std::shared_ptr<PooledBuffer> binaryBody;
+        std::optional<std::string_view> borrowedBody;
+        std::shared_ptr<const void> borrowedBodyOwner;
+    };
+    struct QueryState {
+        PooledString arena{BlockMemPool::global()};
+        std::array<HeaderSlice, kFlatQueryMaxCount> flat{};
+        std::uint8_t count = 0;
+        bool usingMap = false;
+        mutable HeaderMap map{BlockMemPool::global()};
+    };
+    ExtraBody &ensureExtraBody() {
+        if (!extraBody_) extraBody_ = make_segmented_raw<ExtraBody>();
+        return *extraBody_;
+    }
+    HeaderMap &ensureHeadersMap() {
+        if (!headersMap_) headersMap_ = make_segmented_raw<HeaderMap>(BlockMemPool::global());
+        return *headersMap_;
+    }
+    QueryState &ensureQueryState() {
+        if (!queryState_) queryState_ = make_segmented_raw<QueryState>();
+        return *queryState_;
+    }
+
     void promoteHeadersToMap() {
         if (usingHeaderMap_) return;
+        auto &map = ensureHeadersMap();
         const char* base = headerArena_.data();
         for (std::size_t i = 0; i < flatHeaderCount_; ++i) {
             const auto& s = flatHeaders_[i];
-            headers_[PooledString(std::string_view(base + s.nameOff, s.nameLen),
-                                  BlockMemPool::global())] =
+            map[PooledString(std::string_view(base + s.nameOff, s.nameLen),
+                             BlockMemPool::global())] =
                 PooledString(std::string_view(base + s.valOff, s.valLen),
                              BlockMemPool::global());
         }
@@ -599,38 +697,33 @@ private:
     }
 
     void promoteQueriesToMap() {
-        if (usingQueryMap_) return;
-        const char* base = queryArena_.data();
-        for (std::size_t i = 0; i < flatQueryCount_; ++i) {
-            const auto& s = flatQueries_[i];
-            query_[PooledString(std::string_view(base + s.nameOff, s.nameLen),
-                                BlockMemPool::global())] =
+        auto &q = ensureQueryState();
+        if (q.usingMap) return;
+        const char* base = q.arena.data();
+        for (std::size_t i = 0; i < q.count; ++i) {
+            const auto& s = q.flat[i];
+            q.map[PooledString(std::string_view(base + s.nameOff, s.nameLen),
+                               BlockMemPool::global())] =
                 PooledString(std::string_view(base + s.valOff, s.valLen),
                              BlockMemPool::global());
         }
-        flatQueryCount_ = 0;
-        queryArena_.clear();
-        usingQueryMap_ = true;
+        q.count = 0;
+        q.arena.clear();
+        q.usingMap = true;
     }
 
     Method method_;
     static_assert(kFlatHeaderMaxCount <= UINT8_MAX && kFlatQueryMaxCount <= UINT8_MAX);
-    std::uint8_t flatHeaderCount_ = 0, flatQueryCount_ = 0;
-    bool usingHeaderMap_ = false, usingQueryMap_ = false;
+    std::uint8_t flatHeaderCount_ = 0;
+    bool usingHeaderMap_ = false;
     PooledString target_{BlockMemPool::global()};
     PooledString body_{BlockMemPool::global()};
-    std::shared_ptr<PooledBuffer> binaryBody_;
-    std::optional<std::string_view> borrowedBody_;
-    std::shared_ptr<const void> borrowedBodyOwner_;
-    PooledString remoteIp_{BlockMemPool::global()};
+    ExtraBody *extraBody_ = nullptr;
+    PooledString *remoteIp_ = nullptr;
     PooledString headerArena_{BlockMemPool::global()};
     std::array<HeaderSlice, kFlatHeaderMaxCount> flatHeaders_{};
-    PooledString queryArena_{BlockMemPool::global()};
-    std::array<HeaderSlice, kFlatQueryMaxCount> flatQueries_{};
-    PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> headers_{
-        BlockMemPool::global()};
-    mutable PooledHashMap<PooledString, PooledString, std::hash<std::string_view>> query_{
-        BlockMemPool::global()};
+    HeaderMap *headersMap_ = nullptr;
+    QueryState *queryState_ = nullptr;
     PathParams params_;
 #ifdef BH_HTTP_REQUEST_POOL_STATS
     // Diagnostic ownership marker. Copying or moving a Request never transfers
@@ -862,14 +955,18 @@ private:
     }
 };
 
-// Small inline string used by Response: values <= 64 bytes stay in the
-// Response object itself (no global BlockMemPool allocation per request);
+// Small inline string used by Response: values <= 61 bytes stay in the
+// 64-byte object itself (zero padding, no global BlockMemPool allocation);
 // longer values fall back to a PooledString.
 class InlineString64 {
 public:
-    static constexpr std::size_t kCapacity = 64;
+    static constexpr std::size_t kCapacity = 61;
 
-    InlineString64() noexcept { storage_.buf[0] = '\0'; }
+    InlineString64() noexcept {
+        storage_.inlineBuf.buf[0] = '\0';
+        storage_.inlineBuf.len = 0;
+        storage_.inlineBuf.usingHeap = false;
+    }
 
     InlineString64(const InlineString64& other) { assign(other.view()); }
 
@@ -895,32 +992,35 @@ public:
     void assign(std::string_view text) {
         if (text.size() <= kCapacity) {
             releaseHeap();
-            len_ = static_cast<std::uint8_t>(text.size());
-            if (!text.empty()) std::memcpy(storage_.buf, text.data(), len_);
-            storage_.buf[len_] = '\0';
+            const auto n = static_cast<std::uint8_t>(text.size());
+            storage_.inlineBuf.len = n;
+            if (n) std::memcpy(storage_.inlineBuf.buf, text.data(), n);
+            storage_.inlineBuf.buf[n] = '\0';
         } else {
-            if (usingHeap_) {
+            if (storage_.inlineBuf.usingHeap) {
                 storage_.heap = text;
             } else {
                 new (&storage_.heap) PooledString(text, BlockMemPool::global());
-                usingHeap_ = true;
+                storage_.inlineBuf.usingHeap = true;
             }
-            len_ = 0;
+            storage_.inlineBuf.len = 0;
         }
     }
 
     void clear() noexcept {
-        if (usingHeap_) {
+        if (storage_.inlineBuf.usingHeap) {
             storage_.heap.~PooledString();
-            usingHeap_ = false;
+            storage_.inlineBuf.usingHeap = false;
         }
-        len_ = 0;
-        storage_.buf[0] = '\0';
+        storage_.inlineBuf.len = 0;
+        storage_.inlineBuf.buf[0] = '\0';
     }
 
     std::string_view view() const noexcept {
-        return usingHeap_ ? storage_.heap.view()
-                          : std::string_view(storage_.buf, static_cast<std::size_t>(len_));
+        return storage_.inlineBuf.usingHeap
+                   ? storage_.heap.view()
+                   : std::string_view(storage_.inlineBuf.buf,
+                                      static_cast<std::size_t>(storage_.inlineBuf.len));
     }
 
     void takePooled(PooledString&& value) {
@@ -930,104 +1030,269 @@ public:
         }
         clear();
         new (&storage_.heap) PooledString(std::move(value));
-        usingHeap_ = true;
+        storage_.inlineBuf.usingHeap = true;
     }
 
     PooledString& materialize() {
-        if (!usingHeap_) {
+        if (!storage_.inlineBuf.usingHeap) {
             PooledString temp(view(), BlockMemPool::global());
             new (&storage_.heap) PooledString(std::move(temp));
-            usingHeap_ = true;
-            len_ = 0;
+            storage_.inlineBuf.usingHeap = true;
+            storage_.inlineBuf.len = 0;
         }
         return storage_.heap;
     }
 
 private:
     void releaseHeap() noexcept {
-        if (usingHeap_) {
+        if (storage_.inlineBuf.usingHeap) {
             storage_.heap.~PooledString();
-            usingHeap_ = false;
+            storage_.inlineBuf.usingHeap = false;
         }
     }
 
     void moveFrom(InlineString64&& other) noexcept {
-        if (other.usingHeap_) {
+        if (other.storage_.inlineBuf.usingHeap) {
             new (&storage_.heap) PooledString(std::move(other.storage_.heap));
-            usingHeap_ = true;
-            other.usingHeap_ = false;
-            other.len_ = 0;
-            other.storage_.buf[0] = '\0';
+            storage_.inlineBuf.usingHeap = true;
+            storage_.inlineBuf.len = 0;
+            other.storage_.inlineBuf.usingHeap = false;
+            other.storage_.inlineBuf.len = 0;
+            other.storage_.inlineBuf.buf[0] = '\0';
         } else {
-            len_ = other.len_;
-            std::memcpy(storage_.buf, other.storage_.buf, static_cast<std::size_t>(len_) + 1);
-            usingHeap_ = false;
-            other.len_ = 0;
-            other.storage_.buf[0] = '\0';
+            const auto n = other.storage_.inlineBuf.len;
+            storage_.inlineBuf.len = n;
+            std::memcpy(storage_.inlineBuf.buf, other.storage_.inlineBuf.buf,
+                        static_cast<std::size_t>(n) + 1);
+            storage_.inlineBuf.usingHeap = false;
+            other.storage_.inlineBuf.len = 0;
+            other.storage_.inlineBuf.buf[0] = '\0';
         }
     }
 
+    struct InlineBuf {
+        char buf[kCapacity + 1];
+        std::uint8_t len;
+        bool usingHeap;
+    };
+    static_assert(sizeof(InlineBuf) == 64, "InlineBuf must be 64 bytes");
+    static_assert(sizeof(PooledString) <= offsetof(InlineBuf, len),
+                  "PooledString must not overlap inline metadata");
     union Storage {
         Storage() noexcept {}
         ~Storage() noexcept {}
-        char buf[kCapacity + 1];
+        InlineBuf inlineBuf;
         PooledString heap;
     } storage_;
-    std::uint8_t len_ = 0;
-    bool usingHeap_ = false;
 };
 
 class Response {
 public:
-    // 通用响应缓冲区头部预留字节数：JSON、gzip 压缩、Protobuf 等连续缓冲可在
-    // 正文前预留此空间，发送时把 HTTP 响应头直接写入预留区并一次 send。
     static constexpr std::size_t kHeaderReserveBytes = 256;
+    enum class ContentTypeKind : std::uint8_t {
+        OctetStream = 0,
+        TextUtf8,
+        Text,
+        JsonUtf8,
+        Json,
+        HtmlUtf8,
+        Protobuf,
+        XProtobuf,
+        CssUtf8,
+        Css,
+        JsUtf8,
+        Js,
+        TextJsUtf8,
+        Png,
+        Jpeg,
+        Webp,
+        Gif,
+        Svg,
+        Icon,
+        Wasm,
+        Custom
+    };
     explicit Response(Status status = Status::Ok) : status_(status) {}
+    ~Response() {
+        reset_segmented_raw(ownerState_);
+        reset_segmented_raw(fileState_);
+        reset_segmented_raw(metaState_);
+    }
+    Response(const Response& other) : status_(other.status_) { *this = other; }
+    Response& operator=(const Response& other) {
+        if (this == &other) return *this;
+        status_ = other.status_;
+        contentTypeKind_ = other.contentTypeKind_;
+        defaultCacheControl_ = other.defaultCacheControl_;
+        headerSpace_ = other.headerSpace_;
+        body_ = other.body_;
+        if (other.ownerState_) ensureOwnerState() = *other.ownerState_;
+        else reset_segmented_raw(ownerState_);
+        if (other.fileState_) ensureFileState() = *other.fileState_;
+        else reset_segmented_raw(fileState_);
+        if (other.metaState_) ensureMetaState() = *other.metaState_;
+        else reset_segmented_raw(metaState_);
+        return *this;
+    }
+    Response(Response&& other) noexcept
+        : status_(other.status_),
+          contentTypeKind_(other.contentTypeKind_),
+          defaultCacheControl_(other.defaultCacheControl_),
+          headerSpace_(std::exchange(other.headerSpace_, false)),
+          body_(std::move(other.body_)),
+          ownerState_(std::exchange(other.ownerState_, nullptr)),
+          fileState_(std::exchange(other.fileState_, nullptr)),
+          metaState_(std::exchange(other.metaState_, nullptr)) {}
+    Response& operator=(Response&& other) noexcept {
+        if (this == &other) return *this;
+        status_ = other.status_;
+        contentTypeKind_ = other.contentTypeKind_;
+        defaultCacheControl_ = other.defaultCacheControl_;
+        headerSpace_ = std::exchange(other.headerSpace_, false);
+        body_ = std::move(other.body_);
+        reset_segmented_raw(ownerState_);
+        ownerState_ = std::exchange(other.ownerState_, nullptr);
+        reset_segmented_raw(fileState_);
+        fileState_ = std::exchange(other.fileState_, nullptr);
+        reset_segmented_raw(metaState_);
+        metaState_ = std::exchange(other.metaState_, nullptr);
+        return *this;
+    }
 
     Status status() const noexcept { return status_; }
     void setStatus(Status s) noexcept { status_ = s; }
 
-    void setContentType(std::string_view type) {
-        defaultContentType_ = false;
-        contentType_.assign(type);
+    void setContentType(ContentTypeKind kind) noexcept {
+        contentTypeKind_ = kind;
     }
+    void setContentType(std::string_view type) {
+        switch (type.size()) {
+            case 8:
+                if (type == "text/css") { contentTypeKind_ = ContentTypeKind::Css; return; }
+                break;
+            case 9:
+                if (type == "image/png") { contentTypeKind_ = ContentTypeKind::Png; return; }
+                if (type == "image/gif") { contentTypeKind_ = ContentTypeKind::Gif; return; }
+                break;
+            case 10:
+                if (type == "text/plain") { contentTypeKind_ = ContentTypeKind::Text; return; }
+                if (type == "image/jpeg") { contentTypeKind_ = ContentTypeKind::Jpeg; return; }
+                if (type == "image/webp") { contentTypeKind_ = ContentTypeKind::Webp; return; }
+                break;
+            case 12:
+                if (type == "image/x-icon") { contentTypeKind_ = ContentTypeKind::Icon; return; }
+                break;
+            case 13:
+                if (type == "image/svg+xml") { contentTypeKind_ = ContentTypeKind::Svg; return; }
+                break;
+            case 16:
+                if (type == "application/json") { contentTypeKind_ = ContentTypeKind::Json; return; }
+                if (type == "application/wasm") { contentTypeKind_ = ContentTypeKind::Wasm; return; }
+                break;
+            case 20:
+                if (type == "application/protobuf") { contentTypeKind_ = ContentTypeKind::Protobuf; return; }
+                break;
+            case 22:
+                if (type == "application/javascript") { contentTypeKind_ = ContentTypeKind::Js; return; }
+                if (type == "application/x-protobuf") { contentTypeKind_ = ContentTypeKind::XProtobuf; return; }
+                break;
+            case 23:
+                if (type == "text/css; charset=utf-8") { contentTypeKind_ = ContentTypeKind::CssUtf8; return; }
+                break;
+            case 24:
+                if (type == "text/html; charset=utf-8") { contentTypeKind_ = ContentTypeKind::HtmlUtf8; return; }
+                if (type == "application/octet-stream") { contentTypeKind_ = ContentTypeKind::OctetStream; return; }
+                break;
+            case 25:
+                if (type == "text/plain; charset=utf-8") { contentTypeKind_ = ContentTypeKind::TextUtf8; return; }
+                break;
+            case 30:
+                if (type == "text/javascript; charset=utf-8") { contentTypeKind_ = ContentTypeKind::TextJsUtf8; return; }
+                break;
+            case 31:
+                if (type == "application/json; charset=utf-8") { contentTypeKind_ = ContentTypeKind::JsonUtf8; return; }
+                break;
+            case 37:
+                if (type == "application/javascript; charset=utf-8") { contentTypeKind_ = ContentTypeKind::JsUtf8; return; }
+                break;
+            default:
+                break;
+        }
+        contentTypeKind_ = ContentTypeKind::Custom;
+        ensureMetaState().contentType = type;
+    }
+    ContentTypeKind contentTypeKind() const noexcept { return contentTypeKind_; }
     std::string_view contentType() const noexcept {
-        return defaultContentType_ ? std::string_view("application/octet-stream") : contentType_.view();
+        switch (contentTypeKind_) {
+            case ContentTypeKind::OctetStream: return "application/octet-stream";
+            case ContentTypeKind::TextUtf8: return "text/plain; charset=utf-8";
+            case ContentTypeKind::Text: return "text/plain";
+            case ContentTypeKind::JsonUtf8: return "application/json; charset=utf-8";
+            case ContentTypeKind::Json: return "application/json";
+            case ContentTypeKind::HtmlUtf8: return "text/html; charset=utf-8";
+            case ContentTypeKind::Protobuf: return "application/protobuf";
+            case ContentTypeKind::XProtobuf: return "application/x-protobuf";
+            case ContentTypeKind::CssUtf8: return "text/css; charset=utf-8";
+            case ContentTypeKind::Css: return "text/css";
+            case ContentTypeKind::JsUtf8: return "application/javascript; charset=utf-8";
+            case ContentTypeKind::Js: return "application/javascript";
+            case ContentTypeKind::TextJsUtf8: return "text/javascript; charset=utf-8";
+            case ContentTypeKind::Png: return "image/png";
+            case ContentTypeKind::Jpeg: return "image/jpeg";
+            case ContentTypeKind::Webp: return "image/webp";
+            case ContentTypeKind::Gif: return "image/gif";
+            case ContentTypeKind::Svg: return "image/svg+xml";
+            case ContentTypeKind::Icon: return "image/x-icon";
+            case ContentTypeKind::Wasm: return "application/wasm";
+            case ContentTypeKind::Custom:
+                return metaState_ ? metaState_->contentType.view() : std::string_view{};
+        }
+        return "application/octet-stream";
     }
 
     void setCacheControl(std::string_view cacheControl) {
         defaultCacheControl_ = false;
-        cacheControl_ = cacheControl;
+        ensureMetaState().cacheControl = cacheControl;
     }
     std::string_view cacheControl() const noexcept {
-        return defaultCacheControl_ ? std::string_view("no-store") : cacheControl_.view();
+        if (defaultCacheControl_) return std::string_view("no-store");
+        return metaState_ ? metaState_->cacheControl.view() : std::string_view{};
     }
 
     void setCookie(const Cookie& cookie) {
         PooledString serialized(BlockMemPool::threadLocal());
         cookie.serializeInto(serialized);
-        setCookie_.assign(serialized.view());
+        ensureMetaState().setCookie.assign(serialized.view());
     }
-    void setRawCookie(std::string_view raw) { setCookie_ = raw; }
-    std::string_view setCookieHeader() const noexcept { return setCookie_.view(); }
+    void setRawCookie(std::string_view raw) { ensureMetaState().setCookie = raw; }
+    std::string_view setCookieHeader() const noexcept {
+        return metaState_ ? metaState_->setCookie.view() : std::string_view{};
+    }
 
     bool permitsBody() const noexcept {
         return status_ != Status::NoContent && status_ != Status::NotModified;
     }
     std::size_t queuedBytes(bool includeBody = true) const noexcept {
         std::size_t bytes = (includeBody && permitsBody() ? body().size() : 0) +
-                            setCookie_.size() + cacheControl_.size() + contentType_.view().size();
-        for (const auto& [name, value] : extraHeaders_)
-            bytes += name.size() + value.size() + 4;
+                            (contentTypeKind_ == ContentTypeKind::OctetStream
+                                 ? std::size_t{0}
+                                 : contentType().size());
+        if (metaState_) {
+            bytes += metaState_->setCookie.size() + metaState_->cacheControl.size();
+            for (const auto& [name, value] : metaState_->extraHeaders)
+                bytes += name.size() + value.size() + 4;
+        }
         return bytes;
     }
 
     void addHeader(std::string_view name, std::string_view value) {
-        extraHeaders_.emplace_back(PooledString(name, BlockMemPool::global()),
-                                   PooledString(value, BlockMemPool::global()));
+        ensureMetaState().extraHeaders.emplace_back(
+            PooledString(name, BlockMemPool::global()),
+            PooledString(value, BlockMemPool::global()));
     }
     const PooledVector<std::pair<PooledString, PooledString>>& extraHeaders() const noexcept {
-        return extraHeaders_;
+        static const PooledVector<std::pair<PooledString, PooledString>> kEmpty{BlockMemPool::global()};
+        return metaState_ ? metaState_->extraHeaders : kEmpty;
     }
 
     void setBody(std::string_view text) {
@@ -1038,8 +1303,6 @@ public:
         clearOwners();
         body_.takePooled(std::move(body));
     }
-    // Adopt a pooled storage whose first kHeaderReserveBytes bytes are reserved
-    // for response headers; the body starts at offset kHeaderReserveBytes.
     void setPooledBodyReservingHeader(PooledString&& storage) {
         clearOwners();
         const bool reserved = storage.size() >= kHeaderReserveBytes;
@@ -1049,22 +1312,21 @@ public:
     void setSharedBody(std::shared_ptr<const PooledString> body) {
         clearOwners();
         body_.clear();
-        sharedBody_ = std::move(body);
+        if (body) ensureOwnerState().sharedBody = std::move(body);
     }
-    // Adopt an externally owned body buffer without copying. `view` must stay
-    // valid while `owner` is alive.
     void setOwnedBody(Request::SharedBody body) {
         setOwnedBody(std::move(body.owner), body.view);
     }
     void setOwnedBody(std::shared_ptr<const void> owner, std::string_view view) {
         clearOwners();
         body_.clear();
-        bodyOwner_ = std::move(owner);
-        bodyOwnerView_ = view;
+        if (owner) {
+            auto &st = ensureOwnerState();
+            st.bodyOwner = std::move(owner);
+            st.bodyOwnerView = view;
+        }
     }
 #ifdef BH_HTTP_ENABLE_JSON
-    // Move a serialized JSON buffer (already backed by a PooledString) into the
-    // Response without copying.
     void setJsonBody(bh_net::json::Encoded&& encoded) {
         static_assert(bh_net::json::Encoded::headerCapacity == kHeaderReserveBytes,
                       "JSON header reserve must match Response header reserve");
@@ -1079,8 +1341,6 @@ public:
             setPooledBody(encoded.releaseStorage());
     }
 #endif
-    // Only the private, value-owned reserved buffer can be prefixed in place.
-    // Returns a contiguous header+body view or empty when not applicable.
     std::string_view prefixHeader(std::string_view header) {
         if (!headerSpace_ || header.size() > kHeaderReserveBytes ||
             body_.view().size() < kHeaderReserveBytes)
@@ -1090,9 +1350,7 @@ public:
         if (!header.empty()) std::memcpy(start, header.data(), header.size());
         return {start, data.size() - kHeaderReserveBytes + header.size()};
     }
-    // Backward-compatible alias for JSON callers.
     std::string_view prefixJson(std::string_view header) { return prefixHeader(header); }
-    // Keep the reserved offset when transferring a large response to scatter/gather.
     PooledString takeStorage() {
         headerSpace_ = false;
         return std::move(body_.materialize());
@@ -1101,27 +1359,30 @@ public:
     void sendFile(std::string_view path, std::size_t size, std::size_t offset = 0) {
         clearOwners();
         body_.clear();
-        filePath_ = path;
-        fileOffset_ = offset;
-        fileSize_ = size;
+        auto &f = ensureFileState();
+        f.path = path;
+        f.offset = offset;
+        f.size = size;
     }
 
     std::string_view body() const noexcept {
-        if (bodyOwner_) return bodyOwnerView_;
+        if (ownerState_) {
+            if (ownerState_->bodyOwner) return ownerState_->bodyOwnerView;
+            if (ownerState_->sharedBody) return ownerState_->sharedBody->view();
+        }
         if (headerSpace_ && body_.view().size() >= kHeaderReserveBytes)
             return body_.view().substr(kHeaderReserveBytes);
-        return sharedBody_ ? sharedBody_->view() : body_.view();
+        return body_.view();
     }
     PooledString& mutableBody() {
-        filePath_.clear();
-        fileOffset_ = fileSize_ = 0;
-        if (bodyOwner_) {
-            body_.assign(bodyOwnerView_);
-            bodyOwner_.reset();
-            bodyOwnerView_ = {};
-        } else if (sharedBody_) {
-            body_.assign(sharedBody_->view());
-            sharedBody_.reset();
+        reset_segmented_raw(fileState_);
+        if (ownerState_) {
+            if (ownerState_->bodyOwner) {
+                body_.assign(ownerState_->bodyOwnerView);
+            } else if (ownerState_->sharedBody) {
+                body_.assign(ownerState_->sharedBody->view());
+            }
+            reset_segmented_raw(ownerState_);
         }
         if (headerSpace_) {
             const auto view = body();
@@ -1130,14 +1391,38 @@ public:
         }
         return body_.materialize();
     }
-    const std::shared_ptr<const PooledString>& sharedBody() const noexcept { return sharedBody_; }
-    const std::shared_ptr<const void>& bodyOwner() const noexcept { return bodyOwner_; }
-    std::string_view filePath() const noexcept { return filePath_.view(); }
-    std::size_t fileOffset() const noexcept { return fileOffset_; }
-    std::size_t fileSize() const noexcept { return fileSize_; }
+    const std::shared_ptr<const PooledString>& sharedBody() const noexcept {
+        static const std::shared_ptr<const PooledString> kNull{};
+        return ownerState_ ? ownerState_->sharedBody : kNull;
+    }
+    const std::shared_ptr<const void>& bodyOwner() const noexcept {
+        static const std::shared_ptr<const void> kNull{};
+        return ownerState_ ? ownerState_->bodyOwner : kNull;
+    }
+    std::string_view filePath() const noexcept {
+        return fileState_ ? fileState_->path.view() : std::string_view{};
+    }
+    std::size_t fileOffset() const noexcept {
+        return fileState_ ? fileState_->offset : 0;
+    }
+    std::size_t fileSize() const noexcept {
+        return fileState_ ? fileState_->size : 0;
+    }
 
+    static Response text(Status status, std::string_view text) {
+        Response res(status);
+        res.setContentType(ContentTypeKind::TextUtf8);
+        res.setBody(text);
+        return res;
+    }
+    static Response text(Status status, std::string_view text, ContentTypeKind contentType) {
+        Response res(status);
+        res.setContentType(contentType);
+        res.setBody(text);
+        return res;
+    }
     static Response text(Status status, std::string_view text,
-                         std::string_view contentType = "text/plain; charset=utf-8") {
+                         std::string_view contentType) {
         Response res(status);
         res.setContentType(contentType);
         res.setBody(text);
@@ -1151,37 +1436,55 @@ public:
                                     bh_net::json::Encoded::Layout::Http);
         if (!bytes) return Response::text(Status::InternalServerError, "JSON encoding failed");
         Response res(status);
-        res.setContentType("application/json; charset=utf-8");
+        res.setContentType(ContentTypeKind::JsonUtf8);
         res.setJsonBody(std::move(bytes));
         return res;
     }
 #endif
 
 private:
+    struct BodyOwnerState {
+        std::shared_ptr<const PooledString> sharedBody;
+        std::shared_ptr<const void> bodyOwner;
+        std::string_view bodyOwnerView{};
+    };
+    struct FileState {
+        PooledString path{BlockMemPool::global()};
+        std::size_t offset = 0;
+        std::size_t size = 0;
+    };
+    struct MetaState {
+        PooledString contentType{BlockMemPool::global()};
+        PooledString cacheControl{BlockMemPool::global()};
+        PooledString setCookie{BlockMemPool::global()};
+        PooledVector<std::pair<PooledString, PooledString>> extraHeaders{BlockMemPool::global()};
+    };
+    BodyOwnerState &ensureOwnerState() {
+        if (!ownerState_) ownerState_ = make_segmented_raw<BodyOwnerState>();
+        return *ownerState_;
+    }
+    FileState &ensureFileState() {
+        if (!fileState_) fileState_ = make_segmented_raw<FileState>();
+        return *fileState_;
+    }
+    MetaState &ensureMetaState() {
+        if (!metaState_) metaState_ = make_segmented_raw<MetaState>();
+        return *metaState_;
+    }
     void clearOwners() noexcept {
-        filePath_.clear();
-        fileOffset_ = fileSize_ = 0;
+        reset_segmented_raw(fileState_);
+        reset_segmented_raw(ownerState_);
         headerSpace_ = false;
-        bodyOwner_.reset();
-        bodyOwnerView_ = {};
-        sharedBody_.reset();
     }
 
     Status status_;
-    InlineString64 body_;
-    std::shared_ptr<const PooledString> sharedBody_;
-    std::shared_ptr<const void> bodyOwner_;
-    std::string_view bodyOwnerView_{};
-    PooledString filePath_{BlockMemPool::global()};
-    std::size_t fileOffset_ = 0;
-    std::size_t fileSize_ = 0;
-    InlineString64 contentType_;
-    PooledString cacheControl_{BlockMemPool::global()};
-    bool defaultContentType_ = true;
+    ContentTypeKind contentTypeKind_ = ContentTypeKind::OctetStream;
     bool defaultCacheControl_ = true;
     bool headerSpace_ = false;
-    PooledString setCookie_{BlockMemPool::global()};
-    PooledVector<std::pair<PooledString, PooledString>> extraHeaders_{BlockMemPool::global()};
+    InlineString64 body_;
+    BodyOwnerState *ownerState_ = nullptr;
+    FileState *fileState_ = nullptr;
+    MetaState *metaState_ = nullptr;
 };
 
 }  // namespace bh_http

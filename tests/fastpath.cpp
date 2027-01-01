@@ -1,5 +1,7 @@
 #include <vector>
 #include "Exchange.hpp"
+#include "bh_http/HttpParser.hpp"
+#include "bh_http/WebSocket.hpp"
 #include "SimdScan.hpp"
 #include <cstdlib>
 #include <iostream>
@@ -117,4 +119,60 @@ int main() {
         check(response.setCookieHeader().ends_with("; Max-Age=-42"));
     }
     check(bh_http::detail::requestAuthority("example.org", 65535).view() == "example.org:65535");
+    // Compact layout guards and lazy sub-object copy/move/reuse checks.
+    static_assert(sizeof(bh_http::WebSocketConnection) <= 104, "WebSocketConnection grew");
+    static_assert(sizeof(bh_http::HttpParser) <= 56, "HttpParser grew");
+    static_assert(sizeof(bh_http::PathParams) <= 8, "PathParams grew");
+    static_assert(sizeof(bh_http::InlineString64) <= 64, "InlineString64 grew");
+    static_assert(sizeof(bh_http::Response) <= 96, "Response grew");
+    static_assert(sizeof(bh_http::Request) <= 272, "Request grew");
+    {
+        Request a(Method::Post, "/items/42?k=v&m=2");
+        a.setHeader("x-test", "1");
+        a.setQueryParam("k", "v");
+        a.setQueryParam("m", "2");
+        a.setRemoteIp("127.0.0.1");
+        a.params().add("id", "42");
+        a.appendBody(std::string(200, 'b'));
+        Request copy(a);
+        check(copy.body().size() == 200 && copy.queryParam("k") == "v" && copy.header("x-test") == "1");
+        check(copy.remoteIp() == "127.0.0.1" && copy.params().get("id") == "42");
+        Request moved(std::move(copy));
+        check(moved.body().size() == 200 && moved.queryParam("m") == "2" && moved.params().get("id") == "42");
+        moved.resetForReuse(Method::Get, "/");
+        check(moved.queryCount() == 0 && moved.body().empty() && moved.header("x-test").empty());
+        check(moved.remoteIp().empty() && moved.params().empty());
+        check(moved.queryParams().empty());
+    }
+    {
+        Response a(Status::Ok);
+        a.setContentType("application/json; charset=utf-8");
+        check(a.contentType() == "application/json; charset=utf-8");
+        a.setContentType("application/x-custom-demo");
+        check(a.contentType() == "application/x-custom-demo");
+        a.setCacheControl("public, max-age=60");
+        a.addHeader("X-Foo", "Bar");
+        a.sendFile("/tmp/demo", 123, 7);
+        Response copy(a);
+        check(copy.filePath() == "/tmp/demo" && copy.fileSize() == 123 && copy.fileOffset() == 7);
+        check(copy.cacheControl() == "public, max-age=60" && copy.extraHeaders().size() == 1);
+        check(copy.contentType() == "application/x-custom-demo");
+        Response moved(std::move(copy));
+        moved.setBody("hi");
+        check(moved.filePath().empty() && moved.body() == "hi");
+        auto emptyRes = Response::text(Status::Ok, "ok");
+        check(emptyRes.contentType() == "text/plain; charset=utf-8");
+        check(emptyRes.extraHeaders().empty() && emptyRes.filePath().empty());
+        for (std::string_view mime : {
+                 "application/protobuf", "application/x-protobuf",
+                 "text/css; charset=utf-8", "text/css",
+                 "application/javascript; charset=utf-8", "application/javascript",
+                 "text/javascript; charset=utf-8",
+                 "image/png", "image/jpeg", "image/webp", "image/gif",
+                 "image/svg+xml", "image/x-icon", "application/wasm"}) {
+            Response m;
+            m.setContentType(mime);
+            check(m.contentType() == mime);
+        }
+    }
 }

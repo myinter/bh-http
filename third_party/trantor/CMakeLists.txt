@@ -58,6 +58,28 @@ if(BH_HTTP_EMBEDDED_TRANTOR)
 else()
   add_library(${PROJECT_NAME})
 endif()
+option(BH_TRANTOR_ENABLE_IO_URING "Build optional Linux io_uring TCP transport" OFF)
+if(BH_TRANTOR_ENABLE_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(BH_TRANTOR_URING_RECV_BYTES "2048" CACHE STRING "io_uring receive block size: 2048 or 4096")
+  if(NOT BH_TRANTOR_URING_RECV_BYTES MATCHES "^(2048|4096)$")
+    message(FATAL_ERROR "BH_TRANTOR_URING_RECV_BYTES must be 2048 or 4096")
+  endif()
+  set(BH_TRANTOR_URING_PREFETCH_DISTANCE "4" CACHE STRING "io_uring CQ prefetch distance")
+  if(NOT BH_TRANTOR_URING_PREFETCH_DISTANCE MATCHES "^(0|1|2|4|8)$")
+    message(FATAL_ERROR "Invalid BH_TRANTOR_URING_PREFETCH_DISTANCE")
+  endif()
+  set_property(SOURCE trantor/net/inner/uring/IoUringContext.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS BH_TRANTOR_URING_RECV_BYTES=${BH_TRANTOR_URING_RECV_BYTES}
+    BH_TRANTOR_URING_PREFETCH_DISTANCE=${BH_TRANTOR_URING_PREFETCH_DISTANCE})
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET GLOBAL liburing>=2.4)
+  target_sources(${PROJECT_NAME} PRIVATE
+    trantor/net/inner/uring/IoUringContext.cc
+    trantor/net/inner/uring/IoUringConnection.cc
+    trantor/net/inner/uring/IoUringAcceptor.cc)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC BH_TRANTOR_IO_URING=1)
+  target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::LIBURING)
+endif()
 if(BH_TRANTOR_ORDERED_SLOTS)
   set_property(SOURCE trantor/net/TcpServer.cc APPEND PROPERTY COMPILE_DEFINITIONS BH_TRANTOR_ORDERED_SLOTS=1)
 endif()

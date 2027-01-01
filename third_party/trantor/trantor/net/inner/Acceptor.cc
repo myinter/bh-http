@@ -1,3 +1,6 @@
+#ifdef BH_TRANTOR_IO_URING
+#include <trantor/net/inner/uring/IoUringContext.h>
+#endif
 /**
  *
  *  Acceptor.cc
@@ -45,8 +48,17 @@ Acceptor::Acceptor(EventLoop *loop,
 }
 Acceptor::~Acceptor()
 {
-    acceptChannel_.disableAll();
-    acceptChannel_.remove();
+#ifdef BH_TRANTOR_IO_URING
+    if (uring_)
+    {
+        if (uring_->detach()) sock_.releaseFd();
+    }
+    else
+#endif
+    {
+        acceptChannel_.disableAll();
+        acceptChannel_.remove();
+    }
 #ifndef _WIN32
     ::close(idleFd_);
 #endif
@@ -65,8 +77,9 @@ void Acceptor::listen()
     if (beforeListenSetSockOptCallback_)
         beforeListenSetSockOptCallback_(sock_.fd());
     sock_.listen();
-    if (afterListenSetSockOptCallback_)
-        afterListenSetSockOptCallback_(sock_.fd());
+#ifdef BH_TRANTOR_IO_URING
+    if (uring_) return uring_->update(true, false);
+#endif
     acceptChannel_.enableReading();
 }
 

@@ -114,7 +114,7 @@ void EpollPoller::pollNs(int64_t timeoutNs, PooledChannelList *activeChannels)
     int numEvents = -1;
 #if defined(__linux__) && defined(SYS_epoll_pwait2)
     static std::atomic<bool> usePwait2{true};
-    if (timeoutNs > 0 && usePwait2.load(std::memory_order_relaxed))
+    if (timeoutNs > 0 && timeoutNs < 1000000LL && usePwait2.load(std::memory_order_relaxed))
     {
         struct timespec ts;
         ts.tv_sec = static_cast<time_t>(timeoutNs / 1000000000LL);
@@ -147,6 +147,9 @@ void EpollPoller::pollNs(int64_t timeoutNs, PooledChannelList *activeChannels)
         numEvents = ::epoll_wait(epollfd_, events_.data(), maxEvents, timeoutMs);
     }
     int savedErrno = errno;
+#ifdef BH_TRANTOR_IO_URING
+    mayHaveMore_ = numEvents == maxEvents;
+#endif
 #ifdef BH_TRANTOR_ADAPTIVE_READY
     batch_.observe(numEvents, [] { return ReadyBatchController::Clock::now(); });
 #endif

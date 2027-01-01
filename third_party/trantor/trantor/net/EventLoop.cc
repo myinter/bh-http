@@ -1,3 +1,6 @@
+#ifdef BH_TRANTOR_IO_URING
+#include <trantor/net/inner/uring/IoUringContext.h>
+#endif
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/inner/TlsDiagnostics.h>
 #include <trantor/net/inner/IoDiagnostics.h>
@@ -41,7 +44,7 @@ using ssize_t = long long;
 #include <iostream>
 #ifdef __linux__
 #include <sys/eventfd.h>
-#ifdef BH_TRANTOR_DIRECT_EPOLL
+#if defined(BH_TRANTOR_DIRECT_EPOLL) || defined(BH_TRANTOR_IO_URING)
 #include "inner/poller/EpollPoller.h"
 #if BH_TRANTOR_PREFETCH_DISTANCE > 0
 #include "inner/TcpConnectionImpl.h"
@@ -329,6 +332,33 @@ void EventLoop::loop()
             int64_t pollTimeoutNs = pendingFunctions
                                         ? 0
                                         : std::min<int64_t>(timerQueue_->getTimeoutNs(), kPollTimeNs);
+#if (defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)) || defined(BH_TRANTOR_IO_URING)
+            auto *directEpoll = static_cast<EpollPoller *>(poller_.get());
+#endif
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+            auto pollEpoll = [this, directEpoll](int64_t timeout) {
+                directEpoll->EpollPoller::pollNs(timeout, &activeChannels_);
+            };
+            bool probed = false;
+            // A busy loop usually has more ready fds. Probe before publishing
+            // polling_; only the empty path needs the sleep/wakeup handshake.
+            if (!pendingFunctions && pollTimeoutNs > 0 && directEpoll->readyCount() >= 32
+#ifdef BH_TRANTOR_IO_URING
+                && !uring_
+#endif
+            )
+            {
+                pollEpoll(0);
+                probed = true;
+                if (directEpoll->readyCount() > 0)
+                    pollTimeoutNs = 0;
+            }
+#endif
+#ifdef BH_TRANTOR_IO_URING
+            if (uring_ && (uring_->hasPending() ||
+                          directEpoll->mayHaveMore()))
+                pollTimeoutNs = 0;
+#endif
             // 事件循环忙时不写唤醒 fd：阻塞前发布 polling_ 并消费 pending，
             // 生产者入队后看到 polling_ 才写 fd，避免高并发下每次回包一次 eventfd 往返。
             bool blockingPoll = false;
@@ -355,15 +385,36 @@ void EventLoop::loop()
                     }
                 }
             }
-            poller_->pollNs(pollTimeoutNs, &activeChannels_);
+#ifdef BH_TRANTOR_IO_URING
+            if (uring_)
+            {
+                if (uring_->wait(pollTimeoutNs) ||
+                    directEpoll->mayHaveMore())
+                    poller_->pollNs(0, &activeChannels_);
+                else
+                    directEpoll->clearReady();
+            }
+            else
+#endif
+#if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
+            {
+                if (!probed || pollTimeoutNs != 0)
+                    pollEpoll(pollTimeoutNs);
+            }
+#else
+                poller_->pollNs(pollTimeoutNs, &activeChannels_);
+#endif
             if (blockingPoll)
                 polling_.store(false, std::memory_order_relaxed);
             loopNow_ = std::chrono::steady_clock::now();
 #if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
-            auto *epoll = static_cast<EpollPoller *>(poller_.get());
-            const size_t readyCount = static_cast<size_t>(epoll->readyCount());
+            const size_t epollReadyCount = static_cast<size_t>(directEpoll->readyCount());
+            size_t readyCount = epollReadyCount;
 #else
-            const size_t readyCount = activeChannels_.size();
+            size_t readyCount = activeChannels_.size();
+#endif
+#ifdef BH_TRANTOR_IO_URING
+            if (uring_) readyCount += uring_->readyCount();
 #endif
             if (scheduling_.adaptiveIoBudgets)
             {
@@ -373,22 +424,22 @@ void EventLoop::loop()
             { // Timers and queued tasks can remove channels from this poll.
                 eventHandling_ = true;
                 if (readyCount >= 32)
-                    dispatchStart_ = std::chrono::steady_clock::now();
+                    dispatchStart_ = loopNow_;
                 dispatchedSinceYield_ = 0;
                 auto dispatchCleanup = makeScopeExit([this] {
                     currentActiveChannel_ = nullptr;
                     eventHandling_ = false;
                     clearRemoved();
                 });
-                timerQueue_->processTimers();
+                timerQueue_->processTimers(loopNow_);
                 BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
 #if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
-                const auto *events = epoll->readyEvents();
-                for (size_t i = 0; i < readyCount; ++i)
+                const auto *events = directEpoll->readyEvents();
+                for (size_t i = 0; i < epollReadyCount; ++i)
                 {
 #if BH_TRANTOR_PREFETCH_DISTANCE > 0
                     constexpr size_t distance = BH_TRANTOR_PREFETCH_DISTANCE;
-                    if (i + distance < readyCount)
+                    if (i + distance < epollReadyCount)
                     {
                         auto *next = static_cast<Channel *>(events[i + distance].data.ptr);
                         // The address may have been removed by an earlier callback.
@@ -409,8 +460,11 @@ void EventLoop::loop()
                     // Do not read revents from a removed channel.
                     if (removedCount_ && wasRemoved(ready.channel)) continue;
                     const int revents = ready.revents < 0 ? ready.channel->revents() : ready.revents;
-                    if (!dispatchChannel(ready.channel, revents)) break;
+                    if (!dispatchChannel(ready.channel, revents, false)) break;
                 }
+#endif
+#ifdef BH_TRANTOR_IO_URING
+                if (uring_) uring_->dispatch();
 #endif
                 BH_TLS_TRACE(tls_diag::dispatch.record(dispatchStart);)
             }
@@ -437,6 +491,9 @@ void EventLoop::loop()
     {
         f();
     }
+#ifdef BH_TRANTOR_IO_URING
+    if (uring_) uring_->shutdown();
+#endif
     // Throw the exception from the end
     if (loopException)
     {
@@ -444,10 +501,25 @@ void EventLoop::loop()
         std::rethrow_exception(loopException);
     }
 }
-bool EventLoop::dispatchChannel(Channel *channel, int revents)
+IoUringContext *EventLoop::tryIoUring()
+{
+#ifdef BH_TRANTOR_IO_URING
+    assertInLoopThread();
+    if (!uringProbed_)
+    {
+        uringProbed_ = true;
+        uring_ = IoUringContext::create(static_cast<EpollPoller *>(poller_.get())->descriptor());
+    }
+    return uring_.get();
+#else
+    return nullptr;
+#endif
+}
+
+bool EventLoop::dispatchChannel(Channel *channel, int revents, bool checkRemoved)
 {
     if (quit_.load(std::memory_order_relaxed)) return false;
-    if (removedCount_ && wasRemoved(channel))
+    if (checkRemoved && removedCount_ && wasRemoved(channel))
         return true;
     currentActiveChannel_ = channel;
     channel->handleEvent(revents);
@@ -462,8 +534,9 @@ bool EventLoop::dispatchChannel(Channel *channel, int revents)
         // Removals remain tracked for the whole batch, including tasks run
         // between slices.
         doRunInLoopFuncs();
-        timerQueue_->processTimers();
-        dispatchStart_ = std::chrono::steady_clock::now();
+        const auto afterYield = std::chrono::steady_clock::now();
+        timerQueue_->processTimers(afterYield);
+        dispatchStart_ = afterYield;
     }
     dispatchedSinceYield_ = 0;
     return true;
@@ -476,10 +549,11 @@ void EventLoop::abortNotInLoopThread()
 }
 void EventLoop::queueInLoop(const Func &cb)
 {
-    QueuedTask task{cb, {}};
 #ifdef BH_TRANTOR_IO_DIAGNOSTICS
-    task.enqueued = std::chrono::steady_clock::now();
+    QueuedTask task{cb, std::chrono::steady_clock::now()};
     diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
+#else
+    QueuedTask task{cb};
 #endif
     const bool inLoop = isInLoopThread();
     if (inLoop) localFuncs_.push_back(std::move(task));
@@ -489,10 +563,11 @@ void EventLoop::queueInLoop(const Func &cb)
 }
 void EventLoop::queueInLoop(Func &&cb)
 {
-    QueuedTask task{std::move(cb), {}};
 #ifdef BH_TRANTOR_IO_DIAGNOSTICS
-    task.enqueued = std::chrono::steady_clock::now();
+    QueuedTask task{std::move(cb), std::chrono::steady_clock::now()};
     diagnosticTaskDepth_.fetch_add(1, std::memory_order_relaxed);
+#else
+    QueuedTask task{std::move(cb)};
 #endif
     const bool inLoop = isInLoopThread();
     if (inLoop) localFuncs_.push_back(std::move(task));

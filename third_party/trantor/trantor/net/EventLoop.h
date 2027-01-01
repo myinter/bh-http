@@ -375,8 +375,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     void runOnQuit(Func &&cb);
     void runOnQuit(const Func &cb);
 
+    // Lazy, owner-thread initialization. A failed probe is cached per loop.
+    class IoUringContext *tryIoUring();
   private:
-    bool dispatchChannel(Channel *channel, int revents);
+    bool dispatchChannel(Channel *channel, int revents, bool checkRemoved = true);
     void abortNotInLoopThread();
     void wakeup();
     void wakeupRead();
@@ -384,6 +386,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     std::thread::id threadId_;
     std::atomic<bool> quit_;
     std::shared_ptr<Poller> poller_;
+#ifdef BH_TRANTOR_IO_URING
+    std::unique_ptr<class IoUringContext> uring_;
+#endif
+    bool uringProbed_{false};
 
     PooledChannelList activeChannels_{BlockMemPool::global()};
     Channel *currentActiveChannel_;
@@ -405,7 +411,9 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     struct QueuedTask
     {
         Func function;
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
         std::chrono::steady_clock::time_point enqueued;
+#endif
     };
     alignas(64) MpscRingQueue<QueuedTask> funcs_;
     alignas(64) std::array<QueuedTask, 64> remoteTasks_;
@@ -435,10 +443,10 @@ class TRANTOR_EXPORT EventLoop : NonCopyable
     bool callingFuncs_{false};
     // 记录是否已经向唤醒 fd 写入过一次通知。
     // 多个生产者在事件循环尚未读取该通知时共享同一次唤醒，避免每次 queueInLoop 都触发一次 write 系统调用。
-    // 跨线程热原子字段独立占缓存行，避免与 loop 线程独占状态发生伪共享。
+    // 跨线程热原子字段独立占缓存行，避免与 loop 线程独占状态及彼此发生伪共享。
     alignas(64) std::atomic<bool> wakeupPending_{false};
     // I/O 线程正在（或即将）阻塞在 poll；生产者据此决定是否需要写唤醒 fd。
-    std::atomic<bool> polling_{false};
+    alignas(64) std::atomic<bool> polling_{false};
     alignas(64) std::atomic<std::uint64_t> diagnosticWakeups_{0};
     std::atomic<std::uint64_t> diagnosticWakeWrites_{0};
 #ifdef __linux__

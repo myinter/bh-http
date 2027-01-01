@@ -143,6 +143,8 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
     }
     size_t initialReadBufferBytes() const noexcept { return initialReadBufferBytes_; }
     // 连接级 socket 选项：可按监听接口关闭 SO_KEEPALIVE / TCP_NODELAY。
+    // Opt in before start(). Unsupported loops and TLS listeners use the native poller.
+    void setIoUring(bool enabled) noexcept { useIoUring_ = enabled; }
     void setTcpNoDelay(bool on) noexcept { tcpNoDelay_ = on; }
     void setTcpKeepAlive(bool on) noexcept { tcpKeepAlive_ = on; }
 
@@ -211,11 +213,6 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
      * @param cb This callback will be called before the listen
      */
     void setBeforeListenSockOptCallback(SockOptCallback cb);
-    /**
-     * @brief Set a callback invoked after listen succeeds, on the acceptor loop.
-     * Configure before start. The socket remains owned by the server.
-     */
-    void setAfterListenSockOptCallback(SockOptCallback cb);
     /**
      * @brief Set the after accept setsockopt callback.
      *
@@ -362,6 +359,7 @@ class TRANTOR_EXPORT TcpServer : NonCopyable
 #endif
     bool started_{false};
     size_t initialReadBufferBytes_{MsgBuffer::kDefaultInitialReadBufferBytes};
+    bool useIoUring_{false};
     bool tcpNoDelay_{true};
     bool tcpKeepAlive_{true};
     TLSPolicyPtr policyPtr_{nullptr};

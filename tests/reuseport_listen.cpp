@@ -10,9 +10,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
-#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
-#include <linux/filter.h>
-#endif
 
 namespace
 {
@@ -66,7 +63,6 @@ void testListenCallbacks()
     trantor::EventLoop loop;
     std::vector<std::unique_ptr<trantor::TcpServer>> servers;
     int before = 0;
-    int after = 0;
     uint16_t port = 0;
     for (int i = 0; i < 3; ++i)
     {
@@ -81,30 +77,10 @@ void testListenCallbacks()
 #endif
             ++before;
         });
-        server->setAfterListenSockOptCallback([&, i](int fd) {
-#ifdef __linux__
-            require(isListening(fd) != 0, "after-listen callback ran too early");
-#else
-            if (i == 0) require(canConnect(fd), "after-listen callback ran too early");
-#endif
-            require(before == i + 1 && after == i, "callback order mismatch");
-            ++after;
-#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
-            if (i == 2)
-            {
-                // Attach only after all three sockets have joined the group.
-                sock_filter instruction = BPF_STMT(BPF_RET | BPF_K, 0);
-                sock_fprog program{1, &instruction};
-                require(setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF,
-                                   &program, sizeof(program)) == 0,
-                        "attaching reuseport cBPF to listening group failed");
-            }
-#endif
-        });
         server->start();
         servers.push_back(std::move(server));
     }
-    require(before == 3 && after == 3, "missing listen callback");
+    require(before == 3, "missing listen callback");
     for (auto &server : servers) server->stop();
 }
 }  // namespace

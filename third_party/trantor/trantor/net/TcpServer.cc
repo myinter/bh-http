@@ -149,11 +149,6 @@ void TcpServer::setBeforeListenSockOptCallback(SockOptCallback cb)
     acceptorPtr_->setBeforeListenSockOptCallback(std::move(cb));
 }
 
-void TcpServer::setAfterListenSockOptCallback(SockOptCallback cb)
-{
-    acceptorPtr_->setAfterListenSockOptCallback(std::move(cb));
-}
-
 void TcpServer::setAfterAcceptSockOptCallback(SockOptCallback cb)
 {
     acceptorPtr_->setAfterAcceptSockOptCallback(std::move(cb));
@@ -200,6 +195,9 @@ void TcpServer::newConnection(int sockfd, const InetAddress &peer)
         );
     }
 
+#ifdef BH_TRANTOR_IO_URING
+    newPtr->useIoUring_ = useIoUring_ && !policyPtr_;
+#endif
     newPtr->setCallbacks(connectionCallbacks_);
     connSet_.try_emplace(newPtr, uint8_t{1});
     if (idleTimeout_ > 0)
@@ -231,6 +229,9 @@ void TcpServer::start()
         }
         LOG_TRACE << "map size=" << timingWheelMap_.size();
         acceptorPtr_->setListenSocketOptions(tcpNoDelay_, tcpKeepAlive_);
+#ifdef BH_TRANTOR_IO_URING
+        if (useIoUring_ && !policyPtr_) acceptorPtr_->enableIoUring();
+#endif
         acceptorPtr_->listen();
         started_ = true;
     });

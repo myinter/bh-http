@@ -297,6 +297,13 @@ ssize_t MsgBuffer::readIntoPreparedBuffer(int fd, size_t maxBytes,
         *offered = 0;
         return 0;
     }
+    return readIntoPreparedBufferUnchecked(fd, maxBytes, offered, error);
+}
+
+ssize_t MsgBuffer::readIntoPreparedBufferUnchecked(int fd, size_t maxBytes,
+                                                   size_t *offered, int *error)
+{
+    assert(isPreparedForRead() && maxBytes > 0);
     const size_t count = std::min({writableBytes(), maxBytes,
                                    static_cast<size_t>(std::numeric_limits<int>::max())});
     *offered = count;

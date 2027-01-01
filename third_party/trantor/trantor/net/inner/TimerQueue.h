@@ -46,6 +46,7 @@ class TimerQueue : NonCopyable
     int64_t getTimeout() const;
     int64_t getTimeoutNs() const;
     void processTimers();
+    void processTimers(const TimePoint &now);
   protected:
     EventLoop *loop_;
     // Timer 对象由 TimerQueue 独占；使用对象池裸指针 create/recycle，避免每定时器

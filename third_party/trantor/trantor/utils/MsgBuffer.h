@@ -186,6 +186,7 @@ class TRANTOR_EXPORT MsgBuffer
         return capacity_ != 0 && head_ == tail_ && tail_ < capacity_;
     }
     ssize_t readIntoPreparedBuffer(int fd, size_t maxBytes, size_t *offered, int *error);
+    ssize_t readIntoPreparedBufferUnchecked(int fd, size_t maxBytes, size_t *offered, int *error);
     size_t writableBytes() const
     {
         return capacity_ - tail_;
@@ -285,7 +286,14 @@ class TRANTOR_EXPORT MsgBuffer
     void retrieveAll()
     {
         // Most buffers are already within the retention threshold.
-        if (capacity_ > initCap_ * 2 + kBufferOffset)
+        // Mirror shrinkOversized()'s 64 KiB hysteresis inline so warm buffers
+        // between 1 KiB and 64 KiB do not pay a cross-TU call on every reset.
+        const size_t baseThreshold = initCap_ * 2 + kBufferOffset;
+        const size_t shrinkThreshold =
+            initCap_ >= 512 - kBufferOffset
+                ? std::max<size_t>(baseThreshold, 64 * 1024)
+                : baseThreshold;
+        if (capacity_ > shrinkThreshold)
             shrinkOversized();
         tail_ = head_ = capacity_ == 0 ? 0 : kBufferOffset;
     }
@@ -407,6 +415,7 @@ class TRANTOR_EXPORT MsgBuffer
     // sharded global pool) instead of std::vector's malloc/free. Block handles are 16B
     // and reference-counted inside the pool segment, so MsgBuffer keeps move pointer
     // stability while eliminating per-buffer heap allocation.
+    friend class TcpConnectionImpl;
     void allocateStorage(size_t bytes);
     void shrinkOversized();
     size_t head_ = 0;

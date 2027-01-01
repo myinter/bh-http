@@ -120,25 +120,40 @@ class TRANTOR_EXPORT Channel : NonCopyable
         ensureGeneric().event = std::move(cb);
     }
 
-    // 轻量回调模式：连接热路径只保存 owner 与 4 个静态函数指针（40B），
-    // 无需为每个 Channel 构造/析构 5 个 PooledFunc，也避免 120B 回调存储。
+    // 轻量回调模式：TCP 连接热路径只保存 owner 与 1B 模式枚举，
+    // 无需内嵌 4 个函数指针（省 32B）；通用 raw 回调和 tie() 按需池化分配。
+    enum class RawMode : std::uint8_t
+    {
+        None = 0,
+        PlainTcp = 1,
+        TlsTcp = 2,
+        Custom = 3
+    };
+    void setTcpCallbacks(void *owner, bool tls) noexcept
+    {
+        rawOwner_ = owner;
+        rawMode_ = tls ? RawMode::TlsTcp : RawMode::PlainTcp;
+        tcpConnection_ = true;
+        if (extra_)
+        {
+            extra_->generic.reset();
+            extra_->raw.reset();
+            releaseExtraIfEmpty();
+        }
+    }
+    void setTcpTlsMode(bool tls) noexcept
+    {
+        assert(tcpConnection_);
+        rawMode_ = tls ? RawMode::TlsTcp : RawMode::PlainTcp;
+    }
     void setRawCallbacks(void *owner,
                          RawCallback read,
                          RawCallback write,
                          RawCallback close,
-                         RawCallback error)
-    {
-        rawOwner_ = owner;
-        rawRead_ = read;
-        rawWrite_ = write;
-        rawClose_ = close;
-        rawError_ = error;
-        reset_segmented_raw(genericCallbacks_);
-    }
-
+                         RawCallback error);
     // Change only the read handler; STARTTLS switches it before accepting
     // further socket events. Must be called on the owning loop.
-    void setRawReadCallback(RawCallback read) noexcept { rawRead_ = read; }
+    void setRawReadCallback(RawCallback read) noexcept;
     // Used only after the event loop has checked batch removal.
     const void *tcpRawOwner() const noexcept { return tcpConnection_ ? rawOwner_ : nullptr; }
 
@@ -233,7 +248,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void enableReading()
     {
-        const int next = events_ | kReadEvent;
+        const int next = events_ | (tcpConnection_ ? kTcpReadEvent : kReadEvent);
         if (next == events_)
             return;
         events_ = next;
@@ -246,7 +261,7 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void disableReading()
     {
-        const int next = events_ & ~kReadEvent;
+        const int next = events_ & ~(kReadEvent | kTcpReadEvent);
         if (next == events_)
             return;
         events_ = next;
@@ -325,8 +340,9 @@ class TRANTOR_EXPORT Channel : NonCopyable
      */
     void tie(const std::shared_ptr<void> &obj)
     {
-        tie_ = obj;
-        tied_ = true;
+        auto &extra = ensureExtra();
+        extra.tie = obj;
+        extra.tied = true;
     }
 
     static const int kNoneEvent;
@@ -334,6 +350,9 @@ class TRANTOR_EXPORT Channel : NonCopyable
     static const int kWriteEvent;
 
   private:
+    // TCP also subscribes to peer write shutdown on Linux. Generic channels
+    // retain their original read mask.
+    static const int kTcpReadEvent;
     friend class EventLoop;
     friend class EpollPoller;
     friend class KQueue;
@@ -373,36 +392,62 @@ class TRANTOR_EXPORT Channel : NonCopyable
         EventCallback close;
         EventCallback event;
     };
+    struct RawCallbacks
+    {
+        RawCallback read = nullptr;
+        RawCallback write = nullptr;
+        RawCallback close = nullptr;
+        RawCallback error = nullptr;
+    };
+    struct ExtraState
+    {
+        std::unique_ptr<GenericCallbacks, void (*)(GenericCallbacks *) noexcept> generic{
+            nullptr, [](GenericCallbacks *p) noexcept { destroy_segmented_raw(p); }};
+        std::unique_ptr<RawCallbacks, void (*)(RawCallbacks *) noexcept> raw{
+            nullptr, [](RawCallbacks *p) noexcept { destroy_segmented_raw(p); }};
+        std::weak_ptr<void> tie;
+        bool tied = false;
+        bool empty() const noexcept { return !generic && !raw && !tied; }
+    };
+    ExtraState &ensureExtra()
+    {
+        if (!extra_)
+            extra_ = make_segmented_raw<ExtraState>();
+        return *extra_;
+    }
+    void releaseExtraIfEmpty() noexcept
+    {
+        if (extra_ && extra_->empty())
+            reset_segmented_raw(extra_);
+    }
     GenericCallbacks &ensureGeneric()
     {
         rawOwner_ = nullptr;
+        rawMode_ = RawMode::None;
         tcpConnection_ = false;
-        if (!genericCallbacks_)
-            genericCallbacks_ = make_segmented_raw<GenericCallbacks>();
-        return *genericCallbacks_;
+        auto &extra = ensureExtra();
+        extra.raw.reset();
+        if (!extra.generic)
+            extra.generic.reset(make_segmented_raw<GenericCallbacks>());
+        return *extra.generic;
     }
 
     EventLoop *loop_;
     const int fd_;
     int events_;
     int revents_;
-#if (defined(__unix__) && !defined(__linux__)) || defined(__APPLE__)
-    // Used only by kqueue to merge filters from the current poll.
-    std::uint64_t kqueueBatch_ = 0;
-#endif
     int index_;
     int registeredEvents_{-1};
     friend class TcpConnectionImpl;
     bool tcpConnection_{false};
     bool addedToLoop_{false};
     bool fdClosed_{false};
+    RawMode rawMode_{RawMode::None};
+#if (defined(__unix__) && !defined(__linux__)) || defined(__APPLE__)
+    // Used only by kqueue to merge filters from the current poll.
+    std::uint64_t kqueueBatch_ = 0;
+#endif
     void *rawOwner_ = nullptr;
-    RawCallback rawRead_ = nullptr;
-    RawCallback rawWrite_ = nullptr;
-    RawCallback rawClose_ = nullptr;
-    RawCallback rawError_ = nullptr;
-    GenericCallbacks *genericCallbacks_ = nullptr;
-    std::weak_ptr<void> tie_;
-    bool tied_;
+    ExtraState *extra_ = nullptr;
 };
 }  // namespace trantor

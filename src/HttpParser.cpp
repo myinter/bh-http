@@ -155,8 +155,10 @@ void HttpParser::resetState() noexcept {
     headerBytes_ = 0;
     lineScan_ = 0;
     contentLength_ = 0;
-    chunkRemaining_ = 0;
-    bodyConsumed_ = 0;
+    if (streamState_) {
+        streamState_->chunkRemaining = 0;
+        streamState_->bodyConsumed = 0;
+    }
     hasContentLength_ = false;
     hasTransferEncoding_ = false;
     chunked_ = false;
@@ -192,7 +194,7 @@ const char* HttpParser::findLine(trantor::MsgBuffer& buffer) noexcept {
 void HttpParser::reset() {
     resetState();
     current_.reset();
-    reset_segmented_raw_local(bodyConsumer_);
+    reset_segmented_raw_local(streamState_);
 }
 
 ParseStatus HttpParser::finish(OwnedParsedRequest& out) {
@@ -365,13 +367,14 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
         }
 
         if (state_ == State::ExpectBody) {
-            if (bodyConsumer_) {
-                const auto n = std::min(buffer.readableBytes(), contentLength_ - bodyConsumed_);
+            if (auto *consumer = bodyConsumer()) {
+                auto &stream = *streamState_;
+                const auto n = std::min(buffer.readableBytes(), contentLength_ - stream.bodyConsumed);
                 if (!n) return ParseStatus::NeedMore;
-                if (!(*bodyConsumer_)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                if (!(*consumer)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
                 buffer.retrieve(n);
-                bodyConsumed_ += n;
-                if (bodyConsumed_ == contentLength_) return finish(out);
+                stream.bodyConsumed += n;
+                if (stream.bodyConsumed == contentLength_) return finish(out);
                 continue;
             }
             if (buffer.readableBytes() < contentLength_) {
@@ -441,27 +444,29 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
             if (chunkLen == 0) {
                 state_ = State::ExpectTrailer;
             } else {
-                if (chunkLen > maxBodyBytes_ - (bodyConsumer_ ? bodyConsumed_ : current_->body().size())) {
+                auto &stream = ensureStreamState();
+                if (chunkLen > maxBodyBytes_ - (stream.consumer ? stream.bodyConsumed : current_->body().size())) {
                     return ParseStatus::PayloadTooLarge;
                 }
-                chunkRemaining_ = chunkLen;
+                stream.chunkRemaining = chunkLen;
                 state_ = State::ExpectChunkData;
             }
             continue;
         }
 
         if (state_ == State::ExpectChunkData) {
-            const auto n = std::min(buffer.readableBytes(), chunkRemaining_);
+            auto &stream = ensureStreamState();
+            const auto n = std::min(buffer.readableBytes(), stream.chunkRemaining);
             if (n == 0) return ParseStatus::NeedMore;
-            if (bodyConsumer_) {
-                if (!(*bodyConsumer_)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
-                bodyConsumed_ += n;
+            if (stream.consumer) {
+                if (!(*stream.consumer)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                stream.bodyConsumed += n;
             } else {
                 current_->appendBody(std::string_view(buffer.peek(), n));
             }
             buffer.retrieve(n);
-            chunkRemaining_ -= n;
-            if (chunkRemaining_ == 0) state_ = State::ExpectChunkCrlf;
+            stream.chunkRemaining -= n;
+            if (stream.chunkRemaining == 0) state_ = State::ExpectChunkCrlf;
             continue;
         }
 

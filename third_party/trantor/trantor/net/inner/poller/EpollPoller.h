@@ -40,6 +40,16 @@ class Channel;
 class EpollPoller : public Poller
 {
   public:
+#ifdef BH_TRANTOR_IO_URING
+    int descriptor() const { return epollfd_; }
+    bool mayHaveMore() const { return mayHaveMore_; }
+    void clearReady()
+    {
+#ifdef BH_TRANTOR_DIRECT_EPOLL
+        readyCount_ = 0;
+#endif
+    }
+#endif
     explicit EpollPoller(EventLoop *loop);
     virtual ~EpollPoller();
     virtual void poll(int timeoutMs, PooledChannelList *activeChannels) override;
@@ -74,6 +84,9 @@ class EpollPoller : public Poller
     EventCallback eventCallback_{[](uint64_t event) {}};
 #else
     int epollfd_;
+#ifdef BH_TRANTOR_IO_URING
+    bool mayHaveMore_{};
+#endif
 #endif
     EventList events_;
 #if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)

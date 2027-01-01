@@ -42,15 +42,14 @@ class Acceptor : NonCopyable
         newConnectionCallback_ = cb;
     };
     void listen();
+#ifdef BH_TRANTOR_IO_URING
+    void enableIoUring();
+    class IoUringSlot *uring_{};
+#endif
 
     void setBeforeListenSockOptCallback(AcceptorSockOptCallback cb)
     {
         beforeListenSetSockOptCallback_ = std::move(cb);
-    }
-
-    void setAfterListenSockOptCallback(AcceptorSockOptCallback cb)
-    {
-        afterListenSetSockOptCallback_ = std::move(cb);
     }
 
     void setAfterAcceptSockOptCallback(AcceptorSockOptCallback cb)
@@ -75,7 +74,6 @@ class Acceptor : NonCopyable
     Channel acceptChannel_;
     void readCallback();
     AcceptorSockOptCallback beforeListenSetSockOptCallback_;
-    AcceptorSockOptCallback afterListenSetSockOptCallback_;
     AcceptorSockOptCallback afterAcceptSetSockOptCallback_;
     bool tcpNoDelay_ = false;
     bool tcpKeepAlive_ = false;

@@ -35,13 +35,18 @@ namespace trantor
 class TcpServer;
 class TcpConnectionImpl : public TcpConnection,
                           public NonCopyable,
-                          private TimingWheel::IdleNode,
                           public std::enable_shared_from_this<TcpConnectionImpl>
 {
     friend class TcpServer;
     friend class TcpClient;
+    friend class Channel;
 
   public:
+    static void onChannelReadPlain(TcpConnectionImpl *self) { self->readPlainCallback(); }
+    static void onChannelReadTls(TcpConnectionImpl *self) { self->readCallback(); }
+    static void onChannelWrite(TcpConnectionImpl *self) { self->writeCallback(); }
+    static void onChannelClose(TcpConnectionImpl *self) { self->handleClose(); }
+    static void onChannelError(TcpConnectionImpl *self) { self->handleError(); }
     TcpConnectionImpl(EventLoop *loop,
                       int socketfd,
                       const InetAddress &peerAddr,
@@ -95,10 +100,7 @@ class TcpConnectionImpl : public TcpConnection,
         std::function<std::size_t(char *, std::size_t)> callback) override;
 
     const InetAddress &localAddr() const override;
-    const InetAddress &peerAddr() const override
-    {
-        return peerAddr_;
-    }
+    const InetAddress &peerAddr() const override;
 
     bool outputPending() const override;
     bool setReadPaused(bool paused) override;
@@ -124,8 +126,7 @@ class TcpConnectionImpl : public TcpConnection,
     void setHighWaterMarkCallback(const HighWaterMarkCallback &cb,
                                   size_t markLen) override
     {
-        storeHighWaterMarkCallback(cb);
-        highWaterMarkLen_ = markLen;
+        storeHighWaterMarkCallback(cb, markLen);
     }
 
     void keepAlive() override;
@@ -152,43 +153,43 @@ class TcpConnectionImpl : public TcpConnection,
 
     bool isSSLConnection() const override
     {
-        return tlsProviderPtr_ != nullptr;
+        return tls_ && tls_->provider != nullptr;
     }
     void connectEstablished() override;
     void connectDestroyed() override;
 
     MsgBuffer *getRecvBuffer() override
     {
-        if (tlsProviderPtr_)
-            return &tlsProviderPtr_->getRecvBuffer();
+        if (tls_ && tls_->provider)
+            return &tls_->provider->getRecvBuffer();
         return &readBuffer_;
     }
 
     std::string applicationProtocol() const override
     {
-        if (tlsProviderPtr_)
-            return tlsProviderPtr_->applicationProtocol();
+        if (tls_ && tls_->provider)
+            return tls_->provider->applicationProtocol();
         return "";
     }
 
     CertificatePtr peerCertificate() const override
     {
-        if (tlsProviderPtr_)
-            return tlsProviderPtr_->peerCertificate();
+        if (tls_ && tls_->provider)
+            return tls_->provider->peerCertificate();
         return nullptr;
     }
 
     CertificatePtr localCertificate() const override
     {
-        if (tlsProviderPtr_)
-            return tlsProviderPtr_->localCertificate();
+        if (tls_ && tls_->provider)
+            return tls_->provider->localCertificate();
         return nullptr;
     }
 
     std::string sniName() const override
     {
-        if (tlsProviderPtr_)
-            return tlsProviderPtr_->sniName();
+        if (tls_ && tls_->provider)
+            return tls_->provider->sniName();
         return "";
     }
 
@@ -203,20 +204,60 @@ class TcpConnectionImpl : public TcpConnection,
 
     void forwardToTLSBuffer(MsgBuffer *buffer) override
     {
-        if (tlsProviderPtr_)
-            tlsProviderPtr_->recvData(buffer);
+        if (tls_ && tls_->provider)
+            tls_->provider->recvData(buffer);
     }
 
   private:
+#ifdef BH_TRANTOR_IO_URING
+    friend class Channel;
+    class IoUringSlot *uring_{};
+    void attachIoUring();
+    bool queueIoUring(std::string_view first, std::string_view second = {});
+    void receiveIoUring(int n, BlockMemPool::ByteBlock *block, bool resume = false);
+#endif
     /// Internal use only.
     void establish(size_t timeout, std::shared_ptr<TimingWheel> wheel);
 
-    std::weak_ptr<TimingWheel> timingWheelWeakPtr_;
+    struct IdleState final : TimingWheel::IdleNode
+    {
+        TcpConnectionImpl *owner = nullptr;
+        std::weak_ptr<TimingWheel> timingWheelWeakPtr;
+        size_t idleTimeoutBackup = 0;
+        std::chrono::steady_clock::time_point lastActiveTime{};
+        void onKickoffExpired() override
+        {
+            if (owner)
+                owner->onKickoffExpired();
+        }
+    };
+    IdleState &ensureIdleState()
+    {
+        if (!idleState_)
+        {
+            idleState_ = make_segmented_raw_local<IdleState>();
+            idleState_->owner = this;
+        }
+        return *idleState_;
+    }
+    void cancelIdle() noexcept
+    {
+        if (idleState_)
+            idleState_->cancelIdle();
+    }
+    void releaseIdleState() noexcept
+    {
+        if (idleState_)
+        {
+            idleState_->cancelIdle();
+            idleState_->owner = nullptr;
+            reset_segmented_raw_local(idleState_);
+        }
+    }
     std::atomic<size_t> idleTimeout_{0};
-    size_t idleTimeoutBackup_{0};
-    std::chrono::steady_clock::time_point lastActiveTime_;
+    IdleState *idleState_ = nullptr;
     void extendLife();
-    void onKickoffExpired() override;
+    void onKickoffExpired();
     // 连接写队列节点：单线程（I/O 线程）内部节点用对象池裸指针 RawBufferNode，
     // 跨线程创建/外部 API 传入的节点保留 BufferNodePtr 共享所有权。
     struct PendingNode
@@ -272,8 +313,26 @@ class TcpConnectionImpl : public TcpConnection,
     // Stable for the entire connection. No independent pool allocations.
     Channel ioChannel_;
     using WriteQueue = std::list<PendingNode, bh_pool_detail::SharedAllocator<PendingNode>>;
-    WriteQueue writeBufferList_;
-    // TLS 升级/握手期间的暂存状态：普通 HTTP 连接不分配，避免每连接常驻约 100B。
+    WriteQueue *writeQueue_ = nullptr;
+    WriteQueue &ensureWriteQueue()
+    {
+        if (!writeQueue_)
+            writeQueue_ = make_segmented_raw_local<WriteQueue>();
+        return *writeQueue_;
+    }
+    bool writeQueueEmpty() const noexcept
+    {
+        return !writeQueue_ || writeQueue_->empty();
+    }
+    size_t writeQueueSize() const noexcept
+    {
+        return writeQueue_ ? writeQueue_->size() : 0;
+    }
+    void releaseWriteQueue() noexcept
+    {
+        reset_segmented_raw_local(writeQueue_);
+    }
+    // TLS 升级/握手及运行期状态：普通 HTTP/WS 连接不分配，仅占 1 个空指针（8B）。
     struct TlsPendingState
     {
         std::function<void(const TcpConnectionPtr &)> upgradeCallback;
@@ -281,19 +340,60 @@ class TcpConnectionImpl : public TcpConnection,
         TLSPolicyPtr pendingTlsPolicy;
         std::function<void(const TcpConnectionPtr &)> pendingUpgradeCallback;
     };
+    struct TlsState
+    {
+        std::shared_ptr<TLSProvider> provider;
+        TlsPendingState *pending = nullptr;
+        bool pendingIsServer = false;
+        bool encryptionPending = false;
+        bool handshakePending = false;
+        bool peerClosed = false;
+    };
+    TlsState &ensureTlsState()
+    {
+        if (!tls_)
+            tls_ = make_segmented_raw_local<TlsState>();
+        return *tls_;
+    }
+    TLSProvider *tlsProvider() const noexcept
+    {
+        return tls_ ? tls_->provider.get() : nullptr;
+    }
+    bool isEncryptionPending() const noexcept
+    {
+        return tls_ && tls_->encryptionPending;
+    }
+    bool isTlsHandshakePending() const noexcept
+    {
+        return tls_ && tls_->handshakePending;
+    }
+    bool isPeerTlsClosed() const noexcept
+    {
+        return tls_ && tls_->peerClosed;
+    }
     TlsPendingState &ensureTlsPendingState()
     {
-        if (!tlsPending_)
-            tlsPending_ = make_segmented_raw_local<TlsPendingState>();
-        return *tlsPending_;
+        auto &tls = ensureTlsState();
+        if (!tls.pending)
+            tls.pending = make_segmented_raw_local<TlsPendingState>();
+        return *tls.pending;
     }
     void releaseTlsPendingState() noexcept
     {
-        reset_segmented_raw_local(tlsPending_);
+        if (tls_ && tls_->pending)
+            reset_segmented_raw_local(tls_->pending);
+    }
+    void releaseTlsState() noexcept
+    {
+        if (tls_)
+        {
+            releaseTlsPendingState();
+            reset_segmented_raw_local(tls_);
+        }
     }
     bool hasPendingTlsWrites() const noexcept
     {
-        return tlsPending_ && !tlsPending_->pendingTlsWriteBufferList.empty();
+        return tls_ && tls_->pending && !tls_->pending->pendingTlsWriteBufferList.empty();
     }
 
     void readCallback();
@@ -301,7 +401,7 @@ class TcpConnectionImpl : public TcpConnection,
     void readGeneric(bool haveFirstRead = false, ssize_t firstRead = 0,
                      size_t firstOffered = 0, int firstError = 0);
     void dispatchPlainRead(size_t bytes);
-    void writeCallback();
+    void writeCallback(bool sent = false);
 #ifndef _WIN32
     // 0 means no batch, 1 means progress, -1 means wait or close.
     int flushQueuedMemory(size_t &bytesLeft);
@@ -313,9 +413,9 @@ class TcpConnectionImpl : public TcpConnection,
     {
         InetAddress addr;
     };
-    // Allocated on first localAddr() call. Published once for concurrent readers.
+    // Allocated on first localAddr()/peerAddr() call. Published once for concurrent readers.
     mutable std::atomic<LocalAddrState *> localAddrState_{nullptr};
-    InetAddress peerAddr_;
+    mutable std::atomic<LocalAddrState *> peerAddrState_{nullptr};
     // Only the I/O loop transitions the connection. Workers may sample its
     // status concurrently before queueing a send. The loop rechecks on write.
     void handleClose();
@@ -329,6 +429,8 @@ class TcpConnectionImpl : public TcpConnection,
 #ifndef _WIN32
     SendResult sendInLoop(const void *buffer, size_t length);
     ssize_t writeRaw(const void *buffer, size_t length);
+    ssize_t writePlainPair(const char *first, size_t firstLen,
+                           const char *second, size_t secondLen);
     ssize_t writeInLoop(const void *buffer, size_t length);
 #else
     SendResult sendInLoop(const char *buffer, size_t length);
@@ -337,19 +439,16 @@ class TcpConnectionImpl : public TcpConnection,
     // -1: error, 0: EAGAIN, >0: bytes sent
     ssize_t writeInLoop(const char *buffer, size_t length);
 #endif
-    size_t highWaterMarkLen_{0};
-     std::atomic<std::size_t> pendingWriteBytes_{0};
+    std::atomic<std::size_t> pendingWriteBytes_{0};
 
-    // std::unique_ptr<std::vector<char>> fileBufferPtr_;
-    std::shared_ptr<TLSProvider> tlsProviderPtr_;
-    TlsPendingState *tlsPending_ = nullptr;
-    bool pendingTlsIsServer_{false};
-    bool encryptionPending_{false};
-    bool tlsHandshakePending_{false};
+    TlsState *tls_ = nullptr;
 
     bool closeOnEmpty_{false};
-    bool peerTlsClosed_{false};
     bool applicationReadPaused_{false};
+#ifdef BH_TRANTOR_IO_URING
+    bool useIoUring_{}, uringFin_{}, uringDeferred_{};
+#endif
+
 
     static void onSslError(TcpConnection *self, SSLError err);
     static void onHandshakeFinished(TcpConnection *self);

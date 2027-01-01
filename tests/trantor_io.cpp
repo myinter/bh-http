@@ -673,6 +673,56 @@ void testWriteBackpressure() {
     }
 }
 
+void testCrossThreadPooledSends() {
+    trantor::EventLoop loop;
+    int pair[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "cross-thread socketpair");
+    require(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0, "cross-thread nonblock");
+    timeval timeout{};
+    timeout.tv_sec = 3;
+    require(setsockopt(pair[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+            "cross-thread receive timeout");
+    auto conn = make_segmented_shared<trantor::TcpConnectionImpl>(
+        &loop, pair[0], trantor::InetAddress(), nullptr, nullptr, 1024, false, false);
+    conn->connectEstablished();
+
+    std::string payload(96, 'x');
+    payload[5] = '\0';
+    const std::string header = "H:";
+    const std::string expected = payload + payload + payload + payload + header + payload + payload;
+    bool streamOk = false;
+    std::thread producer([&] {
+        std::string data = payload;
+        conn->send(data.data(), data.size());
+        conn->send(static_cast<const void *>(data.data()), data.size());
+        conn->send(data);
+        std::string moved = data;
+        conn->send(std::move(moved));
+        conn->sendHeaderAndBody(header, {}, data);
+        auto stream = conn->sendAsyncStream(false);
+        streamOk = stream->send(data.data(), data.size());
+        stream->close();
+        std::fill(data.begin(), data.end(), 'z');
+    });
+    producer.join();
+    std::string received;
+    std::thread reader([&] {
+        char buf[1024];
+        while (received.size() < expected.size()) {
+            const auto n = read(pair[1], buf, sizeof(buf));
+            if (n <= 0) break;
+            received.append(buf, static_cast<size_t>(n));
+        }
+        loop.queueInLoop([&] { loop.quit(); });
+    });
+    loop.runAfter(5.0, [&] { loop.quit(); });
+    loop.loop();
+    reader.join();
+    conn->connectDestroyed();
+    close(pair[1]);
+    require(streamOk && received == expected, "cross-thread pooled send order or data lost");
+}
+
 void testMsgBufferPooledStorage() {
     trantor::MsgBuffer buffer(100);
     require(buffer.writableBytes() == 100, "MsgBuffer initial writableBytes changed");
@@ -1018,7 +1068,123 @@ static void testReadyBatch() {
     require(batch.limit(256) == 256, "disable");
 }
 
+static void testCompactLayoutAndLazySubobjects() {
+    // Print and guard the compacted object sizes so accidental bloat is caught.
+    static_assert(sizeof(trantor::Channel) <= 64, "Channel grew beyond compact layout");
+    static_assert(sizeof(trantor::TcpConnectionImpl) <= 368,
+                  "TcpConnectionImpl grew beyond compact layout");
+
+    trantor::EventLoopThread loopThread;
+    loopThread.run();
+    trantor::EventLoop *loop = loopThread.getLoop();
+
+    // 1. Plain connection without idle / write queue / TLS / addr access.
+    int pair1[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair1) == 0, "compact socketpair 1");
+    require(fcntl(pair1[0], F_SETFL, O_NONBLOCK) == 0, "compact nonblock 1");
+    trantor::TcpConnectionPtr conn1;
+    std::atomic<bool> recvDone{false};
+    std::atomic<bool> hwmHit{false};
+    loop->runInLoop([&] {
+        conn1 = make_segmented_shared<trantor::TcpConnectionImpl>(
+            loop, pair1[0], trantor::InetAddress(), nullptr, nullptr, 512, false, false);
+        require(conn1->isKeepAlive(), "default keepAlive");
+        require(!conn1->isSSLConnection(), "plain is not SSL");
+        require(!conn1->outputPending(), "no output pending initially");
+        conn1->setHighWaterMarkCallback(
+            [&](const trantor::TcpConnectionPtr &, size_t bytes) {
+                if (bytes >= 8) hwmHit.store(true, std::memory_order_release);
+            },
+            8);
+        conn1->setRecvMsgCallback([&](const trantor::TcpConnectionPtr &c, trantor::MsgBuffer *buf) {
+            if (buf->readableBytes() >= 5) {
+                std::string msg(buf->peek(), buf->readableBytes());
+                buf->retrieveAll();
+                c->send(msg);
+                recvDone.store(true, std::memory_order_release);
+            }
+        });
+        conn1->connectEstablished();
+    });
+    require(write(pair1[1], "hello", 5) == 5, "compact write 1");
+    for (int i = 0; i < 100 && !recvDone.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(recvDone.load(std::memory_order_acquire), "compact echo received");
+    char echo[16]{};
+    require(read(pair1[1], echo, 5) == 5 && std::string(echo, 5) == "hello", "compact echo body");
+
+    // 2. IdleState allocate -> renew -> keepAlive release -> re-enable -> destroy.
+    auto wheel = make_segmented_shared<trantor::TimingWheel>(loop, 10, 1.0f, 16);
+    std::atomic<bool> idleOk{false};
+    loop->runInLoop([&] {
+        conn1->enableKickingOff(5, wheel);
+        require(!conn1->isKeepAlive(), "idle enabled");
+        conn1->keepAlive();
+        require(conn1->isKeepAlive(), "keepAlive releases idleState");
+        conn1->enableKickingOff(5, wheel);
+        require(!conn1->isKeepAlive(), "idle re-enabled");
+        idleOk.store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 100 && !idleOk.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(idleOk.load(std::memory_order_acquire), "idle lifecycle ok");
+
+    // 3. Concurrent lazy peerAddr() / localAddr() reads while connected.
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            for (int i = 0; i < 64; ++i) {
+                (void)conn1->peerAddr();
+                (void)conn1->localAddr();
+            }
+        });
+    }
+    for (auto &th : readers) th.join();
+
+    // Destroy on I/O thread, then drop final shared_ptr on caller thread.
+    std::atomic<bool> destroyed{false};
+    loop->runInLoop([&] {
+        conn1->forceClose();
+        conn1->connectDestroyed();
+        destroyed.store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 100 && !destroyed.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(destroyed.load(std::memory_order_acquire), "compact destroy ok");
+    conn1.reset();
+    close(pair1[1]);
+
+    // 4. First access to peerAddr()/localAddr() after connectDestroyed must not crash.
+    int pair2[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair2) == 0, "compact socketpair 2");
+    trantor::TcpConnectionPtr conn2;
+    std::atomic<bool> postAddrOk{false};
+    loop->runInLoop([&] {
+        conn2 = make_segmented_shared<trantor::TcpConnectionImpl>(
+            loop, pair2[0], trantor::InetAddress(), nullptr, nullptr, 512, false, false);
+        conn2->connectDestroyed();
+        require(conn2->peerAddr().toPort() == 0, "closed peerAddr empty");
+        require(conn2->localAddr().toPort() == 0, "closed localAddr empty");
+        postAddrOk.store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 100 && !postAddrOk.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(postAddrOk.load(std::memory_order_acquire), "post-close addr ok");
+    conn2.reset();
+    close(pair2[1]);
+    // Destroy TimingWheel on its owning loop.
+    std::atomic<bool> wheelGone{false};
+    loop->runInLoop([&] {
+        wheel.reset();
+        wheelGone.store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 100 && !wheelGone.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(wheelGone.load(std::memory_order_acquire), "wheel released");
+}
+
 int main() {
+    testCompactLayoutAndLazySubobjects();
     testReadyBatch();
     using bh_net::TlsCapabilities;
     require(!TlsCapabilities::detectSocket(-1).known, "invalid socket");
@@ -1054,6 +1220,7 @@ int main() {
     testIdleAfterSlowCallback();
     testOwnedPartialAndHalfClose();
     testWriteBackpressure();
+    testCrossThreadPooledSends();
     testMsgBufferPooledStorage();
     testReadBufferRetention();
     testReadFdNonBlocking();

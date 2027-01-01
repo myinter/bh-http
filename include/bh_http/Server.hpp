@@ -56,6 +56,8 @@ namespace bh_http
         std::size_t coroutinesPerThread = 4;
     };
 
+    enum class IoBackend { Epoll, Auto, IoUring };
+
     struct ServerConfig
     {
         std::string host = "127.0.0.1";
@@ -90,9 +92,6 @@ namespace bh_http
         // Automatically falls back to a single Acceptor on platforms without SO_REUSEPORT.
         // 为每个 I/O 线程创建独立的 SO_REUSEPORT Acceptor（零跨线程建连分发，显著提升短连接吞吐）。
         bool perIoThreadAcceptor = true;
-        // Linux: attach a SO_ATTACH_REUSEPORT_CBPF filter routing incoming SYNs by SKF_AD_CPU
-        // to the same-CPU / same-CCX I/O listener, eliminating cross-CCX sk_buff bouncing.
-        bool reusePortCpuAffinity = true;
         std::string allowedOrigin;
         std::string tlsCertPath;
         std::string tlsKeyPath;
@@ -153,6 +152,7 @@ namespace bh_http
         // Experimental Linux epoll maxevents policy, independent of byte budgets.
         bool adaptiveReadyBatch = false;
 #endif
+        IoBackend ioBackend = IoBackend::Epoll;
     };
 
     // Cumulative diagnostics for Dispatch::Inline coroutine timers on I/O loops.
