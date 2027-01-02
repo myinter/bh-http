@@ -20,6 +20,7 @@ option(BH_NET_ENABLE_CLUSTER "Build optional bh-net-cluster distributed RPC/rout
 option(BH_HTTP_WS_DIAGNOSTICS "Instrument WebSocket and transport traffic for benchmarks" OFF)
 option(BH_HTTP_WS_ECHO_HEADROOM "Reuse short WebSocket receive headroom for synchronous echoes" OFF)
 option(BH_HTTP_REQUEST_POOL_STATS "Instrument request pool operations for benchmarks" OFF)
+option(BH_HTTP_RESPONSE_REUSE_STATS "Instrument response metadata creation and body growth" OFF)
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -142,6 +143,9 @@ if(BH_TRANTOR_ADAPTIVE_READY)
   target_compile_definitions(bh_http_transport PUBLIC BH_TRANTOR_ADAPTIVE_READY=1)
   target_compile_definitions(bh-http PUBLIC BH_TRANTOR_ADAPTIVE_READY=1)
 endif()
+if(BH_HTTP_RESPONSE_REUSE_STATS)
+  target_compile_definitions(bh-http PUBLIC BH_HTTP_RESPONSE_REUSE_STATS=1)
+endif()
 if(BH_HTTP_REQUEST_POOL_STATS)
   # Request's layout includes a diagnostic owner marker in this build.
   target_compile_definitions(bh-http PUBLIC BH_HTTP_REQUEST_POOL_STATS=1)
@@ -157,6 +161,10 @@ target_link_libraries(bh-http PUBLIC
   $<BUILD_INTERFACE:bh_http_transport>
   BHCppHPToolKit::BHCppHPToolKit Threads::Threads OpenSSL::SSL OpenSSL::Crypto
 )
+if(BH_TRANTOR_IO_DIAGNOSTICS)
+  # Installed consumers also compile EventLoop's diagnostic layout.
+  target_compile_definitions(bh-http PUBLIC BH_TRANTOR_IO_DIAGNOSTICS=1)
+endif()
 if(BH_TRANTOR_ENABLE_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(bh-http PUBLIC BH_TRANTOR_IO_URING=1)
   target_link_libraries(bh-http PUBLIC $<BUILD_INTERFACE:PkgConfig::LIBURING> $<INSTALL_INTERFACE:uring>)

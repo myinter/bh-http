@@ -84,7 +84,8 @@ if(BH_TRANTOR_ORDERED_SLOTS)
   set_property(SOURCE trantor/net/TcpServer.cc APPEND PROPERTY COMPILE_DEFINITIONS BH_TRANTOR_ORDERED_SLOTS=1)
 endif()
 if(BH_TRANTOR_IO_DIAGNOSTICS)
-  target_compile_definitions(${PROJECT_NAME} PRIVATE BH_TRANTOR_IO_DIAGNOSTICS=1)
+  # EventLoop contains diagnostic fields in its public layout.
+  target_compile_definitions(${PROJECT_NAME} PUBLIC BH_TRANTOR_IO_DIAGNOSTICS=1)
 endif()
 if(BUILD_SHARED_LIBS)
   list(

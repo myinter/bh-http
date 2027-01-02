@@ -2,6 +2,7 @@
 #include <trantor/net/inner/uring/IoUringContext.h>
 #endif
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
+#include <BHCppHPToolKit/Memory/PoolLocalCache.hpp>
 #include <trantor/net/inner/TlsDiagnostics.h>
 #include <trantor/net/inner/IoDiagnostics.h>
 // Copyright 2010, Shuo Chen.  All rights reserved.
@@ -615,6 +616,7 @@ void EventLoop::queueConnectionDestruction(const TcpConnectionPtr &connection)
 
 void EventLoop::drainLocalDestructions()
 {
+    bh_pool::RemoteFreeBatch returns;
     std::array<TcpConnectionPtr, 64> batch;
     size_t count = 0;
     while (count < batch.size() && localDestructionIndex_ < localDestructions_.size())
@@ -632,6 +634,7 @@ void EventLoop::drainLocalDestructions()
 
 void EventLoop::drainConnectionDestructions()
 {
+    bh_pool::RemoteFreeBatch returns;
     std::array<TcpConnectionPtr, 64> batch;
     size_t count = 0;
     {

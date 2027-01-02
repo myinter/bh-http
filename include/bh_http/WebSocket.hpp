@@ -25,6 +25,11 @@ struct WebSocketHandlers {
 #ifdef BH_HTTP_ENABLE_JSON
     bh_net::JsonHandler onJson;
 #endif
+    // Internal worker handoff for an upgraded HTTP request.
+    std::function<void(const bh_net::ChannelPtr&, RequestPool::Handle)> onOpenOwned;
+    // Internal worker handoff for assembled messages. The buffer uses the
+    // global block pool and may be destroyed on the receiving thread.
+    std::function<void(const bh_net::ChannelPtr&, PooledBuffer&&, bool)> onOwnedMessage;
 };
 
 // RFC 6455 WebSocket server connection implementing bh_net::IMessageChannel.
@@ -74,6 +79,7 @@ public:
 
 private:
     friend class Server;
+    std::shared_ptr<WebSocketConnection> self() { return shared_from_this(); }
     static void withWriteBatch(trantor::TcpConnection *socket, const std::function<void()> &read);
     // 裸函数版本：供 TLS 读作用域等热路径复用，不构造 std::function。
     static void withWriteBatchRaw(trantor::TcpConnection *socket,
@@ -87,11 +93,19 @@ private:
 
     PooledBuffer& ensureFragmentBuffer() {
         if (!fragmentBuffer_)
-            fragmentBuffer_ = make_segmented_raw_local<PooledBuffer>(BlockMemPool::global());
+            fragmentBuffer_ = make_segmented_raw<PooledBuffer>(BlockMemPool::global());
         return *fragmentBuffer_;
     }
     void releaseFragmentBuffer() noexcept {
-        reset_segmented_raw_local(fragmentBuffer_);
+        reset_segmented_raw(fragmentBuffer_);
+    }
+
+    void recycleFragmentBuffer() noexcept {
+        if (!fragmentBuffer_) return;
+        if (closed_ || fragmentBuffer_->capacity() > 16 * 1024)
+            releaseFragmentBuffer();
+        else
+            fragmentBuffer_->clear();
     }
 
     std::uint64_t id_;
@@ -105,6 +119,7 @@ private:
     bool fragmented_ = false;
     bool fragmentedBinary_ = false;
     bool closed_ = false;
+    bool fragmentDelivering_ = false;
     PooledBuffer *fragmentBuffer_ = nullptr;
 };
 

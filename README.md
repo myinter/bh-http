@@ -54,6 +54,21 @@ Read path parameters with `req.params().get("name")`, query values with `req.que
 
 Register routes and listeners before `server.run()`. Set configuration fields before constructing `Server`.
 
+### 写入式 Inline 路由
+
+同步路由可以直接填充响应。无中间件且连接可直接写入时，框架复用 I/O 线程上的响应槽；Worker、中间件和排队路径仍通过普通响应适配器执行。
+
+```cpp
+server.get("/health", [](const bh_http::Request&, bh_http::Response& res) {
+    res.setContentType(bh_http::Response::ContentTypeKind::TextUtf8);
+    res.setBody("ok");
+}, bh_http::Dispatch::Inline);
+```
+
+写入式重载默认使用 `Dispatch::Inline`，原来返回 `Response` 的重载保持原有默认值。回调返回后不得保存请求、响应或其视图的引用。响应槽在每次调用结束后清理；正文保留上限为 8 KiB，响应头数组保留上限为 8 项。请求半包或需要跨线程时会转入独立句柄。
+
+Build with `BH_HTTP_REQUEST_POOL_STATS=ON` and `BH_HTTP_RESPONSE_REUSE_STATS=ON` to count request promotions, response metadata creation and body growth. Instrumentation affects timing; use a build with both options off for throughput comparisons.
+
 ### 路由组、中间件与本地测试
 
 **Route groups, middleware and local tests**

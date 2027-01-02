@@ -1,5 +1,6 @@
 #include "IoUringContext.h"
 #include "../TcpConnectionImpl.h"
+#include <trantor/net/inner/IoDiagnostics.h>
 #include <liburing.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -109,6 +110,9 @@ struct IoUringState
     std::vector<PoolSlab<IoUringSlot, slabSize>> slabs;
     std::vector<PoolSlab<IoUringSendState, sendSlabSize>> sendSlabs;
     IoUringSendState *freeSend{};
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+    size_t sendsInUse{};
+#endif
     IoUringSlot *free{}, *deferred{};
     int epollFd{};
     bool initialized{}, watching{}, stopping{}, receiveFailed{}, multiPoll{true}, skipSuccess{};
@@ -127,6 +131,7 @@ struct IoUringState
         if (!freeSend)
         {
             sendSlabs.emplace_back();
+            TRANTOR_IO_MAX(uringSendSlabPeak, sendSlabs.size());
             auto *slots = sendSlabs.back().slots;
             for (unsigned i = 0; i < sendSlabSize; ++i)
             {
@@ -137,11 +142,19 @@ struct IoUringState
         auto *result = freeSend;
         freeSend = result->next;
         result->next = nullptr;
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+        ++sendsInUse;
+        TRANTOR_IO_MAX(uringSendPeak, sendsInUse);
+#endif
         return result;
     }
 
     void releaseSend(IoUringSendState *send)
     {
+#ifdef BH_TRANTOR_IO_DIAGNOSTICS
+        assert(sendsInUse);
+        --sendsInUse;
+#endif
         send->reset();
         send->next = freeSend;
         freeSend = send;
@@ -212,7 +225,11 @@ struct IoUringState
     {
         auto &block = (*input)[id];
         // A borrowed receive may transfer the block to the application.
-        if (!block) block = BlockMemPool::global().allocate(bytes);
+        if (!block)
+        {
+            TRANTOR_IO_ADD(uringBorrowedNotReturned, 1);
+            block = BlockMemPool::global().allocate(bytes);
+        }
         io_uring_buf_ring_add(buffers, block.bytes() + prefix, bytes - prefix,
                              id, count - 1, recycled++);
     }
@@ -504,6 +521,9 @@ void IoUringSlot::send(BlockMemPool::ByteBlock &&block, size_t offset, size_t le
 
 void IoUringSlot::drive()
 {
+    // Calls from application callbacks may need a second pass after dispatch
+    // clears dispatching_, even if this pass cannot submit a new operation.
+    if (dispatching_) dispatchDirty_ = true;
     auto &s = *state_;
     if (!reading_ && receiving_ && !cancelling_)
     {
@@ -712,20 +732,33 @@ void IoUringContext::complete(uint64_t tag, int result, unsigned flags)
     struct DispatchGuard
     {
         IoUringSlot *slot;
+        bool needed = true;
         int exceptions = std::uncaught_exceptions();
         ~DispatchGuard() noexcept(false)
         {
+            const bool drive = needed || slot->dispatchDirty_;
             slot->dispatching_ = false;
-            if (std::uncaught_exceptions() == exceptions) slot->drive();
+            slot->dispatchDirty_ = false;
+            if (std::uncaught_exceptions() != exceptions) return;
+            if (drive)
+            {
+                TRANTOR_IO_ADD(uringGuardDrives, 1);
+                slot->drive();
+            }
+            else TRANTOR_IO_ADD(uringGuardSkipped, 1);
         }
     } guard{slot};
     slot->dispatching_ = true;
+    slot->dispatchDirty_ = false;
     switch (tag & 7)
     {
         case Receive:
         {
             bool more = flags & IORING_CQE_F_MORE;
             slot->receiving_ = more;
+            // A live multishot needs no rearm. Callback calls to update,
+            // send or detach mark the guard dirty through drive().
+            guard.needed = !more || !slot->reading_ || !slot->target_;
             if (!more) slot->cancelling_ = false;
             if (slot->listener_)
             {
@@ -746,6 +779,7 @@ void IoUringContext::complete(uint64_t tag, int result, unsigned flags)
             {
                 const unsigned id = flags >> IORING_CQE_BUFFER_SHIFT;
                 const bool selected = flags & IORING_CQE_F_BUFFER;
+                if (selected) TRANTOR_IO_ADD(uringReceiveBuffers, 1);
                 try
                 {
                     if (result == -ENOBUFS && !more && slot->target_)

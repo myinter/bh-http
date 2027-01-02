@@ -18,6 +18,7 @@ struct RouteEntry {
     Handler handler;
     AsyncHandler asyncHandler;
     std::vector<Middleware> middlewares;
+    std::shared_ptr<InlineHandler> inlineHandler;
 };
 
 struct PathSegments {
@@ -187,6 +188,24 @@ RouteGroup Router::group(std::string prefix, std::vector<Middleware> middlewares
 
 void Router::addRoute(Method method, std::string_view pattern, Handler handler,
                       Dispatch dispatch, std::vector<Middleware> groupMiddlewares) {
+    addRouteImpl(method, pattern, std::move(handler), dispatch, std::move(groupMiddlewares), {});
+}
+
+void Router::addRoute(Method method, std::string_view pattern, InlineHandler handler,
+                      Dispatch dispatch, std::vector<Middleware> groupMiddlewares) {
+    auto shared = make_segmented_shared<InlineHandler>(std::move(handler));
+    Handler fallback = [shared](const Request& request) {
+        Response response;
+        (*shared)(request, response);
+        return response;
+    };
+    addRouteImpl(method, pattern, std::move(fallback), dispatch, std::move(groupMiddlewares), std::move(shared));
+}
+
+void Router::addRouteImpl(Method method, std::string_view pattern, Handler handler,
+                          Dispatch dispatch, std::vector<Middleware> groupMiddlewares,
+                          std::shared_ptr<InlineHandler> inlineHandler) {
+    if (dispatch == Dispatch::Inline) hasInlineRoutes_ = true;
     PathSegments segments;
     splitPath(pattern, segments);
     Node* node = root_.get();
@@ -223,13 +242,14 @@ void Router::addRoute(Method method, std::string_view pattern, Handler handler,
         if (existing.method == method) {
             existing.dispatch = dispatch;
             existing.handler = std::move(handler);
+            existing.inlineHandler = std::move(inlineHandler);
             existing.asyncHandler = nullptr;
             existing.middlewares = std::move(groupMiddlewares);
             return;
         }
     }
     node->handlers.push_back(RouteEntry{
-        method, dispatch, std::move(handler), nullptr, std::move(groupMiddlewares)});
+        method, dispatch, std::move(handler), nullptr, std::move(groupMiddlewares), std::move(inlineHandler)});
 }
 
 void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
@@ -270,6 +290,7 @@ void Router::addAsyncRoute(Method method, std::string_view pattern, AsyncHandler
         if (existing.method == method) {
             existing.dispatch = dispatch;
             existing.handler = nullptr;
+            existing.inlineHandler.reset();
             existing.asyncHandler = std::move(handler);
             existing.middlewares = std::move(groupMiddlewares);
             return;
@@ -292,6 +313,7 @@ RouteRef Router::matchRef(Method method, std::string_view path, PathParams& para
             result.found = true;
             result.dispatch = entry.dispatch;
             result.handler = entry.handler ? &entry.handler : nullptr;
+            result.inlineHandler = entry.inlineHandler.get();
             result.asyncHandler = entry.asyncHandler ? &entry.asyncHandler : nullptr;
             result.globalMiddlewares = &globalMiddlewares_;
             result.routeMiddlewares = &entry.middlewares;

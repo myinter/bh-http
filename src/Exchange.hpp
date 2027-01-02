@@ -28,63 +28,93 @@ struct Exchange {
     PooledString authority{BlockMemPool::global()};
     PooledString scheme{BlockMemPool::global()};
     PooledString origin{BlockMemPool::global()};
-    // Header callbacks and normalization run on the connection loop. Release
-    // this staging storage before the request can be handed to a worker.
-    using Headers = PooledVector<std::pair<PooledString, PooledString>>;
-    Headers headers{BlockMemPool::threadLocal()};
+    PooledString cookies{BlockMemPool::global()};
+    bool ordinaryHeaders = false, initialized = false, invalid = false;
+    unsigned pseudoHeaders = 0;
+    bool hasContentLength = false;
+    size_t parsedContentLength = 0;
     size_t headerBytes = 0, reserved = 0, received = 0;
     bool dispatched = false, oversized = false, overloaded = false;
     Request request;
     Response response;
 
-    void addHeader(std::string_view key, std::string_view val) {
-        if (key == ":method") method = val;
-        else if (key == ":path") target = val;
-        else if (key == ":authority") authority = val;
-        else if (key == ":scheme") scheme = val;
-        else headers.emplace_back(PooledString(key, BlockMemPool::threadLocal()),
-                                  PooledString(val, BlockMemPool::threadLocal()));
+    size_t retainedStorageBytes() const noexcept {
+        size_t n = request.retainedStorageBytes() + response.retainedStorageBytes();
+        for (const auto* s : {&method, &target, &authority, &scheme, &origin, &cookies})
+            if (!s->isInline()) n += s->capacity() + 1;
+        return n;
     }
 
-    void discardHeaders() noexcept {
-        headers = Headers(BlockMemPool::global());
+    void resetForReuse() {
+        auto clear = [](PooledString& value) {
+            if (value.capacity() > 4096) value = PooledString(BlockMemPool::global());
+            else value.clear();
+        };
+        clear(method); clear(target); clear(authority); clear(scheme); clear(origin); clear(cookies);
+        ordinaryHeaders = initialized = invalid = false;
+        pseudoHeaders = 0;
+        hasContentLength = false;
+        parsedContentLength = 0;
+        headerBytes = reserved = received = 0;
+        dispatched = oversized = overloaded = false;
+        request.resetForReuse(Method::Get, {});
+        response.resetForReuse();
     }
 
-    bool normalize(size_t maxBody, std::string_view ip, bool forceHeaderMap) {
-        struct ReleaseHeaders {
-            Exchange& exchange;
-            ~ReleaseHeaders() { exchange.discardHeaders(); }
-        } release{*this};
-        if (scheme.view() != "https" || target.empty() || target.view().front() != '/') return false;
-        request = makeRequest(method.view(), target.view());
+    bool initRequest(bool forceHeaderMap) {
+        if (initialized) return true;
+        if (method.empty() || scheme.view() != "https" || target.empty() || target.view().front() != '/') return false;
+        initializeRequest(request, method.view(), target.view());
         if (forceHeaderMap) request.forceHeaderMapMode();
-        auto cookieLease = ThreadScratch<HttpParserScratch>::acquire();
-        auto& cookies = cookieLease->cookieJoin;
-        cookies.clear();
-        for (const auto& [key, val] : headers) {
-            const auto kv = key.view();
-            const auto vv = val.view();
-            if (kv == "host") {
-                if (!authority.empty() && authority.view() != vv) return false;
-                authority = vv;
-            } else if (kv == "cookie") {
-                if (!cookies.empty()) cookies.append("; ");
-                cookies.append(vv);
-            } else {
-                if (kv == "origin") {
-                    if (!origin.empty()) return false;
-                    origin = vv;
-                }
-                if (kv == "content-length") {
-                    size_t size = 0;
-                    auto result = std::from_chars(vv.data(), vv.data() + vv.size(), size);
-                    if (result.ec != std::errc{} || result.ptr != vv.data() + vv.size()) return false;
-                    if (size > maxBody) oversized = true;
-                }
-                request.setHeader(kv, vv);
-            }
+        initialized = true;
+        return true;
+    }
+
+    void addHeader(std::string_view key, std::string_view val, size_t maxBody, bool forceHeaderMap = false) {
+        if (invalid) return;
+        if (key.starts_with(':')) {
+            if (ordinaryHeaders) { invalid = true; return; }
+            unsigned bit = key == ":method" ? 1 : key == ":path" ? 2 :
+                           key == ":authority" ? 4 : key == ":scheme" ? 8 : 0;
+            if (!bit || (pseudoHeaders & bit) || val.empty()) { invalid = true; return; }
+            pseudoHeaders |= bit;
+            if (bit == 1) method = val;
+            else if (bit == 2) target = val;
+            else if (bit == 4) authority = val;
+            else scheme = val;
+            return;
         }
-        if (authority.empty()) return false;
+        ordinaryHeaders = true;
+        if (!initRequest(forceHeaderMap)) { invalid = true; return; }
+        if (key == "host") {
+            if (!authority.empty() && authority.view() != val) { invalid = true; return; }
+            authority = val;
+        } else if (key == "cookie") {
+            if (!cookies.empty()) cookies.append("; ");
+            cookies.append(val);
+        } else {
+            if (key == "origin") {
+                if (!origin.empty()) { invalid = true; return; }
+                origin = val;
+            }
+            if (key == "content-length") {
+                size_t size = 0;
+                auto result = std::from_chars(val.data(), val.data() + val.size(), size);
+                if (result.ec != std::errc{} || result.ptr != val.data() + val.size() ||
+                    (hasContentLength && parsedContentLength != size)) {
+                    invalid = true;
+                    return;
+                }
+                hasContentLength = true;
+                parsedContentLength = size;
+                if (size > maxBody) oversized = true;
+            }
+            request.setHeader(key, val);
+        }
+    }
+
+    bool normalize(size_t, std::string_view ip, bool forceHeaderMap) {
+        if (invalid || !initRequest(forceHeaderMap) || authority.empty()) return false;
         request.setHeader("host", authority.view());
         if (!cookies.empty()) request.setHeader("cookie", cookies.view());
         request.setRemoteIp(ip);

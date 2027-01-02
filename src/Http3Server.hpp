@@ -6,11 +6,11 @@ namespace bh_net { class BlockingPool; }
 
 namespace bh_http {
 struct ServerConfig;
-namespace detail { struct QuicResources; }
+namespace detail { struct QuicResources; class ReusableStream; }
 
 // Owned and driven by one event loop, including TLS, QUIC timers and QPACK.
 struct Http3Server {
-    using Dispatch = std::function<void(Request&&, HttpStreamPtr)>;
+    using Dispatch = std::function<void(Request&, Response&, detail::ReusableStream&)>;
     static std::shared_ptr<Http3Server> start(trantor::EventLoop*, const ServerConfig&, Dispatch,
                                               std::shared_ptr<detail::QuicResources>, bh_net::BlockingPool&);
     virtual ~Http3Server() = default;

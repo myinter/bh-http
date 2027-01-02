@@ -14,6 +14,8 @@
 namespace bh_http {
 
 Request makeRequest(std::string_view method, std::string_view target);
+// Initialize a caller-owned request using the same target and query parsing as HTTP/1.
+void initializeRequest(Request&, std::string_view method, std::string_view target);
 
 struct ParsedRequest {
     Request request;
@@ -27,6 +29,13 @@ struct OwnedParsedRequest {
     RequestPool::Handle request;
     bool keepAlive = true;
     bool isWebSocketUpgrade = false;
+};
+
+// A complete result either borrows the caller's slot or transfers a handle.
+struct ParsedMeta {
+    bool keepAlive = true;
+    bool isWebSocketUpgrade = false;
+    bool ownsHandle = false;
 };
 
 enum class ParseStatus : std::uint8_t {
@@ -63,6 +72,10 @@ public:
     // Parses at most one complete request into `out` without allocating a vector.
     ParseStatus parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out);
     ParseStatus parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedRequest& out);
+    // The caller resets reusable after each complete result or error.
+    // Partial requests are promoted before returning; no borrowed pointer survives.
+    ParseStatus parseOneReusable(trantor::MsgBuffer& buffer, Request& reusable,
+                                 ParsedMeta& meta, RequestPool::Handle& ownedOut);
 
     void reset();
     void setForceHeaderMap(bool force) noexcept { forceHeaderMap_ = force; }
@@ -102,6 +115,8 @@ private:
     void resetState() noexcept;
     const char* findLine(trantor::MsgBuffer& buffer) noexcept;
     ParseStatus finish(OwnedParsedRequest& out);
+    ParseStatus parseOneImpl(trantor::MsgBuffer& buffer, OwnedParsedRequest& out,
+                             Request* reusable);
 
     enum class State : std::uint8_t {
         ExpectRequestLine,

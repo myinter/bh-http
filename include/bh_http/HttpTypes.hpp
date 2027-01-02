@@ -122,6 +122,7 @@ public:
 
     std::size_t size() const noexcept { return storage_ ? storage_->count : 0; }
     bool empty() const noexcept { return !storage_ || storage_->count == 0; }
+    std::size_t retainedStorageBytes() const noexcept { return storage_ ? sizeof(Storage) : 0; }
 
     void rebind(std::string_view before, std::string_view after) noexcept {
         if (!storage_ || storage_->count == 0) return;
@@ -190,6 +191,7 @@ struct Cookie {
 
 class Request {
     friend class RequestPool;
+    friend class HttpParser;
 public:
     // Way B flat-arena thresholds: keep small/typical headers in a single contiguous
     // buffer for L1 cache locality; automatically promote to PooledHashMap if exceeded.
@@ -475,7 +477,10 @@ public:
             // allocation on every parsed request with query parameters.
             auto &q = *queryState_;
             q.usingMap = false;
-            if (!q.map.empty()) q.map.clear();
+            // clear() keeps the open-addressing bucket array. Bound the capacity
+            // even if entries were removed before the request was reset.
+            if (q.map.bucket_count() > 32) q.map = HeaderMap(BlockMemPool::global());
+            else if (!q.map.empty()) q.map.clear();
             if (q.arena.capacity() > kFlatQueryMaxBytes) {
                 q.arena = PooledString(BlockMemPool::global());
             } else {
@@ -501,10 +506,39 @@ public:
         }
         if (!target.empty()) target_ = target;
 
-        if (usingHeaderMap_) {
-            if (headersMap_) headersMap_->clear();
-            usingHeaderMap_ = false;
+        // Retain a small promoted header map across keep-alive reuse (bounded
+        // bucket count): forceHeaderMapMode() rebuilds it on every request, so
+        // freeing it here would re-allocate the map for every parsed request.
+        if (headersMap_) {
+            if (headersMap_->bucket_count() > 32) reset_segmented_raw(headersMap_);
+            else if (!headersMap_->empty()) headersMap_->clear();
         }
+        usingHeaderMap_ = false;
+    }
+
+    // Capacity retained after resetForReuse(), excluding allocator overhead.
+    std::size_t retainedStorageBytes() const noexcept {
+        auto stringBytes = [](const PooledString& s) -> std::size_t {
+            return s.isInline() ? 0 : s.capacity() + 1;
+        };
+        auto mapBytes = [](const HeaderMap& map) -> std::size_t {
+            // PooledHashMap stores each bucket as hash, state and inline value,
+            // padded to the value alignment. Count empty buckets as well.
+            constexpr auto alignment = alignof(HeaderMap::value_type);
+            constexpr auto prefix = sizeof(std::uint32_t) + sizeof(std::uint8_t);
+            constexpr auto valueOffset = (prefix + alignment - 1) / alignment * alignment;
+            return map.bucket_count() * (valueOffset + sizeof(HeaderMap::value_type));
+        };
+        std::size_t n = stringBytes(target_) + stringBytes(body_) + stringBytes(headerArena_) +
+                        params_.retainedStorageBytes();
+        if (remoteIp_) n += sizeof(PooledString) + stringBytes(*remoteIp_);
+        if (headersMap_) n += sizeof(HeaderMap) + mapBytes(*headersMap_);
+        if (queryState_) n += sizeof(QueryState) + stringBytes(queryState_->arena) + mapBytes(queryState_->map);
+        if (extraBody_) {
+            n += sizeof(ExtraBody);
+            if (extraBody_->binaryBody) n += sizeof(PooledBuffer) + extraBody_->binaryBody->capacity();
+        }
+        return n;
     }
 
     void setQueryParam(std::string_view name, std::string_view value) {
@@ -747,7 +781,7 @@ public:
 #ifdef BH_HTTP_REQUEST_POOL_STATS
     struct Statistics {
         std::uint64_t acquisitions, tlsHits, globalFetches, globalEmpty, created,
-            overflowDestroyed, crossThreadReturns, contendedFetches;
+            overflowDestroyed, crossThreadReturns, contendedFetches, reusableHits, promoted;
     };
     struct Retained {
         std::size_t localSlots, globalSlots, localBytes, globalBytes;
@@ -757,12 +791,14 @@ public:
         auto& s = stats();
         s.acquisitions = 0; s.tlsHits = 0; s.globalFetches = 0; s.globalEmpty = 0;
         s.created = 0; s.overflowDestroyed = 0; s.crossThreadReturns = 0; s.contendedFetches = 0;
+        s.reusableHits = 0; s.promoted = 0;
     }
     static Statistics statistics() noexcept {
         auto& s = stats();
         return {s.acquisitions.load(), s.tlsHits.load(), s.globalFetches.load(),
                 s.globalEmpty.load(), s.created.load(), s.overflowDestroyed.load(),
-                s.crossThreadReturns.load(), s.contendedFetches.load()};
+                s.crossThreadReturns.load(), s.contendedFetches.load(),
+                s.reusableHits.load(), s.promoted.load()};
     }
     // Local values describe the calling thread. Byte counts include the
     // Request and retained string/body capacity, excluding map/allocator overhead.
@@ -798,6 +834,23 @@ public:
         void operator()(Request* request) const noexcept { releaseHandle(request); }
     };
     using Handle = std::unique_ptr<Request, HandleDeleter>;
+
+    static void recordReusableHit() noexcept {
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        stats().reusableHits.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+    // Transfer a borrowed request into a stable slot before it escapes.
+    static Handle promote(Request& reusable) {
+        auto slot = acquireHandle(Method::Get, {});
+        // The acquired slot is already reset. Swapping leaves its empty,
+        // warm storage in the reusable request for the next parse.
+        std::swap(*slot, reusable);
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+        stats().promoted.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return slot;
+    }
 
     static Handle acquireHandle(Method method, std::string_view target) {
         Request* slot = takeSlot();
@@ -843,7 +896,8 @@ private:
 #ifdef BH_HTTP_REQUEST_POOL_STATS
     struct Counters {
         std::atomic<std::uint64_t> acquisitions{0}, tlsHits{0}, globalFetches{0}, globalEmpty{0},
-            created{0}, overflowDestroyed{0}, crossThreadReturns{0}, contendedFetches{0};
+            created{0}, overflowDestroyed{0}, crossThreadReturns{0}, contendedFetches{0},
+            reusableHits{0}, promoted{0};
     };
     static Counters& stats() noexcept { static Counters counters; return counters; }
     static std::uint64_t threadId() noexcept {
@@ -852,11 +906,7 @@ private:
         return id;
     }
     static std::size_t slotBytes(const Request& r) noexcept {
-        std::size_t bytes = sizeof(Request);
-        for (const auto* s : {&r.target_, &r.body_, &r.remoteIp_, &r.headerArena_, &r.queryArena_})
-            if (!s->isInline()) bytes += s->capacity() + 1;
-        if (r.binaryBody_) bytes += r.binaryBody_->capacity();
-        return bytes;
+        return sizeof(Request) + r.retainedStorageBytes();
     }
 #endif
     // A different thread_local destructor may release a handle after this
@@ -1016,6 +1066,17 @@ public:
         storage_.inlineBuf.buf[0] = '\0';
     }
 
+    // Keep a bounded heap buffer warm across synchronous responses.
+    void resetForReuse(std::size_t limit = 8192) noexcept {
+        if (storage_.inlineBuf.usingHeap && storage_.heap.capacity() <= limit)
+            storage_.heap.clear();
+        else
+            clear();
+    }
+    std::size_t capacity() const noexcept {
+        return storage_.inlineBuf.usingHeap ? storage_.heap.capacity() : kCapacity;
+    }
+
     std::string_view view() const noexcept {
         return storage_.inlineBuf.usingHeap
                    ? storage_.heap.view()
@@ -1159,6 +1220,47 @@ public:
         return *this;
     }
 
+    // Reset all externally visible state, retaining bounded storage for the
+    // next synchronous response on this I/O thread.
+    void resetForReuse(Status status = Status::Ok) noexcept {
+        status_ = status;
+        contentTypeKind_ = ContentTypeKind::OctetStream;
+        defaultCacheControl_ = true;
+        headerSpace_ = false;
+        body_.resetForReuse();
+        reset_segmented_raw(fileState_);
+        // Keep the small owner slot; clearOwners releases the referenced body.
+        clearOwners();
+        if (metaState_) {
+            trimString(metaState_->contentType);
+            trimString(metaState_->cacheControl);
+            trimString(metaState_->setCookie);
+            auto &headers = metaState_->extraHeaders;
+            headers.clear();
+            if (headers.capacity() > 8)
+                headers = PooledVector<std::pair<PooledString, PooledString>>(BlockMemPool::global());
+        }
+    }
+    std::size_t retainedStorageBytes() const noexcept {
+        std::size_t n = body_.capacity() > InlineString64::kCapacity ? body_.capacity() + 1 : 0;
+        auto stringBytes = [](const PooledString& s) -> std::size_t {
+            return s.isInline() ? 0 : s.capacity() + 1;
+        };
+        if (ownerState_) n += sizeof(BodyOwnerState);
+        if (fileState_) n += sizeof(FileState) + stringBytes(fileState_->path);
+        if (metaState_) {
+            n += sizeof(MetaState) + stringBytes(metaState_->contentType) +
+                 stringBytes(metaState_->cacheControl) + stringBytes(metaState_->setCookie) +
+                 metaState_->extraHeaders.capacity() * sizeof(std::pair<PooledString, PooledString>);
+        }
+        return n;
+    }
+#ifdef BH_HTTP_RESPONSE_REUSE_STATS
+    struct ReuseStatistics { std::uint64_t metaCreated, bodyGrowth; };
+    static void resetReuseStatistics() noexcept { metaCreated_ = 0; bodyGrowth_ = 0; }
+    static ReuseStatistics reuseStatistics() noexcept { return {metaCreated_.load(), bodyGrowth_.load()}; }
+#endif
+
     Status status() const noexcept { return status_; }
     void setStatus(Status s) noexcept { status_ = s; }
 
@@ -1297,6 +1399,9 @@ public:
 
     void setBody(std::string_view text) {
         clearOwners();
+#ifdef BH_HTTP_RESPONSE_REUSE_STATS
+        if (text.size() > body_.capacity()) bodyGrowth_.fetch_add(1, std::memory_order_relaxed);
+#endif
         body_.assign(text);
     }
     void setPooledBody(PooledString&& body) {
@@ -1468,14 +1573,33 @@ private:
         return *fileState_;
     }
     MetaState &ensureMetaState() {
-        if (!metaState_) metaState_ = make_segmented_raw<MetaState>();
+        if (!metaState_) {
+            metaState_ = make_segmented_raw<MetaState>();
+#ifdef BH_HTTP_RESPONSE_REUSE_STATS
+            metaCreated_.fetch_add(1, std::memory_order_relaxed);
+#endif
+        }
         return *metaState_;
     }
+    static void trimString(PooledString &value) noexcept {
+        if (value.capacity() > 8192) value = PooledString(BlockMemPool::global());
+        else value.clear();
+    }
     void clearOwners() noexcept {
-        reset_segmented_raw(fileState_);
-        reset_segmented_raw(ownerState_);
+        if (fileState_) {
+            trimString(fileState_->path);
+            fileState_->offset = fileState_->size = 0;
+        }
+        if (ownerState_) {
+            ownerState_->sharedBody.reset();
+            ownerState_->bodyOwner.reset();
+            ownerState_->bodyOwnerView = {};
+        }
         headerSpace_ = false;
     }
+#ifdef BH_HTTP_RESPONSE_REUSE_STATS
+    inline static std::atomic<std::uint64_t> metaCreated_{0}, bodyGrowth_{0};
+#endif
 
     Status status_;
     ContentTypeKind contentTypeKind_ = ContentTypeKind::OctetStream;

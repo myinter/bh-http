@@ -22,6 +22,9 @@ struct Counters
     std::array<std::uint64_t, 32> capacities{};
     std::uint64_t wakeups{}, wakeWrites{}, tasks{}, maxTaskBatch{};
     std::uint64_t maxTaskDepth{}, maxTaskWaitUs{};
+    std::uint64_t uringReceiveBuffers{}, uringBorrowed{}, uringBorrowedNotReturned{};
+    std::uint64_t uringSendPeak{}, uringSendSlabPeak{};
+    std::uint64_t uringGuardDrives{}, uringGuardSkipped{};
 };
 
 TRANTOR_EXPORT bool enabled() noexcept;

@@ -86,26 +86,112 @@ int main() {
     check(query.queryParam("q") == full);
     query.setQueryParam("next", "ok");
     check(query.queryParam("q") == full && query.queryParam("next") == "ok");
+    {
+        Request many;
+        const auto initial = many.retainedStorageBytes();
+        for (int i = 0; i < 1000; ++i) {
+            auto key = std::to_string(i);
+            many.setHeader(key, "value");
+            many.setQueryParam(key, "value");
+        }
+        const auto populated = many.retainedStorageBytes();
+        check(many.isUsingHeaderMap() && populated > initial + 32000);
+        many.resetForReuse();
+        check(!many.isUsingHeaderMap() && many.queryCount() == 0);
+        check(many.retainedStorageBytes() < 8192);
+        many.setHeader("new", "header");
+        many.setQueryParam("new", "query");
+        check(many.header("new") == "header" && many.queryParam("new") == "query");
+    }
+    {
+        // Isolate bucket accounting from the flat arenas and from the other map.
+        Request headers;
+        const auto cold = headers.retainedStorageBytes();
+        headers.forceHeaderMapMode();
+        for (int i = 0; i < 512; ++i) headers.setHeader(std::to_string(i), "v");
+        check(headers.retainedStorageBytes() > cold + 512 * 2 * sizeof(PooledString));
+        headers.resetForReuse();
+        check(headers.retainedStorageBytes() == cold);
+
+        Request queries;
+        queries.setQueryParam("q", "v");
+        queries.resetForReuse();
+        const auto flat = queries.retainedStorageBytes();
+        for (int i = 0; i < 9; ++i) queries.setQueryParam(std::to_string(i), "v");
+        queries.resetForReuse();
+        // A small promoted table may be kept, and its empty buckets must be charged.
+        check(queries.retainedStorageBytes() > flat + 8 * sizeof(PooledString));
+        for (int i = 0; i < 512; ++i) queries.setQueryParam(std::to_string(i), "v");
+        check(queries.retainedStorageBytes() > flat + 512 * 2 * sizeof(PooledString));
+        queries.resetForReuse();
+        check(queries.retainedStorageBytes() == flat);
+        queries.setQueryParam("new", "value");
+        check(queries.queryParam("new") == "value" && queries.queryCount() == 1);
+    }
+    {
+        using bh_http::detail::Exchange;
+        auto start = [](Exchange& e) {
+            e.addHeader(":method", "POST", 1024);
+            e.addHeader(":scheme", "https", 1024);
+            e.addHeader(":path", "/?q=1", 1024);
+            e.addHeader(":authority", "localhost", 1024);
+        };
+        for (auto key : {":method", ":scheme", ":path", ":authority"}) {
+            Exchange e;
+            start(e);
+            e.addHeader(key, "duplicate", 1024);
+            check(!e.normalize(1024, "", false));
+            e.resetForReuse();
+            e.addHeader(key, "", 1024);
+            check(e.invalid);
+        }
+        Exchange e;
+        start(e);
+        e.addHeader("content-length", "12", 1024, true);
+        check(e.request.isUsingHeaderMap() && e.request.queryParam("q") == "1");
+        e.addHeader("content-length", "012", 1024, true);
+        check(e.normalize(1024, "", true));
+        e.addHeader("content-length", "13", 1024, true);
+        check(!e.normalize(1024, "", true));
+        e.resetForReuse();
+        start(e);
+        e.addHeader("content-length", "invalid", 1024);
+        check(!e.normalize(1024, "", false));
+        e.resetForReuse();
+        start(e);
+        e.addHeader("content-length", "1025", 1024);
+        check(e.oversized && e.normalize(1024, "", false));
+    }
     for (bool force : {false, true}) {
         bh_http::detail::Exchange e;
         e.method = "GET";
         e.scheme = "https";
         e.authority = "localhost";
         e.target = "/";
-        e.addHeader("x-long", std::string(300, 'v'));
-        e.addHeader("cookie", "a=1");
-        e.addHeader("cookie", "b=2");
+        e.addHeader("x-long", std::string(300, 'v'), 1024, force);
+        check(e.request.header("x-long") == std::string(300, 'v'));
+        e.addHeader("cookie", "a=1", 1024, force);
+        e.addHeader("cookie", "b=2", 1024, force);
         check(e.normalize(1024, "127.0.0.1", force));
         check(e.request.isUsingHeaderMap() == force && e.request.header("host") == "localhost");
         check(e.request.header("x-long") == std::string(300, 'v'));
         check(e.request.header("cookie") == "a=1; b=2");
-        check(e.headers.empty() && e.headers.capacity() == 0);
+        e.resetForReuse();
+        check(e.request.header("x-long").empty() && e.request.header("cookie").empty());
+        check(!e.initialized && !e.invalid && !e.ordinaryHeaders);
     }
     {
         bh_http::detail::Exchange e;
-        e.addHeader("x-long", std::string(300, 'v'));
+        e.addHeader("x-long", std::string(300, 'v'), 1024);
         check(!e.normalize(1024, "", false));
-        check(e.headers.empty() && e.headers.capacity() == 0);
+        e.resetForReuse();
+        e.addHeader(":method", "GET", 1024);
+        e.addHeader(":scheme", "https", 1024);
+        e.addHeader(":path", "/", 1024);
+        e.addHeader(":authority", "localhost", 1024);
+        e.addHeader("accept", "text/plain", 1024);
+        e.addHeader(":path", "/other", 1024);
+        check(!e.normalize(1024, "", false));
     }
     {
         Cookie cookie;
@@ -120,6 +206,7 @@ int main() {
     }
     check(bh_http::detail::requestAuthority("example.org", 65535).view() == "example.org:65535");
     // Compact layout guards and lazy sub-object copy/move/reuse checks.
+    // Includes the weak owner used by embedded WebSocket connections.
     static_assert(sizeof(bh_http::WebSocketConnection) <= 104, "WebSocketConnection grew");
     static_assert(sizeof(bh_http::HttpParser) <= 56, "HttpParser grew");
     static_assert(sizeof(bh_http::PathParams) <= 8, "PathParams grew");

@@ -15,6 +15,7 @@
 namespace bh_http {
 
 using Handler = std::function<Response(const Request&)>;
+using InlineHandler = std::function<void(const Request&, Response&)>;
 using AsyncHandler = std::function<bh_net::Task(Request, HttpStreamPtr)>;
 using Next = std::function<Response(Request&)>;
 using Middleware = std::function<Response(Request&, Next)>;
@@ -37,6 +38,7 @@ struct RouteRef {
     const AsyncHandler* asyncHandler = nullptr;
     const std::vector<Middleware>* globalMiddlewares = nullptr;
     const std::vector<Middleware>* routeMiddlewares = nullptr;
+    const InlineHandler* inlineHandler = nullptr;
 };
 
 class RouteGroup;
@@ -55,6 +57,10 @@ public:
 
     void addRoute(Method method, std::string_view pattern, Handler handler,
                   Dispatch dispatch = Dispatch::Worker,
+                  std::vector<Middleware> groupMiddlewares = {});
+
+    void addRoute(Method method, std::string_view pattern, InlineHandler handler,
+                  Dispatch dispatch = Dispatch::Inline,
                   std::vector<Middleware> groupMiddlewares = {});
 
     void addAsyncRoute(Method method, std::string_view pattern, AsyncHandler handler,
@@ -76,6 +82,12 @@ public:
     void options(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Inline) {
         addRoute(Method::Options, pattern, std::move(handler), dispatch);
     }
+
+    void get(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { addRoute(Method::Get, p, std::move(h), d); }
+    void post(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { addRoute(Method::Post, p, std::move(h), d); }
+    void put(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { addRoute(Method::Put, p, std::move(h), d); }
+    void delete_(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { addRoute(Method::Delete, p, std::move(h), d); }
+    void options(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { addRoute(Method::Options, p, std::move(h), d); }
 
     void getAsync(std::string_view pattern, AsyncHandler handler,
                   Dispatch dispatch = Dispatch::Worker) {
@@ -102,11 +114,16 @@ public:
     // Local in-process dispatch (runs full routing + middleware chain without sockets; ideal for tests).
     Response dispatchLocal(Request& request) const;
     bool needsAsyncMiddlewareBridge() const;
+    // Conservative: remains true if an inline route is later replaced.
+    bool hasInlineRoutes() const noexcept { return hasInlineRoutes_; }
 
 private:
+    void addRouteImpl(Method, std::string_view, Handler, Dispatch, std::vector<Middleware>,
+                      std::shared_ptr<InlineHandler>);
     struct Node;
     SegmentedUniquePtr<Node> root_;
     std::vector<Middleware> globalMiddlewares_;
+    bool hasInlineRoutes_ = false;
 };
 
 class RouteGroup {
@@ -126,6 +143,11 @@ public:
     void delete_(std::string_view pattern, Handler handler, Dispatch dispatch = Dispatch::Worker) {
         router_.addRoute(Method::Delete, join(pattern), std::move(handler), dispatch, middlewares_);
     }
+
+    void get(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.addRoute(Method::Get, join(p), std::move(h), d, middlewares_); }
+    void post(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.addRoute(Method::Post, join(p), std::move(h), d, middlewares_); }
+    void put(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.addRoute(Method::Put, join(p), std::move(h), d, middlewares_); }
+    void delete_(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.addRoute(Method::Delete, join(p), std::move(h), d, middlewares_); }
 
 private:
     PooledString join(std::string_view suffix) const {

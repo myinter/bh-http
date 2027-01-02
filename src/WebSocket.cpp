@@ -330,8 +330,8 @@ namespace bh_http
 
     WebSocketConnection::~WebSocketConnection()
     {
-        if (fragmentBuffer_ && conn_ && conn_->getLoop()->isInLoopThread())
-            releaseFragmentBuffer();
+        // The fragment object and its blocks use the global pool.
+        releaseFragmentBuffer();
     }
 
     std::string WebSocketConnection::computeAcceptKey(std::string_view clientKey)
@@ -417,6 +417,9 @@ namespace bh_http
 
     bool WebSocketConnection::onOwnedData(trantor::MsgBuffer &buffer, const bh_net::ChannelPtr &owner) try
     {
+        // A synchronous callback can close or reenter the connection. Never
+        // allow another frame to overwrite a fragment view still in use.
+        if (fragmentDelivering_) return false;
         if (invalidText_) {
             buffer.retrieveAll();
             return false;
@@ -454,7 +457,7 @@ namespace bh_http
 #ifdef BH_HTTP_ENABLE_JSON
                 if (!binary && handlers_ && handlers_->onJson) {
                     bh_net::ChannelPtr fallback;
-                    if (!owner) fallback = shared_from_this();
+                    if (!owner) fallback = self();
                     if (WriteBatch::active && WriteBatch::active->socket != conn_.get())
                         WriteBatch::active->flush();
                     handlers_->onJson(owner ? owner : fallback, bh_net::json::parse({payload, len}));
@@ -471,7 +474,7 @@ namespace bh_http
                     if (owner)
                         handlers_->onMessage(owner, {payload, len}, binary);
                     else
-                        handlers_->onMessage(shared_from_this(), {payload, len}, binary);
+                        handlers_->onMessage(self(), {payload, len}, binary);
                 }
                 return true;
             }
@@ -500,7 +503,11 @@ namespace bh_http
         std::optional<WriteBatch> batch;
         if (WriteBatch::active && WriteBatch::active->socket != conn_.get())
             WriteBatch::active->flush();
-        bool firstFrame = true;
+        auto ensureBatchForMoreFrames = [&] {
+            if (!batch && buffer.readableBytes() > 0 &&
+                (!WriteBatch::active || WriteBatch::active->socket != conn_.get()))
+                batch.emplace(conn_.get());
+        };
         // retrieveAll() may release an oversized block. Mark the last frame
         // consumed immediately, but keep its decoded view alive through dispatch.
         struct DeferredReset {
@@ -511,8 +518,9 @@ namespace bh_http
             }
         } reset;
         auto deliver = [&](std::string_view payload, bool binary) {
+            ensureBatchForMoreFrames();
             if (!owner && !channel)
-                channel = shared_from_this();
+                channel = self();
             const auto &recipient = owner ? owner : channel;
 #ifdef BH_HTTP_ENABLE_JSON
             if (!binary && handlers_ && handlers_->onJson)
@@ -523,10 +531,6 @@ namespace bh_http
         };
         while (buffer.readableBytes() >= 2)
         {
-            if (!firstFrame && !batch &&
-                (!WriteBatch::active || WriteBatch::active->socket != conn_.get()))
-                batch.emplace(conn_.get());
-            firstFrame = false;
             const auto *data = reinterpret_cast<const unsigned char *>(buffer.peek());
             const std::size_t readable = buffer.readableBytes();
             ParsedFrameHeader frame;
@@ -629,7 +633,8 @@ namespace bh_http
                 fragmented_ = true;
                 fragmentedBinary_ = (opcode == 0x2);
                 BH_TRAFFIC_ADD(copiedBytes, decoded.size());
-                BH_TRAFFIC_ADD(poolRequests, 1);
+                if (!fragmentBuffer_ || decoded.size() > fragmentBuffer_->capacity())
+                    BH_TRAFFIC_ADD(poolRequests, 1);
                 ensureFragmentBuffer().assign(decoded);
                 continue;
             }
@@ -641,15 +646,32 @@ namespace bh_http
                 if (decoded.size() > maxMessageBytes_ - fragBuf.size())
                     return false;
                 BH_TRAFFIC_ADD(copiedBytes, decoded.size());
-                BH_TRAFFIC_ADD(poolRequests, 1);
+                if (decoded.size() > fragBuf.capacity() - fragBuf.size())
+                    BH_TRAFFIC_ADD(poolRequests, 1);
                 fragBuf.append(decoded);
                 if (fin)
                 {
                     fragmented_ = false;
-                    auto complete = std::move(fragBuf);
-                    releaseFragmentBuffer();
                     const bool binary = fragmentedBinary_;
-                    deliver(complete.view(), binary);
+                    fragmentDelivering_ = true;
+                    struct FragmentGuard {
+                        WebSocketConnection& self;
+                        ~FragmentGuard() {
+                            self.fragmentDelivering_ = false;
+                            self.recycleFragmentBuffer();
+                        }
+                    } guard{*this};
+                    if (handlers_ && handlers_->onOwnedMessage
+#ifdef BH_HTTP_ENABLE_JSON
+                        && (binary || !handlers_->onJson)
+#endif
+                    ) {
+                        ensureBatchForMoreFrames();
+                        auto recipient = owner ? owner : self();
+                        handlers_->onOwnedMessage(recipient, std::move(fragBuf), binary);
+                    } else {
+                        deliver(fragBuf.view(), binary);
+                    }
                 }
                 continue;
             }
@@ -660,13 +682,14 @@ namespace bh_http
 
     void WebSocketConnection::onDisconnected()
     {
-        releaseFragmentBuffer();
+        // A close from inside onMessage must not invalidate its borrowed view.
+        if (!fragmentDelivering_) releaseFragmentBuffer();
         if (!closed_)
         {
             closed_ = true;
             if (handlers_ && handlers_->onClose)
             {
-                try { handlers_->onClose(shared_from_this()); } catch (...) {}
+                try { handlers_->onClose(self()); } catch (...) {}
             }
         }
     }
@@ -704,7 +727,7 @@ namespace bh_http
             if (!payload.empty()) std::memcpy(frame.data() + prefix, payload.data(), payload.size());
             BH_TRAFFIC_ADD(copiedBytes, payload.size());
             BH_TRAFFIC_ADD(poolRequests, 1);
-            conn_->getLoop()->queueInLoop([self = shared_from_this(), frame = std::move(frame)] {
+            conn_->getLoop()->queueInLoop([self = self(), frame = std::move(frame)] {
                 const auto n = frame.size();
                 try {
                     if (self->maxPendingWriteBytes_ &&
@@ -723,11 +746,8 @@ namespace bh_http
 
     void WebSocketConnection::sendFrame(std::uint8_t opcode, std::string_view payload)
     {
-        if (!conn_)
-            return;
-#ifdef BH_HTTP_LEGACY_SEND_CHECKS
-        if (!conn_->connected()) return;
-#endif
+        // A retained channel may outlive its server and I/O loop.
+        if (!conn_ || !conn_->connected()) return;
         const auto len = payload.size();
         const std::size_t headerLen = frameHeaderSize(len);
         auto *batch = WriteBatch::active;
@@ -854,7 +874,26 @@ namespace bh_http
             conn_->sendHeaderAndBody({header, headerLen}, {}, payload);
             return;
         }
-        // TLS needs contiguous plaintext for a single record.
+        // TLS needs contiguous plaintext for a single record. send() consumes
+        // or copies the bytes before returning on the I/O thread. Use a
+        // separate slot from WriteBatch so an active batch is never overwritten.
+        struct WsWriteScratch {
+            char bytes[WriteBatch::kCapacity];
+            bool inUse = false;
+        };
+        thread_local WsWriteScratch scratchSlot;
+        if (headerLen + len <= WriteBatch::kCapacity && !scratchSlot.inUse) {
+            scratchSlot.inUse = true;
+            struct Guard {
+                bool& inUse;
+                ~Guard() { inUse = false; }
+            } guard{scratchSlot.inUse};
+            std::memcpy(scratchSlot.bytes, header, headerLen);
+            if (len) std::memcpy(scratchSlot.bytes + headerLen, payload.data(), len);
+            BH_TRAFFIC_ADD(copiedBytes, len);
+            conn_->send(scratchSlot.bytes, headerLen + len);
+            return;
+        }
         PooledString frame(BlockMemPool::threadLocal());
         frame.reserve(headerLen + len);
         frame.append(std::string_view(header, headerLen));
@@ -892,7 +931,7 @@ namespace bh_http
             const auto bytes = frameHeaderSize(len) + len;
             if (!reservePost(bytes)) return;
             try {
-                conn_->getLoop()->queueInLoop([self = shared_from_this(), bytes, payload, binary] {
+                conn_->getLoop()->queueInLoop([self = self(), bytes, payload, binary] {
                     try { self->sendShared(payload, binary); }
                     catch (...) { self->conn_->forceClose(); }
                     self->posted_.fetch_sub(bytes, std::memory_order_release);
@@ -930,6 +969,7 @@ namespace bh_http
 
     void WebSocketConnection::close()
     {
+        if (!conn_ || !conn_->connected()) return;
         if (auto *b = WriteBatch::active; b && b->socket == conn_.get())
             b->flush();
         if (conn_)

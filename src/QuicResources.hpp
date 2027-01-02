@@ -80,11 +80,11 @@ struct QuicResources {
         dropIp(ip);
     }
 
-    bool reserve(size_t n) noexcept {
+    bool reserve(size_t n, bool countReject = true) noexcept {
         auto used = bytes.load(std::memory_order_relaxed);
         do {
             if (n > limit - used) {
-                ++memoryRejects;
+                if (countReject) ++memoryRejects;
                 return false;
             }
         } while (!bytes.compare_exchange_weak(used, used + n, std::memory_order_relaxed));

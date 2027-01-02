@@ -37,6 +37,16 @@ public:
         if (callback) { try { callback(); } catch (...) {} }
     }
 
+protected:
+    void resetCancellation() {
+        std::function<void()> old;
+        {
+            SmartLock::Guard guard(lock_);
+            aborted_ = false;
+            notify_.swap(old);
+        }
+    }
+
 private:
     mutable SmartLock lock_;
     bool aborted_ = false;

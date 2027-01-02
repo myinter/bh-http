@@ -1,10 +1,12 @@
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <trantor/net/inner/TlsDiagnostics.h>
 #include "BodyReuse.hpp"
+#include "IoReusableExchange.hpp"
 #include <cstdlib>
 #include <optional>
 #include "Exchange.hpp"
 #include "CancellableStream.hpp"
+#include "ReusableStream.hpp"
 #ifdef BH_HTTP_ENABLE_H3
 #include "Http3Server.hpp"
 #include "QuicResources.hpp"
@@ -662,12 +664,8 @@ namespace bh_http
 #ifdef BH_HTTP_ENABLE_H2
             std::shared_ptr<Http2Session> h2;
 #endif
-            // Assigned only on successful WebSocket upgrade and never reset
-            // while this context is alive. Handlers can copy the owning channel.
-            bh_net::ChannelPtr ws;
-            WebSocketConnection& webSocket() const noexcept {
-                return static_cast<WebSocketConnection&>(*ws);
-            }
+            WebSocketConnection& webSocket() const noexcept { return static_cast<WebSocketConnection&>(*ws); }
+            const bh_net::ChannelPtr& wsChannel() const noexcept { return ws; }
             PendingStreams pending;
             // 响应头序列化缓冲：同一连接同一时刻只允许一个响应占用发送队列（flushReady 串行化），
             // 因此整条连接复用一个块池化 MsgBuffer，常规响应头零堆分配、零块池重复分配。
@@ -693,6 +691,7 @@ namespace bh_http
             // Accessed only on the connection loop, including nested callbacks.
             unsigned borrowDepth = 0;
             bool clearWhenUnborrowed = false;
+            bh_net::ChannelPtr ws;
 
             ConnectionContext(const trantor::TcpConnectionPtr &connection,
                               const ServerConfig &cfg, const PooledString &allowedOriginStr,
@@ -1660,18 +1659,73 @@ namespace bh_http
         SmartLock listenerMutex;
         PooledVector<SegmentedUniquePtr<HttpListenerRecord>> listeners{BlockMemPool::global()};
 
-        std::function<void(Request &&, HttpStreamPtr)> makeDispatch()
+        std::function<void(Request &, Response &, detail::ReusableStream &)> makeDispatch()
         {
-            return [this](Request &&req, HttpStreamPtr stream)
+            return [this](Request &req, Response &response, detail::ReusableStream &stream)
             {
                 if (stopped)
                 {
-                    stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
+                    response = Response::text(Status::ServiceUnavailable, "Stopping");
+                    stream.sendPreparedResponse();
                     return;
                 }
+                if (req.method() == Method::Options && !owner->config_.allowedOrigin.empty())
+                {
+                    response = Response(Status::NoContent);
+                    response.addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+                    response.addHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+                    response.addHeader("Access-Control-Max-Age", "7200");
+                    stream.sendPreparedResponse();
+                    return;
+                }
+                const auto matched = owner->router_.matchRef(req.method(), req.path(), req.params());
+                if (!matched.found)
+                {
+                    const auto code = matched.methodNotAllowed ? Status::MethodNotAllowed : Status::NotFound;
+                    response = Response::text(code, reasonPhrase(code));
+                    stream.sendPreparedResponse();
+                    return;
+                }
+                if (!matched.asyncHandler && matched.dispatch == Dispatch::Inline)
+                {
+                    // Legacy multiplexed routes did not benefit from recycling.
+                    // Retire the stream and post through the original path.
+                    if (!matched.inlineHandler && (stream.protocol() == HttpProtocol::Http2 ||
+                                                   stream.protocol() == HttpProtocol::Http3))
+                    {
+                        response = executeRouteRef(matched, req);
+                        stream.markEscaped();
+                        stream.sendPreparedResponse();
+                        return;
+                    }
+                    if (matched.inlineHandler &&
+                        (!matched.globalMiddlewares || matched.globalMiddlewares->empty()) &&
+                        (!matched.routeMiddlewares || matched.routeMiddlewares->empty()))
+                    {
+                        try { (*matched.inlineHandler)(req, response); }
+                        catch (const std::exception &e) {
+                            std::cerr << "bh_http handler: " << e.what() << '\n';
+                            response.resetForReuse(Status::InternalServerError);
+                            response.setContentType(Response::ContentTypeKind::TextUtf8);
+                            response.setBody("Internal server error");
+                        }
+                        catch (...) {
+                            response.resetForReuse(Status::InternalServerError);
+                            response.setContentType(Response::ContentTypeKind::TextUtf8);
+                            response.setBody("Internal server error");
+                        }
+                    }
+                    else response = executeRouteRef(matched, req);
+                    stream.sendPreparedResponse();
+                    return;
+                }
+                // Application code can retain a weak stream pointer even after
+                // finishing. Never recycle an exposed stream into another request.
+                auto owned = RequestPool::promote(req);
+                stream.markEscaped();
                 dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
                                 middlewarePool.get(), &middlewareStopping,
-                                owner->config_.allowedOrigin, std::move(req), std::move(stream));
+                                owner->config_.allowedOrigin, std::move(owned), stream.retain(), &matched);
             };
         }
 
@@ -1795,7 +1849,7 @@ namespace bh_http
                 }
                 if (ctx->ws)
                 {
-                    if (!ctx->webSocket().onOwnedData(*buf, ctx->ws) && !ctx->webSocket().invalidText())
+                    if (!ctx->webSocket().onOwnedData(*buf, ctx->wsChannel()) && !ctx->webSocket().invalidText())
                         conn->forceClose();
                     return;
                 }
@@ -1853,13 +1907,34 @@ namespace bh_http
                         fail(Status::ServiceUnavailable);
                         return;
                     }
+                    // Without synchronous inline or WebSocket routes, every
+                    // request needs ownership. Parse directly into the pool.
+                    detail::ExchangeBorrow exchange{
+                        owner->router_.hasInlineRoutes() || !wsRoutes.empty()};
                     OwnedParsedRequest item;
+                    ParsedMeta meta;
                     if (!ctx->parser)
                     {
                         ctx->parser = make_segmented_shared<HttpParser>(config.maxBodyBytes);
                         ctx->parser->setForceHeaderMap(config.forceHeaderMap);
                     }
-                    const auto status = ctx->parser->parseOneOwned(*buf, item);
+                    ParseStatus status;
+                    try
+                    {
+                        if (exchange.borrowed)
+                        {
+                            status = ctx->parser->parseOneReusable(*buf, exchange.slot->request, meta, item.request);
+                            item.keepAlive = meta.keepAlive;
+                            item.isWebSocketUpgrade = meta.isWebSocketUpgrade;
+                        }
+                        else
+                            status = ctx->parser->parseOneOwned(*buf, item);
+                    }
+                    catch (...)
+                    {
+                        ctx->parser->reset();
+                        throw;
+                    }
                     if (status == ParseStatus::BadRequest)
                         return fail(Status::BadRequest);
                     if (status == ParseStatus::PayloadTooLarge)
@@ -1886,7 +1961,12 @@ namespace bh_http
 #endif
                         started = std::chrono::steady_clock::now();
                     }
-                    Request &request = *item.request;
+                    Request &request = item.request ? *item.request : exchange.slot->request;
+                    // Only asynchronous dispatch and queued responses need a
+                    // stable owner. The synchronous path keeps the borrowed slot.
+                    auto ensureOwned = [&] {
+                        if (!item.request) item.request = RequestPool::promote(request);
+                    };
                     auto attachPeer = [&] {
                         if (!ctx->peerIp_) {
                             ctx->peerIp_ = make_segmented_raw<PooledString>(
@@ -1926,17 +2006,23 @@ namespace bh_http
                                         static_cast<trantor::TcpConnection *>(context), read, readContext);
                                 }, conn.get());
                             }
-                            if (wsIt->second->onOpen)
-                            {
-                                attachPeer();
-                                try { wsIt->second->onOpen(wsConn, request); }
-                                catch (...) { conn->forceClose(); return; }
-                            }
-                            // Release idle HTTP parser/response state after upgrade.
+                            // The HTTP parser and WebSocket state are mutually exclusive.
                             ctx->parser.reset();
                             ctx->pending.clear();
                             ctx->responseHeader.reset();
-                            if (buf->readableBytes() > 0 && !wsConn->onOwnedData(*buf, ctx->ws) && !wsConn->invalidText())
+                            if (wsIt->second->onOpen || wsIt->second->onOpenOwned)
+                            {
+                                attachPeer();
+                                try {
+                                    if (wsIt->second->onOpenOwned) {
+                                        ensureOwned();
+                                        wsIt->second->onOpenOwned(wsConn, std::move(item.request));
+                                    } else {
+                                        wsIt->second->onOpen(wsConn, request);
+                                    }
+                                } catch (...) { conn->forceClose(); return; }
+                            }
+                            if (buf->readableBytes() > 0 && !ctx->webSocket().onOwnedData(*buf, wsConn) && !ctx->webSocket().invalidText())
                                 conn->forceClose();
                             return;
                         }
@@ -1955,7 +2041,34 @@ namespace bh_http
                         if (matched.found && !matched.asyncHandler &&
                             matched.dispatch == Dispatch::Inline)
                         {
-                            Response res = executeRouteRef(matched, request);
+                            std::optional<Response> local;
+                            Response *response;
+                            if (exchange.borrowed && matched.inlineHandler &&
+                                (!matched.globalMiddlewares || matched.globalMiddlewares->empty()) &&
+                                (!matched.routeMiddlewares || matched.routeMiddlewares->empty()))
+                            {
+                                exchange.responseUsed = true;
+                                response = &exchange.slot->response;
+                                try { (*matched.inlineHandler)(request, *response); }
+                                catch (const std::exception &e) {
+                                    std::cerr << "bh_http handler: " << e.what() << '\n';
+                                    response->resetForReuse(Status::InternalServerError);
+                                    response->setContentType(Response::ContentTypeKind::TextUtf8);
+                                    response->setBody("Internal server error");
+                                }
+                                catch (...) {
+                                    std::cerr << "bh_http handler: unknown exception\n";
+                                    response->resetForReuse(Status::InternalServerError);
+                                    response->setContentType(Response::ContentTypeKind::TextUtf8);
+                                    response->setBody("Internal server error");
+                                }
+                            }
+                            else
+                            {
+                                local.emplace(executeRouteRef(matched, request));
+                                response = &*local;
+                            }
+                            Response &res = *response;
                             // No queued stream here. Oversized replies still go through
                             // Http1Stream's normal budget rejection before any bytes are sent.
                             if (res.queuedBytes() <= config.maxQueuedResponseBytes &&
@@ -1985,9 +2098,12 @@ namespace bh_http
                         if (stopped)
                             stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                         else
+                        {
+                            ensureOwned();
                             dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
                                 middlewarePool.get(), &middlewareStopping,
                                 config.allowedOrigin, std::move(item.request), std::move(stream), &matched);
+                        }
                         continue;
                     }
                     flushBatch();
@@ -1995,9 +2111,12 @@ namespace bh_http
                     if (stopped)
                         stream->sendResponse(Response::text(Status::ServiceUnavailable, "Stopping"));
                     else
+                    {
+                        ensureOwned();
                         dispatchRequest(owner->router_, poolFor(ThreadRole::HttpWorker),
                             middlewarePool.get(), &middlewareStopping, config.allowedOrigin,
                             std::move(item.request), std::move(stream));
+                    }
                 }
             };
             auto configureTcpServer = [&](trantor::EventLoop *acceptLoop,
@@ -2168,22 +2287,23 @@ namespace bh_http
             impl_->wrapStreamCallbacks(ThreadRole::WebSocketWorker, handlers);
             if (handlers.onOpen)
             {
-                handlers.onOpen = [p = impl_.get(), fn = std::move(handlers.onOpen)](
-                                      const auto &ch, const Request &request)
+                handlers.onOpenOwned = [p = impl_.get(), fn = std::move(handlers.onOpen)](
+                                      const bh_net::ChannelPtr &ch, RequestPool::Handle owned)
                 {
-                    Request owned = request;
-                    owned.mutableBody(); // detach parser-owned bytes before returning to I/O
-                    if (!p->poolFor(ThreadRole::WebSocketWorker).dispatchTo(ch->id(), bh_net::makeTask([fn, ch, req = std::move(owned)]
-                                                                                                       { try { fn(ch, req); } catch (...) { ch->close(); } })))
+                    if (!p->poolFor(ThreadRole::WebSocketWorker).dispatchTo(ch->id(),
+                            bh_net::makeTask([fn, ch, req = std::move(owned)] {
+                                try { fn(ch, *req); } catch (...) { ch->close(); }
+                            })))
                         ch->close();
                 };
+                handlers.onOpen = {};
             }
         }
         if (dispatch == Dispatch::Worker && handlers.onMessage)
         {
-            auto origMsg = std::move(handlers.onMessage);
+            auto origMsg = make_segmented_shared<decltype(handlers.onMessage)>(std::move(handlers.onMessage));
             auto *implPtr = impl_.get();
-            handlers.onMessage = [implPtr, origMsg = std::move(origMsg)](
+            handlers.onMessage = [implPtr, origMsg](
                                      const bh_net::ChannelPtr &ch, std::string_view payload, bool binary)
             {
                 PooledString copy(payload, BlockMemPool::global());
@@ -2191,11 +2311,19 @@ namespace bh_http
                 if (!targetPool.dispatchTo(
                         ch->id(),
                         bh_net::makeTask([origMsg, ch, data = std::move(copy), binary]()
-                                         { try { origMsg(ch, data.view(), binary); } catch (...) { ch->close(); } })))
+                                         { try { (*origMsg)(ch, data.view(), binary); } catch (...) { ch->close(); } })))
                 {
                     // A dropped stream message would leave the peer out of sync.
                     ch->close();
                 }
+            };
+            handlers.onOwnedMessage = [implPtr, origMsg](const bh_net::ChannelPtr &ch,
+                                                         PooledBuffer &&data, bool binary) {
+                if (!implPtr->poolFor(ThreadRole::WebSocketWorker).dispatchTo(ch->id(),
+                        bh_net::makeTask([origMsg, ch, data = std::move(data), binary] {
+                            try { (*origMsg)(ch, data.view(), binary); } catch (...) { ch->close(); }
+                        })))
+                    ch->close();
             };
         }
         auto sharedHandlers = make_segmented_shared<WebSocketHandlers>(std::move(handlers));

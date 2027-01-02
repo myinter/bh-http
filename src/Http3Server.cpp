@@ -5,7 +5,7 @@
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
-#include "CancellableStream.hpp"
+#include "ReusableStream.hpp"
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -39,6 +39,8 @@ struct Http3Scratch {
     }
 };
 constexpr size_t cidSize = 16;
+// Keep one warm stream only when the QUIC connection has drained.
+constexpr size_t maxReusableStreams = 1;
 using detail::QuicResources;
 constexpr size_t maxHeaders = 64 * 1024;
 constexpr int failure = NGTCP2_ERR_CALLBACK_FAILURE;
@@ -91,12 +93,13 @@ struct Budget {
                            ? std::bit_floor(std::min({cfg.fileChunkBytes, cfg.maxQueuedResponseBytes, cfg.maxQuicMemoryBytes})) : 0), fileReadNoCache(cfg.fileReadNoCache), resources(std::move(limits)) {}
 };
 
-struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
-    const int64_t id;
+struct Stream final : detail::ReusableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+    int64_t id;
     trantor::EventLoop* const loop;
     const std::weak_ptr<Session> owner;
     const std::shared_ptr<Budget> budget;
     size_t responseHeaderBytes = 0;
+    size_t reuseCharge = 0;
     using Window = detail::FileWindow<5>;
     std::shared_ptr<Window> window;
     void readFileChunk();
@@ -106,10 +109,14 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     Stream(int64_t number, trantor::EventLoop* io, std::weak_ptr<Session> session,
            std::shared_ptr<Budget> limits) : id(number), loop(io), owner(session), budget(limits) {}
     ~Stream() override {
-        budget->resources->release(received + reserved + headerBytes + responseHeaderBytes);
-        budget->input.fetch_add(received);
-        budget->output.fetch_add(reserved);
+        releaseBudgets();
+        if (reuseCharge) budget->resources->release(reuseCharge);
     }
+    void releaseBudgets();
+    void resetForReuse(int64_t number);
+    bool chargeForReuse();
+    HttpStreamPtr retain() override { return shared_from_this(); }
+    StreamResult sendPreparedResponse() override { return sendResponse(std::move(response)); }
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http3; }
     uint64_t streamId() const noexcept override { return id; }
     size_t writableBytes() const noexcept override { return 0; }
@@ -124,12 +131,16 @@ struct Session : std::enable_shared_from_this<Session> {
     // Remember partial early HEADERS even if QPACK completes after the handshake.
     PooledHashMap<int64_t, bool> earlyStreams{BlockMemPool::threadLocal()};
     PooledHashMap<int64_t, std::shared_ptr<Stream>> streams{BlockMemPool::threadLocal()};
+    PooledVector<std::shared_ptr<Stream>> freeStreams{BlockMemPool::global()};
     PooledString ip{BlockMemPool::global()};
     ngtcp2_crypto_conn_ref ref{};
     ngtcp2_crypto_ossl_ctx* crypto = nullptr;
     SSL* ssl = nullptr;
     ngtcp2_conn* quic = nullptr;
     nghttp3_conn* http = nullptr;
+    PooledVector<int64_t> pendingReplies{BlockMemPool::global()};
+    bool inCodecCallback = false;
+    bool multiplexed = false;
     trantor::TimerId timer = 0;
     ngtcp2_tstamp scheduled = UINT64_MAX;
     bool dead = false;
@@ -169,6 +180,8 @@ struct Session : std::enable_shared_from_this<Session> {
         server.resources->retire(ip.view(), handshaking);
         if (timer) server.loop->invalidateTimer(timer);
         for (auto& [id, stream] : streams) stream->cancel();
+        freeStreams.clear();
+        pendingReplies.clear();
         for (const auto& [key, unused] : ids) server.routes.erase(key.view());
         server.connections.erase(shared_from_this());
     }
@@ -201,7 +214,19 @@ struct Session : std::enable_shared_from_this<Session> {
                 ngtcp2_conn_shutdown_stream(s.quic, 0, id, NGHTTP3_H3_REQUEST_REJECTED);
                 return 0;
             }
-            s.streams.emplace(id, make_segmented_shared<Stream>(id, s.server.loop, s.weak_from_this(), s.budget));
+            if (!s.streams.empty() && !s.multiplexed) {
+                s.multiplexed = true;
+                s.freeStreams.clear();
+            }
+            std::shared_ptr<Stream> stream;
+            if (!s.multiplexed && s.streams.empty() && !s.freeStreams.empty()) {
+                stream = std::move(s.freeStreams.back());
+                s.freeStreams.pop_back();
+                stream->id = id;
+            } else {
+                stream = make_segmented_shared<Stream>(id, s.server.loop, s.weak_from_this(), s.budget);
+            }
+            s.streams.emplace(id, std::move(stream));
             return 0;
         };
         cb.recv_header = [](nghttp3_conn*, int64_t id, int32_t, nghttp3_rcbuf* name,
@@ -216,7 +241,8 @@ struct Session : std::enable_shared_from_this<Session> {
             stream->headerBytes += charge;
             if (stream->headersDone) return 0; // Charge trailers against header budget without overwriting request.
             stream->addHeader({reinterpret_cast<char*>(n.base), n.len},
-                              {reinterpret_cast<char*>(v.base), v.len});
+                              {reinterpret_cast<char*>(v.base), v.len}, get(p).server.cfg.maxBodyBytes,
+                              get(p).server.cfg.forceHeaderMap);
             return 0;
         };
         cb.end_headers = [](nghttp3_conn*, int64_t id, int, void* p, void*) {
@@ -266,7 +292,7 @@ struct Session : std::enable_shared_from_this<Session> {
                 }
             }
             stream->dispatched = true;
-            s.server.dispatch(std::move(stream->request), stream->shared_from_this());
+            s.server.dispatch(stream->request, stream->response, *stream);
             return 0;
         };
         cb.stop_sending = [](nghttp3_conn*, int64_t id, uint64_t err, void* p, void*) {
@@ -391,7 +417,15 @@ struct Session : std::enable_shared_from_this<Session> {
             }
             if (auto* stream = s.find(id); stream && (flags || !stream->submitted)) stream->cancel();
             s.earlyStreams.erase(id);
-            s.streams.erase(id);
+            if (auto it = s.streams.find(id); it != s.streams.end()) {
+                auto stream = std::move(it->second);
+                s.streams.erase(it);
+                if (!s.dead && !s.server.draining && !s.multiplexed && s.streams.empty() && !stream->escaped() && stream.use_count() == 1 &&
+                    s.freeStreams.size() < maxReusableStreams) {
+                    stream->resetForReuse(id);
+                    if (stream->chargeForReuse()) s.freeStreams.push_back(std::move(stream));
+                }
+            }
             if ((id & 3) == 0) ngtcp2_conn_extend_max_streams_bidi(c, 1);
             return 0;
         };
@@ -433,7 +467,7 @@ struct Session : std::enable_shared_from_this<Session> {
         return true;
     }
 
-    void reply(Stream& stream) {
+    void reply(Stream& stream, bool flushNow = true) {
         if (dead || stream.cancelled() || find(stream.id) != &stream) return;
         if (stream.response.fileSize() && stream.method != "HEAD" && !stream.window) {
             stream.window = make_segmented_shared<Stream::Window>();
@@ -485,7 +519,13 @@ struct Session : std::enable_shared_from_this<Session> {
         if (nghttp3_conn_submit_response(http, stream.id, scratch.headers.data(),
                                          scratch.headers.size(),
                                          noBody ? nullptr : &reader)) return stream.reset();
-        flush();
+        if (flushNow) flush();
+    }
+
+    void submitPending() {
+        for (auto id : pendingReplies)
+            if (auto* stream = find(id)) reply(*stream, false);
+        pendingReplies.clear();
     }
 
     void send(const ngtcp2_path& path, const uint8_t* buf, size_t len) {
@@ -637,6 +677,36 @@ void Stream::readFileChunk() {
     if (!queued) eventLoop->queueInLoop([complete] { complete(Status::ServiceUnavailable); });
 }
 
+void Stream::releaseBudgets() {
+    budget->resources->release(received + reserved + headerBytes + responseHeaderBytes);
+    budget->input.fetch_add(received);
+    budget->output.fetch_add(reserved);
+    received = reserved = headerBytes = responseHeaderBytes = 0;
+}
+
+void Stream::resetForReuse(int64_t number) {
+    releaseBudgets();
+    detail::ReusableStream::resetForReuse();
+    window.reset();
+    detail::Exchange::resetForReuse();
+    headersDone = false;
+    submitted.store(false, std::memory_order_relaxed);
+    id = number;
+}
+
+bool Stream::chargeForReuse() {
+    // Charge retained storage for the whole lifetime of a recycled stream.
+    // Do not pin large buffers or consume the QUIC budget for an idle slot
+    // when the connection is under memory pressure.
+    constexpr size_t maxRetained = 32 * 1024;
+    const size_t charge = sizeof(Stream) + 128 + detail::Exchange::retainedStorageBytes();
+    if (charge > maxRetained) return false;
+    if (charge > reuseCharge && !budget->resources->reserve(charge - reuseCharge, false)) return false;
+    if (charge < reuseCharge) budget->resources->release(reuseCharge - charge);
+    reuseCharge = charge;
+    return true;
+}
+
 StreamResult Stream::sendResponse(Response&& value) {
     if (!value.permitsBody()) value.setBody({});
     const auto maxOffset = static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max());
@@ -667,7 +737,14 @@ StreamResult Stream::sendResponse(Response&& value) {
     }
     responseHeaderBytes = 0;
     reserved = bytes;
-    response = std::move(value);
+    if (&value != &response) response = std::move(value);
+    if (loop->isInLoopThread()) {
+        if (auto session = owner.lock(); session && !escaped() && !session->multiplexed &&
+            session->inCodecCallback && session->streams.size() == 1) {
+            session->pendingReplies.push_back(id);
+            return StreamResult::Accepted;
+        }
+    }
     loop->queueInLoop([self = shared_from_this()] {
         if (auto session = self->owner.lock()) session->reply(*self);
     });
@@ -744,9 +821,18 @@ void Listener::receive(const bh_net::UdpPeer& peer, std::string_view packet) {
         connections.try_emplace(session, true);
     }
     ngtcp2_pkt_info pi{};
-    int rc = ngtcp2_conn_read_pkt(session->quic, &path, &pi, bytes, packet.size(), now());
+    int rc;
+    {
+        struct CallbackScope {
+            bool& active;
+            explicit CallbackScope(bool& flag) : active(flag) { active = true; }
+            ~CallbackScope() { active = false; }
+        } scope(session->inCodecCallback);
+        rc = ngtcp2_conn_read_pkt(session->quic, &path, &pi, bytes, packet.size(), now());
+    }
     if (rc == NGTCP2_ERR_HANDSHAKE_TIMEOUT) ++resources->timedOut;
     if (rc || session->random.failed) return session->retire();
+    session->submitPending();
     session->flush();
 }
 

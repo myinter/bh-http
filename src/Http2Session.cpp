@@ -3,7 +3,7 @@
 #include "Http2Session.hpp"
 #include "Exchange.hpp"
 #include "FileRead.hpp"
-#include "CancellableStream.hpp"
+#include "ReusableStream.hpp"
 #include "bh_http/Server.hpp"
 #include "bh_net/ClientTypes.hpp"
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
@@ -37,9 +37,10 @@ struct Http2Scratch {
 };
 constexpr uint32_t maxHeaders = 64 * 1024;
 constexpr uint32_t maxStreams = 128;
+constexpr size_t maxReusableStreams = 8;
 struct Session;
 
-struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
+struct Stream final : detail::ReusableStream, detail::Exchange, std::enable_shared_from_this<Stream> {
     std::weak_ptr<Session> session;
     int32_t id;
     std::atomic<bool> submitted{false};
@@ -49,6 +50,10 @@ struct Stream final : detail::CancellableStream, detail::Exchange, std::enable_s
     void readFileChunk();
     Stream(std::weak_ptr<Session> owner, int32_t number) : session(owner), id(number) {}
     ~Stream() override;
+    void releaseBudgets();
+    void resetForReuse(int32_t number);
+    HttpStreamPtr retain() override { return shared_from_this(); }
+    StreamResult sendPreparedResponse() override { return sendResponse(std::move(response)); }
     HttpProtocol protocol() const noexcept override { return HttpProtocol::Http2; }
     uint64_t streamId() const noexcept override { return id; }
     size_t writableBytes() const noexcept override { return 0; }
@@ -66,7 +71,11 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
     std::atomic<size_t> available;
     std::atomic<size_t> inputAvailable;
     PooledHashMap<int32_t, std::shared_ptr<Stream>> streams{BlockMemPool::global()};
+    PooledVector<std::shared_ptr<Stream>> freeStreams{BlockMemPool::global()};
     std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> codec{nullptr, nghttp2_session_del};
+    PooledVector<int32_t> pendingReplies{BlockMemPool::global()};
+    bool inCodecCallback = false;
+    bool multiplexed = false;
     bool draining = false, closed = false;
     int32_t lastAccepted = 0;
 
@@ -91,18 +100,33 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
             nghttp2_submit_rst_stream(h, 0, id, NGHTTP2_REFUSED_STREAM);
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
-        self.streams.emplace(id, make_segmented_shared<Stream>(self.weak_from_this(), id));
+        // Multiplexed workloads showed worse tail latency with recycling.
+        // Once streams overlap, keep the connection on the independent path.
+        if (!self.streams.empty() && !self.multiplexed) {
+            self.multiplexed = true;
+            self.freeStreams.clear();
+        }
+        std::shared_ptr<Stream> stream;
+        if (!self.multiplexed && !self.freeStreams.empty()) {
+            stream = std::move(self.freeStreams.back());
+            self.freeStreams.pop_back();
+            stream->id = id;
+        } else {
+            stream = make_segmented_shared<Stream>(self.weak_from_this(), id);
+        }
+        self.streams.emplace(id, std::move(stream));
         return 0;
     }
 
     static int header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t n,
                       const uint8_t* value, size_t len, uint8_t, void* ptr) {
-        auto* s = static_cast<Session*>(ptr)->find(f->hd.stream_id);
+        auto& self = *static_cast<Session*>(ptr);
+        auto* s = self.find(f->hd.stream_id);
         if (!s || (s->headerBytes += n + len + 32) > maxHeaders)
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         if (f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0; // never override auth with trailers
         s->addHeader({reinterpret_cast<const char*>(name), n},
-                     {reinterpret_cast<const char*>(value), len});
+                     {reinterpret_cast<const char*>(value), len}, self.maxBody, self.forceHeaderMap);
         return 0;
     }
 
@@ -127,7 +151,6 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         if (!s || s->dispatched || self.draining) return 0;
         const bool initial = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
         auto conn = self.connection.lock();
-        if (initial && !conn) s->discardHeaders();
         if (initial && (!conn || !s->normalize(self.maxBody, self.remoteIp, self.forceHeaderMap))) {
             s->dispatched = true;
             s->sendResponse(Response::text(Status::BadRequest, "Bad Request"));
@@ -140,7 +163,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         } else if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) {
             s->dispatched = true;
             self.lastAccepted = std::max(self.lastAccepted, s->id);
-            self.dispatch(std::move(s->request), s->shared_from_this());
+            self.dispatch(s->request, s->response, *s);
         }
         return 0;
     }
@@ -151,6 +174,12 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
             auto stream = std::move(it->second);
             self.streams.erase(it);
             if (error != NGHTTP2_NO_ERROR || !stream->submitted) stream->cancel();
+            if (!self.closed && !self.draining && !self.multiplexed && !stream->escaped() && stream.use_count() == 1 &&
+                self.freeStreams.size() < maxReusableStreams) {
+                stream->resetForReuse(id);
+                if (sizeof(Stream) + stream->retainedStorageBytes() <= 32 * 1024)
+                    self.freeStreams.push_back(std::move(stream));
+            }
         }
         return 0;
     }
@@ -184,7 +213,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         return static_cast<nghttp2_ssize>(count);
     }
 
-    void reply(Stream& s) {
+    void reply(Stream& s, bool flushNow = true) {
         if (closed || find(s.id) != &s || s.cancelled()) return;
         const auto& r = s.response;
         if (s.response.fileSize() && s.method != "HEAD" && !s.window) {
@@ -211,7 +240,7 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
                                     scratch.headers.size(),
                                     (r.body().empty() && !r.fileSize()) || s.method == "HEAD" ? nullptr : &provider) < 0)
             nghttp2_submit_rst_stream(codec.get(), 0, s.id, NGHTTP2_INTERNAL_ERROR);
-        flush();
+        if (flushNow) flush();
     }
 
     bool init() {
@@ -237,14 +266,29 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
 
     void receive(trantor::MsgBuffer& buf) override {
         while (!closed && buf.readableBytes()) {
-            auto n = nghttp2_session_mem_recv2(codec.get(),
-                reinterpret_cast<const uint8_t*>(buf.peek()), buf.readableBytes());
+            struct CallbackScope {
+                bool& active;
+                explicit CallbackScope(bool& flag) : active(flag) { active = true; }
+                ~CallbackScope() { active = false; }
+            };
+            nghttp2_ssize n;
+            {
+                CallbackScope scope(inCodecCallback);
+                n = nghttp2_session_mem_recv2(codec.get(),
+                    reinterpret_cast<const uint8_t*>(buf.peek()), buf.readableBytes());
+            }
             if (n <= 0) {
+                pendingReplies.clear();
                 if (auto conn = connection.lock()) conn->forceClose();
                 return;
             }
             buf.retrieve(static_cast<size_t>(n));
         }
+        // A stream can close in the same receive call. Resolve IDs after the
+        // codec returns rather than keeping pointers to potentially closed streams.
+        for (auto id : pendingReplies)
+            if (auto* s = find(id)) reply(*s, false);
+        pendingReplies.clear();
         flush();
     }
 
@@ -275,6 +319,8 @@ struct Session final : Http2Session, std::enable_shared_from_this<Session> {
         closed = true;
         for (auto& [id, s] : streams) s->cancel();
         streams.clear();
+        freeStreams.clear();
+        pendingReplies.clear();
     }
 };
 
@@ -339,11 +385,24 @@ void Stream::readFileChunk() {
     if (!queued) eventLoop->queueInLoop([complete] { complete(Status::ServiceUnavailable); });
 }
 
-Stream::~Stream() {
+void Stream::releaseBudgets() {
     if (auto owner = session.lock()) {
         owner->available.fetch_add(reserved);
         owner->inputAvailable.fetch_add(received);
     }
+    reserved = received = 0;
+}
+
+Stream::~Stream() { releaseBudgets(); }
+
+void Stream::resetForReuse(int32_t number) {
+    releaseBudgets();
+    detail::ReusableStream::resetForReuse();
+    window.reset();
+    detail::Exchange::resetForReuse();
+    submitted.store(false, std::memory_order_relaxed);
+    offset = 0;
+    id = number;
 }
 
 void Stream::reset() {
@@ -380,8 +439,12 @@ StreamResult Stream::sendResponse(Response&& value) {
     } while (!owner->available.compare_exchange_weak(free, free - bytes));
     reserved = bytes;
 
-    response = std::move(value);
-    // Always post, even for Inline handlers: never reenter nghttp2 from a callback.
+    if (&value != &response) response = std::move(value);
+    if (!escaped() && !owner->multiplexed && conn->getLoop()->isInLoopThread() && owner->inCodecCallback) {
+        owner->pendingReplies.push_back(id);
+        return StreamResult::Accepted;
+    }
+    // Worker and asynchronous replies must enter the connection loop.
     conn->getLoop()->queueInLoop([owner, self = shared_from_this()] { owner->reply(*self); });
     return StreamResult::Accepted;
 }

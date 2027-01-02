@@ -6,10 +6,11 @@ namespace bh_net { class BlockingPool; }
 
 namespace bh_http {
 struct ServerConfig;
+namespace detail { class ReusableStream; }
 
 // Only the connection loop enters the codec. Worker replies are posted back.
 struct Http2Session {
-    using DispatchRequest = std::function<void(Request&&, HttpStreamPtr)>;
+    using DispatchRequest = std::function<void(Request&, Response&, detail::ReusableStream&)>;
     static std::shared_ptr<Http2Session> create(const trantor::TcpConnectionPtr&,
                                                 const ServerConfig&, DispatchRequest, bh_net::BlockingPool&);
     virtual ~Http2Session() = default;

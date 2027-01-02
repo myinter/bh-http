@@ -1,6 +1,8 @@
 #include <fstream>
 #include "bh_http/HttpParser.hpp"
+#include "bh_http/Router.hpp"
 #include "BodyReuse.hpp"
+#include "IoReusableExchange.hpp"
 #include "FileRead.hpp"
 #ifndef _WIN32
 #include <unistd.h>
@@ -378,6 +380,151 @@ void testLateRequestReturn() {
     check(next->path() == "/next");
 }
 
+void testReusableParser() {
+    HttpParser parser;
+    Request reusable(Method::Get, {});
+    RequestPool::Handle owned;
+    ParsedMeta meta;
+    trantor::MsgBuffer buffer;
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    RequestPool::resetStatistics();
+#endif
+    buffer.append("GET /one?q=hello%20world HTTP/1.1\r\nHost: example\r\n\r\n"
+                  "GET /two HTTP/1.1\r\nHost: next\r\n\r\n");
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::Complete);
+    check(!meta.ownsHandle && !owned && reusable.path() == "/one");
+    check(reusable.queryParam("q") == "hello world" && reusable.header("host") == "example");
+    reusable.resetForReuse(Method::Get, {});
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::Complete);
+    check(!meta.ownsHandle && reusable.path() == "/two" && reusable.queryCount() == 0);
+    reusable.resetForReuse(Method::Get, {});
+#ifdef BH_HTTP_REQUEST_POOL_STATS
+    check(RequestPool::statistics().acquisitions == 0 && RequestPool::statistics().reusableHits == 2);
+#endif
+    buffer.append("POST /p?q=x HTTP/1.1\r\nHost: example\r\nContent-Length: 4\r\n\r\nbo");
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::NeedMore);
+    reusable.resetForReuse(Method::Get, {});
+    buffer.append("dyGET /last HTTP/1.1\r\nHost: next\r\n\r\n");
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::Complete);
+    check(meta.ownsHandle && owned && owned->body() == "body" && owned->queryParam("q") == "x");
+    owned->params().add("p", owned->path().substr(1));
+    auto moved = RequestPool::promote(*owned);
+    check(moved->params().get("p") == "p" && moved->header("host") == "example");
+    owned.reset();
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::Complete);
+    check(!meta.ownsHandle && reusable.path() == "/last" && reusable.queryCount() == 0);
+    reusable.resetForReuse(Method::Get, {});
+    buffer.append("GET /bad HTTP/1.1\r\nBroken\r\n");
+    check(parser.parseOneReusable(buffer, reusable, meta, owned) == ParseStatus::BadRequest);
+    parser.reset();
+    reusable.resetForReuse(Method::Get, {});
+    check(reusable.header("host").empty() && reusable.body().empty());
+}
+
+void testReusableBodyBlocked() {
+    HttpParser parser;
+    Request slot(Method::Get, {});
+    RequestPool::Handle owned;
+    ParsedMeta meta;
+    bool blocked = true;
+    std::string received;
+    parser.setBodyConsumer([&](const Request& request, std::string_view bytes) {
+        check(request.path() == "/stream");
+        if (blocked) return false;
+        received.append(bytes);
+        return true;
+    });
+    trantor::MsgBuffer buffer;
+    buffer.append("POST /stream HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    check(parser.parseOneReusable(buffer, slot, meta, owned) == ParseStatus::BodyBlocked);
+    slot.resetForReuse(Method::Get, {});
+    blocked = false;
+    check(parser.parseOneReusable(buffer, slot, meta, owned) == ParseStatus::Complete);
+    check(meta.ownsHandle && owned && owned->path() == "/stream" && received == "abc");
+}
+
+void testExchangeReentrancy() {
+    auto& slot = detail::ioExchange();
+    {
+        detail::ExchangeBorrow disabled(slot, false);
+        check(!disabled.borrowed && !slot.inUse);
+    }
+    Router router;
+    check(!router.hasInlineRoutes());
+    router.get("/worker", [](const Request&) { return Response{}; }, Dispatch::Worker);
+    check(!router.hasInlineRoutes());
+    router.get("/inline", [](const Request&, Response&) {}, Dispatch::Inline);
+    check(router.hasInlineRoutes());
+    try {
+        detail::ExchangeBorrow outer(slot);
+        check(outer.borrowed);
+        slot.request.setHeader("x-secret", "request");
+        outer.responseUsed = true;
+        slot.response.addHeader("X-Secret", "response");
+        {
+            detail::ExchangeBorrow nested(slot);
+            check(!nested.borrowed);
+            auto owned = RequestPool::acquireHandle(Method::Get, "/nested");
+            check(owned->path() == "/nested");
+        }
+        check(slot.inUse && slot.request.header("x-secret") == "request");
+        check(slot.response.extraHeaders().size() == 1);
+        throw std::runtime_error("leave guard");
+    } catch (const std::runtime_error&) {}
+    check(!slot.inUse && slot.request.header("x-secret").empty());
+    check(slot.response.extraHeaders().empty());
+}
+
+void testResponseReuse() {
+    Response res(Status::Created);
+    res.setContentType("application/custom");
+    res.setCacheControl("private");
+    res.setRawCookie("session=secret");
+    res.addHeader("X-Private", "secret");
+    res.sendFile("/tmp/file", 42, 3);
+    res.resetForReuse();
+    check(res.status() == Status::Ok && res.contentType() == "application/octet-stream");
+    check(res.cacheControl() == "no-store" && res.setCookieHeader().empty());
+    check(res.extraHeaders().empty() && res.filePath().empty() && res.fileSize() == 0);
+    check(res.body().empty() && !res.bodyOwner() && !res.sharedBody());
+    const std::string large(1000, 'a');
+    res.setBody(large);
+    res.resetForReuse();
+    res.setBody(large);
+    check(res.body() == large);
+    auto owner = std::make_shared<const std::string>("owned");
+    res.setOwnedBody(owner, *owner);
+    const auto ownerSlotBytes = res.retainedStorageBytes();
+    res.resetForReuse(Status::NoContent);
+    check(res.status() == Status::NoContent && res.body().empty() && owner.use_count() == 1);
+    check(res.retainedStorageBytes() == ownerSlotBytes);
+    res.setOwnedBody(owner, *owner);
+    check(res.body() == "owned" && res.retainedStorageBytes() == ownerSlotBytes);
+    res.resetForReuse();
+    check(owner.use_count() == 1);
+    auto shared = std::make_shared<const PooledString>("shared", BlockMemPool::global());
+    res.setSharedBody(shared);
+    check(res.body() == "shared" && res.retainedStorageBytes() == ownerSlotBytes);
+    res.resetForReuse();
+    check(shared.use_count() == 1 && !res.sharedBody());
+    res.setBody(std::string(20000, 'z'));
+    res.resetForReuse();
+    check(res.body().empty());
+
+    Router router;
+    router.use([](Request&, Next next) {
+        // The legacy middleware chain must also invoke write handlers.
+        Request dummy;
+        auto result = next(dummy);
+        result.addHeader("X-Middleware", "yes");
+        return result;
+    });
+    router.get("/inline", InlineHandler{[](const Request&, Response& out) { out.setBody("inline"); }});
+    Request request(Method::Get, "/inline");
+    auto response = router.dispatchLocal(request);
+    check(response.body() == "inline" && response.extraHeaders().size() == 1);
+}
+
 #ifdef BH_HTTP_REQUEST_POOL_STATS
 void testRequestPoolStatistics() {
     RequestPool::trimStatisticsCaches();
@@ -470,6 +617,10 @@ int main() {
     testPlaintextReuse();
     testPipelinedZeroCopyBody();
     testOwnedRequestLifetime();
+    testReusableParser();
+    testResponseReuse();
+    testExchangeReentrancy();
+    testReusableBodyBlocked();
     testLateRequestReturn();
 #ifdef BH_HTTP_REQUEST_POOL_STATS
     testRequestPoolStatistics();

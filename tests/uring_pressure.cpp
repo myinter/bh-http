@@ -1,5 +1,6 @@
 #include <trantor/net/TcpServer.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/IoDiagnostics.h>
 #include <trantor/utils/MsgBuffer.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -7,6 +8,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
@@ -61,10 +64,26 @@ int main(int argc, char **argv)
 {
     using namespace trantor;
     const bool largeOnly = argc == 2 && std::string_view(argv[1]) == "--large-only";
+    const bool batchBench = argc == 2 && std::string_view(argv[1]) == "--batch-bench";
+    unsigned batchRounds = 5000;
+    if (batchBench)
+    {
+        if (const char *value = std::getenv("URING_BENCH_ROUNDS"))
+        {
+            const std::string_view text(value);
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), batchRounds);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                !batchRounds || batchRounds > 1000000)
+            {
+                std::cerr << "URING_BENCH_ROUNDS must be between 1 and 1000000\n";
+                return 2;
+            }
+        }
+    }
     const unsigned largeRequests = largeOnly ? 5000 : 100;
     rlimit limit{};
     if (getrlimit(RLIMIT_NOFILE, &limit)) return 77;
-    const rlim_t needed = largeOnly ? 128 : connections * 2 + 128;
+    const rlim_t needed = largeOnly ? 128 : batchBench ? 640 : connections * 2 + 128;
     if (limit.rlim_max < needed) return 77;
     if (limit.rlim_cur < needed)
     {
@@ -78,10 +97,12 @@ int main(int argc, char **argv)
     std::condition_variable cv;
     unsigned accepted = 0;
     unsigned largeCallbacks = 0;
+    unsigned silentReceived = 0;
     bool ready = false, sent = false;
+    double benchWall = 0, benchCpu = 0;
     server.setConnectionCallback([&](const TcpConnectionPtr &conn) {
         if (!conn->connected()) return;
-        if (!largeOnly && ++accepted == connections)
+        if (!largeOnly && !batchBench && ++accepted == connections)
         {
             // Hold the loop while all peers become readable, so more
             // receives compete for buffers than the provided ring holds.
@@ -103,7 +124,19 @@ int main(int argc, char **argv)
                 conn.send("R", 1);
                 continue;
             }
+            if (command == 't')
+            {
+                // Transfer the borrowed receive block to the send path.
+                conn.send(std::move(*buf));
+                continue;
+            }
             buf->retrieve(1);
+            if (command == 'n')
+            {
+                std::lock_guard lock(mutex);
+                if (++silentReceived == 100) cv.notify_one();
+                continue;
+            }
             if (command == 'x') conn.send(&command, 1);
             else if (command == 'h')
             {
@@ -169,6 +202,29 @@ int main(int argc, char **argv)
         std::vector<int> fds;
         try
         {
+            if (batchBench)
+            {
+                constexpr unsigned peers = 256;
+                for (unsigned i = 0; i < peers; ++i) fds.push_back(connectTo(addr));
+                auto cpuTime = [] {
+                    rusage usage{};
+                    getrusage(RUSAGE_SELF, &usage);
+                    return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
+                        (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.0;
+                };
+                const double cpuStart = cpuTime();
+                const auto wallStart = std::chrono::steady_clock::now();
+                for (unsigned i = 0; i < batchRounds; ++i)
+                {
+                    for (int fd : fds) sendByte(fd, 'x');
+                    for (int fd : fds) check(receive(fd, 1) == "x", "batch echo");
+                }
+                benchWall = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - wallStart).count();
+                benchCpu = cpuTime() - cpuStart;
+            }
+            else
+            {
             if (!largeOnly)
             {
                 for (unsigned i = 0; i < connections; ++i) fds.push_back(connectTo(addr));
@@ -181,6 +237,33 @@ int main(int argc, char **argv)
                 }
                 for (int fd : fds) check(receive(fd, 1) == "x", "pressure echo");
                 for (int fd : fds) close(fd);
+                fds.clear();
+            }
+            {
+                int fd = connectTo(addr);
+                fds.push_back(fd);
+                for (unsigned i = 0; i < 100; ++i) sendByte(fd, 'n');
+                {
+                    std::unique_lock lock(mutex);
+                    check(cv.wait_for(lock, std::chrono::seconds(10),
+                                      [&] { return silentReceived == 100; }), "silent receive");
+                }
+                sendByte(fd, 'x');
+                check(receive(fd, 1) == "x", "send after silent receives");
+                close(fd);
+                fds.clear();
+            }
+            {
+                int fd = connectTo(addr);
+                fds.push_back(fd);
+                const int one = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                for (unsigned i = 0; i < 100; ++i)
+                {
+                    sendByte(fd, 't');
+                    check(receive(fd, 1) == "t", "borrowed receive transfer");
+                }
+                close(fd);
                 fds.clear();
             }
             for (char command : {'o', 'm', 'b'})
@@ -235,6 +318,7 @@ int main(int argc, char **argv)
             }
             close(fd);
             fds.clear();
+            }
         }
         catch (...) { failure = std::current_exception(); }
         for (int fd : fds) close(fd);
@@ -247,8 +331,28 @@ int main(int argc, char **argv)
     getrusage(RUSAGE_SELF, &usage);
     const double cpu = usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
         (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.0;
-    std::cout << "3000-byte request callbacks: " << largeCallbacks << " / " << largeRequests
+    if (batchBench)
+        std::cout << "batch requests=" << 256ULL * batchRounds << " wall=" << benchWall
+                  << "s cpu=" << benchCpu << "s requests/s="
+                  << 256.0 * batchRounds / benchWall << '\n';
+    const auto stats = io_diagnostics::snapshot();
+    if (io_diagnostics::enabled())
+        std::cout << "uring receive_buffers=" << stats.uringReceiveBuffers
+                  << " borrowed=" << stats.uringBorrowed
+                  << " not_returned=" << stats.uringBorrowedNotReturned
+                  << " send_peak=" << stats.uringSendPeak
+                  << " slab_peak=" << stats.uringSendSlabPeak
+                  << " guard_drives=" << stats.uringGuardDrives
+                  << " guard_skipped=" << stats.uringGuardSkipped << '\n';
+    if (!batchBench) std::cout << "3000-byte request callbacks: " << largeCallbacks << " / " << largeRequests
               << " requests; wall=" << elapsed << "s, process CPU=" << cpu << "s\n";
+    if (io_diagnostics::enabled() &&
+        (stats.uringBorrowed > stats.uringReceiveBuffers ||
+         stats.uringBorrowedNotReturned > stats.uringBorrowed))
+        throw std::runtime_error("inconsistent borrowed receive diagnostics");
+    if (!batchBench && io_diagnostics::enabled() &&
+        (!stats.uringBorrowed || !stats.uringBorrowedNotReturned))
+        throw std::runtime_error("missing borrowed receive diagnostics");
     if (failure)
     {
         try { std::rethrow_exception(failure); }

@@ -150,6 +150,12 @@ Request makeRequest(std::string_view method, std::string_view target) {
     return request;
 }
 
+void initializeRequest(Request& request, std::string_view method, std::string_view target) {
+    request.resetForReuse(parseMethod(method), target);
+    if (auto q = target.find('?'); q != std::string_view::npos)
+        parseQueryString(request, target.substr(q + 1));
+}
+
 void HttpParser::resetState() noexcept {
     state_ = State::ExpectRequestLine;
     headerBytes_ = 0;
@@ -218,6 +224,32 @@ ParseStatus HttpParser::parseOne(trantor::MsgBuffer& buffer, ParsedRequest& out)
 }
 
 ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedRequest& out) {
+    return parseOneImpl(buffer, out, nullptr);
+}
+
+ParseStatus HttpParser::parseOneReusable(trantor::MsgBuffer& buffer, Request& reusable,
+                                        ParsedMeta& meta, RequestPool::Handle& ownedOut) {
+    OwnedParsedRequest out;
+    meta = {};
+    ownedOut.reset();
+    const auto status = parseOneImpl(buffer, out, &reusable);
+    if (status == ParseStatus::Complete) {
+        meta.keepAlive = out.keepAlive;
+        meta.isWebSocketUpgrade = out.isWebSocketUpgrade;
+        meta.ownsHandle = static_cast<bool>(out.request);
+        ownedOut = std::move(out.request);
+        if (!meta.ownsHandle) RequestPool::recordReusableHit();
+    } else if ((status == ParseStatus::NeedMore || status == ParseStatus::BodyBlocked) &&
+               state_ != State::ExpectRequestLine && !current_) {
+        // No pointer to the thread slot may survive the receive callback.
+        current_ = RequestPool::promote(reusable);
+    }
+    return status;
+}
+
+ParseStatus HttpParser::parseOneImpl(trantor::MsgBuffer& buffer, OwnedParsedRequest& out,
+                                    Request* reusable) {
+    Request* request = current_.get();
     for (;;) {
         if (state_ == State::ExpectRequestLine) {
             const char* crlf = findLine(buffer);
@@ -246,11 +278,19 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
             }
 
             http11_ = (versionStr == "HTTP/1.1");
-            current_ = RequestPool::acquireHandle(parseMethod(methodStr), targetStr);
+            if (reusable) {
+                // The caller's guard has already cleared the slot.
+                reusable->method_ = parseMethod(methodStr);
+                reusable->target_ = targetStr;
+                request = reusable;
+            } else {
+                current_ = RequestPool::acquireHandle(parseMethod(methodStr), targetStr);
+                request = current_.get();
+            }
             if (const auto q = targetStr.find('?'); q != std::string_view::npos)
-                parseQueryString(*current_, targetStr.substr(q + 1));
+                parseQueryString(*request, targetStr.substr(q + 1));
             if (forceHeaderMap_) {
-                current_->forceHeaderMapMode();
+                request->forceHeaderMapMode();
             }
             buffer.retrieve(lineLen + 2);
             state_ = State::ExpectHeaders;
@@ -318,7 +358,7 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
             if (hasCtlInLine(value)) return ParseStatus::BadRequest;
             const char first = name.empty() ? '\0' : name[0];
             if (first == 'c' && name == "cookie") {
-                const auto existing = current_->header("cookie");
+                const auto existing = request->header("cookie");
                 if (!existing.empty()) {
                     auto lease = ThreadScratch<detail::HttpParserScratch>::acquire();
                     auto& joined = lease->cookieJoin;
@@ -326,12 +366,12 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
                     joined.append(existing);
                     joined.append("; ");
                     joined.append(value);
-                    current_->setHeader(name, joined.view());
+                    request->setHeader(name, joined.view());
                 } else {
-                    current_->setHeader(name, value);
+                    request->setHeader(name, value);
                 }
             } else {
-                current_->setHeader(name, value);
+                request->setHeader(name, value);
             }
 
             if (first == 'c') {
@@ -371,7 +411,7 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
                 auto &stream = *streamState_;
                 const auto n = std::min(buffer.readableBytes(), contentLength_ - stream.bodyConsumed);
                 if (!n) return ParseStatus::NeedMore;
-                if (!(*consumer)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                if (!(*consumer)(*request, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
                 buffer.retrieve(n);
                 stream.bodyConsumed += n;
                 if (stream.bodyConsumed == contentLength_) return finish(out);
@@ -397,7 +437,7 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
                     auto owner = make_segmented_shared<detail::BodyReuse::Detached>(buffer);
                     detail::BodyReuse::track(owner);
                     const std::string_view view(owner->bytes.peek(), contentLength_);
-                    current_->borrowBody(view, std::move(owner));
+                    request->borrowBody(view, std::move(owner));
                     return finish(out);
                 }
                 auto owner = make_segmented_shared<trantor::MsgBuffer>(std::move(buffer));
@@ -413,9 +453,9 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
                     // storage and copies only the following pipelined bytes.
                     buffer.append(owner->peek() + contentLength_, trailing);
                 }
-                current_->borrowBody(bodyView, std::move(owner));
+                request->borrowBody(bodyView, std::move(owner));
             } else {
-                current_->appendBody(std::string_view(buffer.peek(), contentLength_));
+                request->appendBody(std::string_view(buffer.peek(), contentLength_));
                 buffer.retrieve(contentLength_);
             }
             return finish(out);
@@ -445,7 +485,7 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
                 state_ = State::ExpectTrailer;
             } else {
                 auto &stream = ensureStreamState();
-                if (chunkLen > maxBodyBytes_ - (stream.consumer ? stream.bodyConsumed : current_->body().size())) {
+                if (chunkLen > maxBodyBytes_ - (stream.consumer ? stream.bodyConsumed : request->body().size())) {
                     return ParseStatus::PayloadTooLarge;
                 }
                 stream.chunkRemaining = chunkLen;
@@ -459,10 +499,10 @@ ParseStatus HttpParser::parseOneOwned(trantor::MsgBuffer& buffer, OwnedParsedReq
             const auto n = std::min(buffer.readableBytes(), stream.chunkRemaining);
             if (n == 0) return ParseStatus::NeedMore;
             if (stream.consumer) {
-                if (!(*stream.consumer)(*current_, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
+                if (!(*stream.consumer)(*request, std::string_view(buffer.peek(), n))) return ParseStatus::BodyBlocked;
                 stream.bodyConsumed += n;
             } else {
-                current_->appendBody(std::string_view(buffer.peek(), n));
+                request->appendBody(std::string_view(buffer.peek(), n));
             }
             buffer.retrieve(n);
             stream.chunkRemaining -= n;

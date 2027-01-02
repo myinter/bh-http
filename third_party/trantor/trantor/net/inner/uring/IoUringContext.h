@@ -41,7 +41,7 @@ class alignas(64) IoUringSlot
     int fd_{-1};
     uint16_t listener_ : 1 {}, reading_ : 1 {}, writing_ : 1 {}, receiving_ : 1 {}, cancelling_ : 1 {};
     uint16_t transmitting_ : 1 {}, polling_ : 1 {}, resuming_ : 1 {}, singleAccept_ : 1 {}, dispatching_ : 1 {}, started_ : 1 {};
-    uint16_t deferred_ : 1 {}, acceptDelay_ : 1 {}, sendWait_ : 1 {}, resumeNeeded_ : 1 {};
+    uint16_t deferred_ : 1 {}, acceptDelay_ : 1 {}, sendWait_ : 1 {}, resumeNeeded_ : 1 {}, dispatchDirty_ : 1 {};
     void drive();
 };
 

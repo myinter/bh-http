@@ -1,5 +1,6 @@
 #include "IoUringContext.h"
 #include "../TcpConnectionImpl.h"
+#include <trantor/net/inner/IoDiagnostics.h>
 
 namespace trantor
 {
@@ -81,6 +82,7 @@ void TcpConnectionImpl::receiveIoUring(int n, BlockMemPool::ByteBlock *block, bo
     MsgBuffer saved(readBuffer_.initCap_, MsgBuffer::LazyInit{});
     if (borrow)
     {
+        TRANTOR_IO_ADD(uringBorrowed, 1);
         saved.swap(readBuffer_);
         readBuffer_.storage_ = std::move(*block);
         readBuffer_.data_ = reinterpret_cast<char *>(readBuffer_.storage_.data());

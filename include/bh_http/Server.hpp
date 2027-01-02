@@ -207,6 +207,11 @@ namespace bh_http
         {
             router_.options(pattern, std::move(handler), dispatch);
         }
+        void get(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.get(p, std::move(h), d); }
+        void post(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.post(p, std::move(h), d); }
+        void put(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.put(p, std::move(h), d); }
+        void delete_(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.delete_(p, std::move(h), d); }
+        void options(std::string_view p, InlineHandler h, Dispatch d = Dispatch::Inline) { router_.options(p, std::move(h), d); }
         void getAsync(std::string_view pattern, AsyncHandler handler,
                       Dispatch dispatch = Dispatch::Worker)
         {
