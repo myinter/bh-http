@@ -22,6 +22,11 @@
 #include <atomic>
 #include <BHCppHPToolKit/HPContainer/PooledHashMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+// Opt in with -DBH_TRANTOR_TIMERFD=1 for Linux epoll A/B builds.
+// io_uring retains its existing timeout path.
+#if defined(__linux__) && defined(BH_TRANTOR_TIMERFD) && BH_TRANTOR_TIMERFD && !defined(BH_TRANTOR_IO_URING)
+#define BH_TRANTOR_USE_TIMERFD 1
+#endif
 namespace trantor
 {
 // class Timer;
@@ -63,6 +68,14 @@ class TimerQueue : NonCopyable
     void reset(const PooledVector<Timer*> &expired, const TimePoint &now);
 
   private:
+#ifdef BH_TRANTOR_USE_TIMERFD
+    void handleRead();
+    void armTimerfd();
+    void createTimerfdChannel();
+    void closeTimerfdChannel();
+    int timerfd_{-1};
+    std::unique_ptr<Channel> timerfdChannel_;
+#endif
     PooledHashMap<uint64_t, Timer*> byId_{BlockMemPool::global()};
     PooledVector<Timer*> expiredScratch_{BlockMemPool::global()};
 };

@@ -20,6 +20,11 @@
 #include "Channel.h"
 #include <string.h>
 #include <iostream>
+#ifdef BH_TRANTOR_USE_TIMERFD
+#include <sys/timerfd.h>
+#include <cerrno>
+#include <system_error>
+#endif
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -73,10 +78,88 @@ TimerQueue::TimerQueue(EventLoop *loop)
       callingExpiredTimers_(false)
 {
 }
+#ifdef BH_TRANTOR_USE_TIMERFD
+void TimerQueue::createTimerfdChannel()
+{
+    timerfd_ = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (timerfd_ < 0)
+        throw std::system_error(errno, std::generic_category(), "timerfd_create");
+    try
+    {
+        timerfdChannel_ = std::make_unique<Channel>(loop_, timerfd_);
+        timerfdChannel_->setRawCallbacks(
+            this, [](void *owner) { static_cast<TimerQueue *>(owner)->handleRead(); },
+            nullptr, nullptr, nullptr);
+        timerfdChannel_->enableReading();
+    }
+    catch (...)
+    {
+        ::close(timerfd_);
+        timerfd_ = -1;
+        throw;
+    }
+}
+
+void TimerQueue::closeTimerfdChannel()
+{
+    if (timerfd_ < 0) return;
+    // A stopped loop may be destroyed by its owner from another thread.
+    // Its poller is being destroyed too; closing removes the epoll interest.
+    // Never enqueue a callback that captures the dying queue or channel.
+    if (loop_->isInLoopThread())
+    {
+        timerfdChannel_->disableAll();
+        timerfdChannel_->remove();
+    }
+    else
+    {
+        assert(!loop_->isRunning());
+    }
+    ::close(timerfd_);
+    timerfd_ = -1;
+    timerfdChannel_.reset();
+}
+
+void TimerQueue::armTimerfd()
+{
+    itimerspec value{};
+    if (!timers_.empty())
+    {
+        // Preserve the original 100us minimum relative timeout.
+        const auto us = std::max<int64_t>(100,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                timers_.front()->when() - std::chrono::steady_clock::now()).count());
+        value.it_value.tv_sec = static_cast<time_t>(us / 1000000);
+        value.it_value.tv_nsec = static_cast<long>((us % 1000000) * 1000);
+    }
+    int ret;
+    do { ret = ::timerfd_settime(timerfd_, 0, &value, nullptr); }
+    while (ret < 0 && errno == EINTR);
+    // A failed arm would silently strand all timers.
+    if (ret < 0) std::terminate();
+}
+
+void TimerQueue::handleRead()
+{
+    uint64_t count;
+    ssize_t n;
+    do { n = ::read(timerfd_, &count, sizeof(count)); }
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n != sizeof(count)) std::terminate();
+    processTimers(std::chrono::steady_clock::now());
+    armTimerfd();
+}
+#endif
 #ifdef __linux__
 void TimerQueue::reset()
 {
-    // Linux now drives timers via epoll_pwait2/epoll_wait timeout without timerfd.
+#ifdef BH_TRANTOR_USE_TIMERFD
+    loop_->assertInLoopThread();
+    closeTimerfdChannel();
+    createTimerfdChannel();
+    if (!timers_.empty()) armTimerfd();
+#endif
 }
 #endif
 void TimerQueue::recycleTimer(Timer *timer) noexcept
@@ -86,6 +169,9 @@ void TimerQueue::recycleTimer(Timer *timer) noexcept
 
 TimerQueue::~TimerQueue()
 {
+#ifdef BH_TRANTOR_USE_TIMERFD
+    closeTimerfdChannel();
+#endif
     // Timer 由 TimerQueue 独占，销毁队列时归还剩余对象。正常路径下所有
     // 活跃 Timer 都在 timers_ 堆中，expiredScratch_ 在回调结束后已清空。
     for (Timer *timer : timers_)
@@ -119,7 +205,14 @@ void TimerQueue::addTimerInLoop(Timer *timer)
 {
     loop_->assertInLoopThread();
     byId_.try_emplace(timer->id(), timer);
-    try { (void)insert(timer); }
+    try {
+        const bool earliest = insert(timer);
+#ifdef BH_TRANTOR_USE_TIMERFD
+        if (earliest && !callingExpiredTimers_) armTimerfd();
+#else
+        (void)earliest;
+#endif
+    }
     catch (...) {
         byId_.erase(timer->id());
         recycleTimer(timer);
@@ -140,6 +233,9 @@ void TimerQueue::invalidateTimer(TimerId id)
         {
             if (Timer *removed = removeAt(index))
                 recycleTimer(removed);
+#ifdef BH_TRANTOR_USE_TIMERFD
+            if (index == 0 && !callingExpiredTimers_) armTimerfd();
+#endif
         }
         // index == detached 表示该 Timer 正在 expiredScratch_ 中等待回调/
         // reset()，由 reset() 在确认 byId_ 不存在后统一回收。

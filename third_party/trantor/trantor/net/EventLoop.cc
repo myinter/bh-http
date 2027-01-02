@@ -101,6 +101,18 @@ EventLoop::EventLoop()
         exit(-1);
     }
     t_loopInThisThread = this;
+#ifdef BH_TRANTOR_USE_TIMERFD
+    // Channel registration requires the loop's thread-local owner to be set.
+    try
+    {
+        timerQueue_->reset();
+    }
+    catch (...)
+    {
+        t_loopInThisThread = nullptr;
+        throw;
+    }
+#endif
     activeChannels_.reserve(256);
 #if defined(__linux__) && defined(BH_TRANTOR_BENCH_READY_LIMIT)
     scheduling_.readyBatchLimit = BH_TRANTOR_BENCH_READY_LIMIT;
@@ -170,6 +182,9 @@ EventLoop::~EventLoop()
 #endif
     }
 
+#ifdef BH_TRANTOR_USE_TIMERFD
+    timerQueue_.reset();
+#endif
 #ifdef __linux__
     close(wakeupFd_);
 #elif defined _WIN32
@@ -330,9 +345,14 @@ void EventLoop::loop()
         while (!quit_.load(std::memory_order_acquire))
         {
             activeChannels_.clear();
+#ifdef BH_TRANTOR_USE_TIMERFD
+            // The timer channel wakes epoll; retain the bounded wakeup fallback.
+            int64_t pollTimeoutNs = pendingFunctions ? 0 : kPollTimeNs;
+#else
             int64_t pollTimeoutNs = pendingFunctions
                                         ? 0
                                         : std::min<int64_t>(timerQueue_->getTimeoutNs(), kPollTimeNs);
+#endif
 #if (defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)) || defined(BH_TRANTOR_IO_URING)
             auto *directEpoll = static_cast<EpollPoller *>(poller_.get());
 #endif
@@ -432,7 +452,9 @@ void EventLoop::loop()
                     eventHandling_ = false;
                     clearRemoved();
                 });
+#ifndef BH_TRANTOR_USE_TIMERFD
                 timerQueue_->processTimers(loopNow_);
+#endif
                 BH_TLS_TRACE(auto dispatchStart = tls_diag::Clock::now();)
 #if defined(__linux__) && defined(BH_TRANTOR_DIRECT_EPOLL) && !defined(__sparc__) && !defined(__sparc)
                 const auto *events = directEpoll->readyEvents();
@@ -536,7 +558,9 @@ bool EventLoop::dispatchChannel(Channel *channel, int revents, bool checkRemoved
         // between slices.
         doRunInLoopFuncs();
         const auto afterYield = std::chrono::steady_clock::now();
+#ifndef BH_TRANTOR_USE_TIMERFD
         timerQueue_->processTimers(afterYield);
+#endif
         dispatchStart_ = afterYield;
     }
     dispatchedSinceYield_ = 0;
